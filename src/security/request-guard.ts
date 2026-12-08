@@ -715,86 +715,104 @@ function createOpenApiAjv(): Ajv {
 
 function normalizeSchemaForAjv(
   schema: unknown,
-  seen: WeakSet<object> = new WeakSet(),
+  ancestors: WeakSet<object> = new WeakSet(),
   depth: number = 0,
-): Record<string, unknown> {
+): Record<string, unknown> | boolean {
+  if (typeof schema === "boolean") {
+    return schema;
+  }
   if (depth > 32 || typeof schema !== "object" || schema === null || Array.isArray(schema)) {
     return {};
   }
-  if (seen.has(schema)) {
+  if (ancestors.has(schema)) {
     return {};
   }
-  seen.add(schema);
+  ancestors.add(schema);
 
-  const source = schema as Record<string, unknown>;
-  const result: Record<string, unknown> = {};
-  const isNullable = source["nullable"] === true;
+  try {
+    const source = schema as Record<string, unknown>;
+    const result: Record<string, unknown> = {};
+    const isNullable = source["nullable"] === true;
 
-  for (const [key, value] of Object.entries(source)) {
-    if (key === "nullable" || key.startsWith("x-") || OPENAPI_ANNOTATION_KEYS.has(key)) {
-      continue;
-    }
-    if (key === "enum" && Array.isArray(value)) {
-      result["enum"] = deduplicateEnum(isNullable ? [...value, null] : value);
-      continue;
-    }
-    if (key === "properties" && isPlainSchemaObject(value)) {
-      const normalizedProps: Record<string, unknown> = {};
-      for (const [propName, propSchema] of Object.entries(value)) {
-        normalizedProps[propName] = normalizeSchemaForAjv(propSchema, seen, depth + 1);
+    for (const [key, value] of Object.entries(source)) {
+      if (key === "nullable" || key.startsWith("x-") || OPENAPI_ANNOTATION_KEYS.has(key)) {
+        continue;
       }
-      result["properties"] = normalizedProps;
-      continue;
+      if (key === "enum" && Array.isArray(value)) {
+        result["enum"] = deduplicateEnum(isNullable ? [...value, null] : value);
+        continue;
+      }
+      if (key === "properties" && isPlainSchemaObject(value)) {
+        const normalizedProps: Record<string, unknown> = {};
+        for (const [propName, propSchema] of Object.entries(value)) {
+          normalizedProps[propName] = normalizeSchemaForAjv(propSchema, ancestors, depth + 1);
+        }
+        result["properties"] = normalizedProps;
+        continue;
+      }
+      if (key === "items") {
+        result["items"] = Array.isArray(value)
+          ? value.map((item) => normalizeSchemaForAjv(item, ancestors, depth + 1))
+          : normalizeSchemaForAjv(value, ancestors, depth + 1);
+        continue;
+      }
+      if (
+        key === "additionalProperties" &&
+        (isPlainSchemaObject(value) || typeof value === "boolean")
+      ) {
+        result["additionalProperties"] = normalizeSchemaForAjv(value, ancestors, depth + 1);
+        continue;
+      }
+      if ((key === "allOf" || key === "anyOf" || key === "oneOf") && Array.isArray(value)) {
+        result[key] = value.map((branch) => normalizeSchemaForAjv(branch, ancestors, depth + 1));
+        continue;
+      }
+      if (key === "not" && (isPlainSchemaObject(value) || typeof value === "boolean")) {
+        result["not"] = normalizeSchemaForAjv(value, ancestors, depth + 1);
+        continue;
+      }
+      result[key] = value;
     }
-    if (key === "items") {
-      result["items"] = Array.isArray(value)
-        ? value.map((item) => normalizeSchemaForAjv(item, seen, depth + 1))
-        : normalizeSchemaForAjv(value, seen, depth + 1);
-      continue;
-    }
-    if (key === "additionalProperties" && isPlainSchemaObject(value)) {
-      result["additionalProperties"] = normalizeSchemaForAjv(value, seen, depth + 1);
-      continue;
-    }
-    if ((key === "allOf" || key === "anyOf" || key === "oneOf") && Array.isArray(value)) {
-      result[key] = value.map((branch) => normalizeSchemaForAjv(branch, seen, depth + 1));
-      continue;
-    }
-    if (key === "not" && isPlainSchemaObject(value)) {
-      result["not"] = normalizeSchemaForAjv(value, seen, depth + 1);
-      continue;
-    }
-    result[key] = value;
-  }
 
-  if (isNullable) {
-    const rawType = result["type"];
-    if (typeof rawType === "string" && rawType !== "null") {
-      result["type"] = [rawType, "null"];
-    } else if (Array.isArray(rawType) && !rawType.includes("null")) {
-      result["type"] = [...rawType, "null"];
-    } else if (rawType === undefined && result["enum"] === undefined) {
-      return { anyOf: [result, { type: "null" }] };
+    if (isNullable) {
+      const rawType = result["type"];
+      if (typeof rawType === "string" && rawType !== "null") {
+        result["type"] = [rawType, "null"];
+      } else if (Array.isArray(rawType) && !rawType.includes("null")) {
+        result["type"] = [...rawType, "null"];
+      } else if (rawType === undefined && result["enum"] === undefined) {
+        return { anyOf: [result, { type: "null" }] };
+      }
     }
-  }
 
-  return result;
+    return result;
+  } finally {
+    ancestors.delete(schema);
+  }
 }
 
 function deduplicateEnum(values: readonly unknown[]): unknown[] {
   const unique: unknown[] = [];
   const seenKeys = new Set<string>();
   for (const item of values) {
-    const key =
-      typeof item === "object" && item !== null
-        ? JSON.stringify(item)
-        : `${typeof item}:${String(item)}`;
+    const key = canonicalEnumKey(item);
     if (!seenKeys.has(key)) {
       seenKeys.add(key);
       unique.push(item);
     }
   }
   return unique;
+}
+
+function canonicalEnumKey(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => canonicalEnumKey(entry)).join(",")}]`;
+  }
+  if (isPlainSchemaObject(value)) {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalEnumKey(value[key])}`).join(",")}}`;
+  }
+  return `${typeof value}:${JSON.stringify(value) ?? String(value)}`;
 }
 
 function isPlainSchemaObject(value: unknown): value is Record<string, unknown> {

@@ -91,6 +91,16 @@ export function redactSecretsInValue(value: unknown, secrets: readonly string[])
   return scrubValueSecrets(value, uniqueSecrets, seen);
 }
 
+function scrubString(text: string, secrets: readonly string[]): string {
+  let result = text;
+  for (const secret of secrets) {
+    if (result.includes(secret)) {
+      result = result.split(secret).join(REDACTED);
+    }
+  }
+  return result;
+}
+
 function scrubValueSecrets(
   value: unknown,
   secrets: readonly string[],
@@ -98,16 +108,13 @@ function scrubValueSecrets(
   depth: number = 0,
 ): unknown {
   if (typeof value === "string") {
-    let result = value;
-    for (const secret of secrets) {
-      if (result.includes(secret)) {
-        result = result.split(secret).join(REDACTED);
-      }
-    }
-    return result;
+    return scrubString(value, secrets);
   }
-  if (depth >= MAX_OBJECT_DEPTH || typeof value !== "object" || value === null) {
+  if (typeof value !== "object" || value === null) {
     return value;
+  }
+  if (depth >= MAX_OBJECT_DEPTH) {
+    return REDACTED;
   }
   if (Array.isArray(value)) {
     if (seen.has(value)) {
@@ -127,7 +134,8 @@ function scrubValueSecrets(
     seen.add(value);
     const cloned: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value)) {
-      cloned[key] = scrubValueSecrets(entry, secrets, seen, depth + 1);
+      const safeKey = scrubString(key, secrets);
+      cloned[safeKey] = scrubValueSecrets(entry, secrets, seen, depth + 1);
     }
     return cloned;
   }

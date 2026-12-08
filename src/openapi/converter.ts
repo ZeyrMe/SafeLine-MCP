@@ -495,13 +495,18 @@ function expandSchemaEntry(
     if (structuralDepth >= MAX_STRUCTURAL_DEPTH) {
       return [];
     }
-    return value.map((entry) =>
-      expandSchemaEntry(entry, document, refDepth, structuralDepth + 1, referenceStack, budget),
-    );
+    const expanded: unknown[] = [];
+    for (const entry of value) {
+      expanded.push(
+        expandSchemaEntry(entry, document, refDepth, structuralDepth + 1, referenceStack, budget),
+      );
+    }
+    return expanded;
   }
   if (isPlainObject(value)) {
     return expandSchema(value, document, refDepth, structuralDepth, referenceStack, budget);
   }
+  consumeExpansionNode(budget);
   return value;
 }
 

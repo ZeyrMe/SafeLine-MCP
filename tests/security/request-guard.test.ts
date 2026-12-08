@@ -1359,7 +1359,11 @@ describe("validateAndPrepareRequest - method disambiguation and path param types
           excluded: { not: { type: "boolean" } },
           unionNull: { type: ["string", "number"], nullable: true },
           untypedNull: { nullable: true, description: "any or null" },
-          enumObj: { enum: [{ a: 1 }, { a: 1 }, { b: 2 }], nullable: true },
+          enumObj: {
+            enum: [{ a: 1, b: 2 }, { b: 2, a: 1 }, { a: 1 }, { b: 2 }],
+            nullable: true,
+          },
+          blocked: false as unknown as Record<string, unknown>,
           cyclic: cyclicSub,
           notObject: null as unknown as Record<string, unknown>,
         },
@@ -1398,6 +1402,20 @@ describe("validateAndPrepareRequest - method disambiguation and path param types
       allowedTierCheck: allowFull,
     });
     expect(richPrepared.resolvedPath).toBe("/api/open/rich");
+
+    // False boolean schema on a property must continue rejecting values.
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "POST",
+          path: "/api/open/rich",
+          body: { blocked: 123 },
+        },
+        permission: "full",
+        index: richIndex,
+        allowedTierCheck: allowFull,
+      }),
+    ).toThrow(/Request body validation failed/);
   });
 });
 

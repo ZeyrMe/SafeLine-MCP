@@ -195,10 +195,11 @@ describe("redactSecretsInValue", () => {
     expect(redactSecretsInValue(input, [""])).toBe(input);
   });
 
-  it("recursively scrubs secrets from strings, arrays, and nested plain objects", () => {
+  it("recursively scrubs secrets from strings, keys, arrays, and nested plain objects", () => {
     const date = new Date("2026-01-01T00:00:00Z");
     const input = {
       msg: "leaked secret-long and secret",
+      "secret-key-field": { nested: "secret" },
       items: ["secret-long", 123, null, { deep: "prefix secret suffix" }],
       createdAt: date,
     };
@@ -207,6 +208,8 @@ describe("redactSecretsInValue", () => {
       unknown
     >;
     expect(result["msg"]).toBe("leaked [REDACTED] and [REDACTED]");
+    expect(result["[REDACTED]-key-field"]).toEqual({ nested: "[REDACTED]" });
+    expect(JSON.stringify(result)).not.toContain("secret");
     expect(result["items"]).toEqual([
       "[REDACTED]",
       123,
@@ -216,7 +219,7 @@ describe("redactSecretsInValue", () => {
     expect(result["createdAt"]).toBe(date);
   });
 
-  it("handles circular arrays, circular objects, and excessive nesting depth safely", () => {
+  it("handles circular arrays, circular objects, and redacts over-depth subtrees safely", () => {
     const circObj: Record<string, unknown> = { text: "tok123" };
     circObj["self"] = circObj;
     const redactedObj = redactSecretsInValue(circObj, ["tok123"]) as Record<string, unknown>;
@@ -233,6 +236,8 @@ describe("redactSecretsInValue", () => {
     for (let i = 0; i < 70; i += 1) {
       deep = { child: deep };
     }
-    expect(() => redactSecretsInValue(deep, ["tok123"])).not.toThrow();
+    const redactedDeep = redactSecretsInValue(deep, ["tok123"]);
+    expect(JSON.stringify(redactedDeep)).not.toContain("tok123");
+    expect(JSON.stringify(redactedDeep)).toContain("[REDACTED]");
   });
 });

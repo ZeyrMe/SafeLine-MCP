@@ -490,4 +490,41 @@ describe("buildOpenApiIndex", () => {
     const op = requireOperation(index, "GET", "/deep-plain");
     expect(JSON.stringify(op.responseSchema)).toContain("[Max schema nesting depth exceeded]");
   });
+
+  it("accounts for primitive array entries in the schema node budget", async () => {
+    const bigEnum = Array.from({ length: 2_000 }, (_, i) => `v_${i}`);
+    const properties: Record<string, unknown> = {};
+    for (let i = 0; i < 10; i += 1) {
+      properties[`f${i}`] = { $ref: "#/components/schemas/BigEnum" };
+    }
+    const enumBombDoc = {
+      openapi: "3.0.3",
+      info: { title: "EnumBomb", version: "1.0.0" },
+      paths: {
+        "/enum-bomb": {
+          get: {
+            responses: {
+              "200": {
+                description: "ok",
+                content: {
+                  "application/json": {
+                    schema: { type: "object", properties },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      components: {
+        schemas: {
+          BigEnum: { type: "string", enum: bigEnum },
+        },
+      },
+    };
+
+    const started = Date.now();
+    await expect(buildOpenApiIndex(enumBombDoc, allowAll)).rejects.toThrow(/node limit/i);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
 });
