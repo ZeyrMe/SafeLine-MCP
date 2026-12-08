@@ -43,21 +43,21 @@ src/server/mcp-server.ts
 2. **Swagger / OpenAPI Untrusted-Input Boundary (`src/openapi/`)**
    - Discovers `/swagger/doc.json` or parses `/swagger/index.html` / `swagger-initializer.js` statically (never executes remote scripts or fetches cross-origin URLs).
    - Rejects any external `$ref` (non-`#/`) before `swagger2openapi` runs (`resolve: false`, `resolveInternal: false`).
-   - Normalizes `basePath` + `:param` -> `{param}`, breaks circular `$ref`s, caps depth at 8, and strips control/bidi characters from descriptions.
+   - Normalizes `basePath` + `:param` -> `{param}`, breaks circular `$ref`s, caps `$ref` depth at `8`, structural nesting at `32`, raw doc scan depth at `128`, per-operation expanded nodes at `4,000` (all primitive/object/array slots counted) and document nodes at `100,000`, and strips control/bidi characters from descriptions.
    - Holds documents in memory only (no disk cache across restarts).
 
 3. **Static Whitelist & Request Guard (`src/security/`)**
    - All 236 SafeLine `v9.4.7` operations are explicitly classified as `readonly`, `full`, or `denied` in `src/security/whitelist.ts` (see [API Audit](api-audit.md)).
    - Unknown paths/methods are denied by default; auth, token, user, TOTP, license, private-key certificate, SSRF, and raw binary download endpoints are denied in all modes.
-   - `validateAndPrepareRequest()` rejects URLs, query/fragment injection in `path`, backslashes, `%2f`, `%5c`, `%00`, `%25` double encoding, dot-segments before/after single-pass decode, control characters, and forbidden headers (`X-SLCE-API-TOKEN`, `Authorization`, `Cookie`, `Host`, `X-HTTP-Method-Override`, etc.) before AJV validates typed path/query/body schemas.
+   - `validateAndPrepareRequest()` rejects full URLs, query/fragment injection in `path`, backslashes, `%2f`, `%5c`, `%00`, `%25` double encoding, raw and decoded dot-segments unconditionally, control characters, and forbidden headers (`X-SLCE-API-TOKEN`, `Authorization`, `Cookie`, `Host`, `X-HTTP-Method-Override`, etc.) before AJV validates typed path/query/body schemas (handling OpenAPI formats, `nullable`, boolean schemas, and canonical enum deduplication).
 
 4. **QuickJS WASM Sandbox (`src/codemode/`)**
    - Model-supplied JS runs inside `@earendil-works/pi-codemode` (`quickjs-wasi` inside a Node `worker_threads` Worker), never via host `eval`, `new Function`, or `node:vm`.
    - Each call spawns a fresh stateless sandbox (`store` is never persisted) and closes it in `finally`.
-   - Enforced limits: `timeoutMs = 60_000`, `memoryLimitBytes = 64 MiB`, `64 KiB` code cap, global pool max `4` workers (`acquireWorker()`), per-execute `50` host requests / `4` concurrent / `16 MiB` cumulative response bytes, and structured output truncation at `24,000` chars (`120,000` hard cap).
+   - Enforced limits: `timeoutMs = 60_000`, `memoryLimitBytes = 64 MiB`, `64 KiB` code cap, global pool max `4` workers (`acquireWorker()`), per-execute `50` host requests / `4` concurrent / terminal `16 MiB` cumulative response cap (aborts active requests and blocks subsequent calls), and structured output truncation at `24,000` chars (`120,000` hard cap).
 
 5. **Host Transport & SSH Boundary (`src/transport/`)**
-   - `X-SLCE-API-TOKEN` is injected solely in the host HTTP client and scrubbed from logs/errors via `src/security/redact.ts`.
-   - SSH tunnels use `ssh2.Client.forwardOut()` directly into Node `http`/`https`/`tls.connect` (preserving Host/SNI and TLS cert verification unless per-instance `--insecure` is set), without opening local listening ports or remote shells.
-   - SSH host keys must match an explicit `--ssh-fingerprint` (`SHA256:...`) or system `known_hosts` (plain, `[host]:port`, hashed `|1|...`, honoring `@revoked`); unknown hosts are never auto-trusted.
+   - `X-SLCE-API-TOKEN` and configured secrets are injected solely in the host HTTP client and scrubbed (including object keys and over-depth subtrees) from upstream response payloads, sandbox outputs, logs, and errors via `src/security/redact.ts`.
+   - SSH tunnels use `ssh2.Client.forwardOut()` directly into Node `http`/`https`/`tls.connect` (passing `host` for literal IP SAN verification and `servername` for DNS SNI, preserving TLS cert verification unless per-instance `--insecure` is set), without opening local listening ports or remote shells.
+   - SSH host keys must match an explicit `--ssh-fingerprint` (`SHA256:...`) or check every entry across configured `known_hosts` files (plain, `[host]:port`, hashed `|1|...`, giving `@revoked` priority over earlier trusted entries); unknown hosts are never auto-trusted.
    - HTTP `GET` retries at most once on transient socket/connect failures; write methods (`POST`/`PUT`/`DELETE`/`PATCH`) never auto-replay.

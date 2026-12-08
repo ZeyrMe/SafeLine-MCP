@@ -2,15 +2,15 @@
 
 ## Test Suites & Quality Gates
 
-| Command                           | Scope                                                | Pass Criteria                                                                                                             |
-| --------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `corepack pnpm run format:check`  | Biome 2.6.9 formatting                               | Zero diffs (`LF`, 2 spaces, width 100)                                                                                    |
-| `corepack pnpm run lint`          | Biome 2.6.9 lint                                     | Zero errors/warnings                                                                                                      |
-| `corepack pnpm run typecheck`     | `tsc -p tsconfig.json --noEmit`                      | Zero errors under strict TS (`skipLibCheck: false`, `exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`) |
-| `corepack pnpm run knip`          | Unused files, deps, exports                          | Zero unused exports/dependencies                                                                                          |
-| `corepack pnpm run test:coverage` | All 15 unit/integration/E2E suites                   | Global `lines >= 85%`, `stmts >= 85%`, `funcs >= 85%`, `branches >= 80%`; `src/security/**/*.ts` `branches >= 95%`        |
-| `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2             | Full `instances` / `search` / `execute` protocol flow                                                                     |
-| `corepack pnpm run verify:pack`   | `pnpm pack` -> clean temp `npm install` -> STDIO MCP | Valid tarball whitelist, LF shebang, `0755` bin, `tools/list` = `["execute", "instances", "search"]`                      |
+| Command                           | Scope                                                | Pass Criteria                                                                                                                                                             |
+| --------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `corepack pnpm run format:check`  | Biome 2.6.9 formatting                               | Zero diffs (`LF`, 2 spaces, width 100)                                                                                                                                    |
+| `corepack pnpm run lint`          | Biome 2.6.9 lint                                     | Zero errors/warnings                                                                                                                                                      |
+| `corepack pnpm run typecheck`     | `tsc -p tsconfig.json --noEmit`                      | Zero errors under strict TS (`skipLibCheck: false`, `exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`)                                                 |
+| `corepack pnpm run knip`          | Unused files, deps, exports                          | Zero unused exports/dependencies                                                                                                                                          |
+| `corepack pnpm run test:coverage` | All 15 unit/integration/E2E suites (`212` tests)     | Global `lines >= 85%` (`87.68%`), `stmts >= 85%` (`87.10%`), `funcs >= 85%` (`89.87%`), `branches >= 80%` (`81.40%`); `src/security/**/*.ts` `branches >= 95%` (`96.89%`) |
+| `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2             | Full `instances` / `search` / `execute` protocol flow                                                                                                                     |
+| `corepack pnpm run verify:pack`   | `pnpm pack` -> clean temp `npm install` -> STDIO MCP | Valid tarball whitelist (`52` files), LF shebang, `0755` bin, `tools/list` = `["execute", "instances", "search"]`                                                         |
 
 ## Supply-Chain & License Verification
 
@@ -28,12 +28,12 @@ Measured on **macOS `darwin/arm64`**, **Node.js `v24.13.0`**, using the complete
 
 | Metric                                                           | Samples |                                           Measured Result |
 | ---------------------------------------------------------------- | ------- | --------------------------------------------------------: |
-| Naive per-API `tools/list` (`162` whitelisted ops)               | 1       |                         `54,107` bytes (~`13,527` tokens) |
-| Code Mode 3-tool `tools/list` (`instances`, `search`, `execute`) | 1       |                             `3,678` bytes (~`920` tokens) |
-| `tools/list` payload & token reduction                           | -       |                                      **93.20% reduction** |
-| Full Swagger 2.0 -> OpenAPI 3.0 conversion + whitelist index     | 1       |                                                 `62.8 ms` |
-| Cold CLI startup -> `tools/list` (STDIO)                         | 3       |             avg `216.3 ms` (`274.8`, `188.2`, `185.9 ms`) |
-| MCP `search` call (STDIO + QuickJS WASM worker)                  | 3       |                 avg `55.7 ms` (`70.1`, `48.6`, `48.3 ms`) |
-| MCP `execute` 4-request `Promise.all` batch (STDIO + WASM)       | 3       |                 avg `48.6 ms` (`48.3`, `48.2`, `49.2 ms`) |
-| QuickJS WASM sandbox init + `search` (in-process)                | 5       | avg `29.5 ms` (`43.7`, `27.6`, `28.5`, `25.0`, `22.9 ms`) |
-| Spawned CLI server RSS after Swagger init + `search` + `execute` | 1       |                                               `165.0 MiB` |
+| Naive per-API `tools/list` (`162` whitelisted ops)               | 1       |                         `54,320` bytes (~`13,580` tokens) |
+| Code Mode 3-tool `tools/list` (`instances`, `search`, `execute`) | 1       |                             `3,668` bytes (~`917` tokens) |
+| `tools/list` payload & token reduction                           | -       |                                      **93.25% reduction** |
+| Full Swagger 2.0 -> OpenAPI 3.0 conversion + whitelist index     | 1       |                                                 `64.2 ms` |
+| Cold CLI startup -> `tools/list` (STDIO)                         | 3       |             avg `230.2 ms` (`235.4`, `271.9`, `183.3 ms`) |
+| MCP `search` call (STDIO + QuickJS WASM worker)                  | 3       |                 avg `50.4 ms` (`50.0`, `54.7`, `46.6 ms`) |
+| MCP `execute` 4-request `Promise.all` batch (STDIO + WASM)       | 3       |                 avg `37.0 ms` (`36.9`, `38.4`, `35.7 ms`) |
+| QuickJS WASM sandbox init + `search` (in-process)                | 5       | avg `15.2 ms` (`30.2`, `11.8`, `11.2`, `11.0`, `11.6 ms`) |
+| Spawned CLI server RSS after Swagger init + `search` + `execute` | 1       |                                               `161.9 MiB` |
