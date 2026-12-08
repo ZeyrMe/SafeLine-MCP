@@ -96,7 +96,7 @@ jobs:
           echo "tarball=$TARBALL_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Generate CycloneDX / SPDX SBOM
-        uses: anchore/sbom-action@f6c3d0fe42c3cf876e3462574e4c9416b5e0f07a # v0.9.0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: .
           format: spdx-json
