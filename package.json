@@ -55,7 +55,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.9",
-    "@types/node": "24.19.4",
+    "@types/node": "26.6.11",
     "@types/ssh2": "1.15.6",
     "@types/swagger2openapi": "7.0.4",
     "@vitest/coverage-v8": "5.1.2",
