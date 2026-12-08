@@ -119,22 +119,33 @@ export interface MockSshBastion {
   readonly close: () => Promise<void>;
 }
 
+function generateValidEd25519Pair(): {
+  readonly private: string;
+  readonly public: string;
+  readonly parsedPublic: Exclude<ReturnType<typeof sshUtils.parseKey>, Error | Array<unknown>>;
+} {
+  // Work around a ~1/256 bug in ssh2@1.17.0 generateKeyPairSync("ed25519") where
+  // a leading 0x00 byte in the raw key produces a 50-byte OpenSSH blob.
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const pair = sshUtils.generateKeyPairSync("ed25519");
+    const parsed = sshUtils.parseKey(pair.public);
+    if (!(parsed instanceof Error) && !Array.isArray(parsed)) {
+      return { private: pair.private, public: pair.public, parsedPublic: parsed };
+    }
+  }
+  throw new Error("Failed to generate valid ed25519 SSH key pair");
+}
+
 export async function startMockSshBastion(expectedUser = "tunnel-user"): Promise<MockSshBastion> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "safeline-ssh-"));
-  const hostKeys = sshUtils.generateKeyPairSync("ed25519");
-  const clientKeys = sshUtils.generateKeyPairSync("ed25519");
+  const hostKeys = generateValidEd25519Pair();
+  const clientKeys = generateValidEd25519Pair();
 
-  const parsedHostPub = sshUtils.parseKey(hostKeys.public);
-  if (parsedHostPub instanceof Error || Array.isArray(parsedHostPub)) {
-    throw new Error("Failed to parse generated host public key");
-  }
+  const parsedHostPub = hostKeys.parsedPublic;
   const hostPublicWire = parsedHostPub.getPublicSSH();
   const hostFingerprint = computeSshFingerprint(hostPublicWire);
 
-  const parsedClientPub = sshUtils.parseKey(clientKeys.public);
-  if (parsedClientPub instanceof Error || Array.isArray(parsedClientPub)) {
-    throw new Error("Failed to parse generated client public key");
-  }
+  const parsedClientPub = clientKeys.parsedPublic;
   const clientPublicWire = parsedClientPub.getPublicSSH();
 
   const clientPrivateKeyPath = path.join(dir, "id_ed25519");
