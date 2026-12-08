@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+
+# Build & coverage artifacts
+dist/
+coverage/
+*.tsbuildinfo
+
+# Pack & temporary artifacts
+*.tgz
+.tmp/
+tmp/
+
+# Logs & caches
+*.log
+.eslintcache
+.vitest/
+.code-review-graph/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa
+id_ed25519
+known_hosts
+
+# Raw private Swagger documents
+swagger.json
+swagger-*.json
+doc.json
+pasted-text-*.txt
+
+# OS
+.DS_Store
+Thumbs.db

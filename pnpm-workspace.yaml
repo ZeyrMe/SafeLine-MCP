@@ -1,0 +1,14 @@
+minimumReleaseAge: 10080
+minimumReleaseAgeStrict: true
+minimumReleaseAgeIgnoreMissingTime: false
+trustPolicy: no-downgrade
+trustLockfile: false
+blockExoticSubdeps: true
+strictDepBuilds: true
+allowBuilds:
+  ssh2: false
+  cpu-features: false
+verifyStoreIntegrity: true
+enableGlobalVirtualStore: false
+strictPeerDependencies: true
+saveExact: true

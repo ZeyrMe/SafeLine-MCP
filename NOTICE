@@ -1,0 +1,21 @@
+SafeLine MCP (Unofficial)
+Copyright 2026 SafeLine MCP (Unofficial) Contributors
+
+This is an independent, unofficial third-party MCP server for SafeLine WAF.
+It is NOT affiliated with, endorsed by, or maintained by Chaitin Tech (长亭科技).
+"SafeLine" and "雷池" are trademarks of their respective owners.
+
+This project uses the Code Mode architectural pattern (search + execute)
+inspired by Cloudflare MCP / Cloudflare Agents Code Mode, implemented
+independently on Node.js using the following open-source libraries:
+
+- @modelcontextprotocol/sdk (MIT License)
+- @earendil-works/pi-codemode (MIT License)
+- ssh2 (MIT License)
+- swagger2openapi (BSD-3-Clause License)
+- ajv (MIT License)
+- commander (MIT License)
+- zod (MIT License)
+
+All runtime HTTP/SSH adapters and permission policies are independently
+implemented under the Apache License, Version 2.0.

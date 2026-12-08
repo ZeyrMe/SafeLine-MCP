@@ -1,0 +1,66 @@
+{
+  "name": "safeline-mcp",
+  "version": "1.0.0",
+  "description": "Unofficial SafeLine WAF MCP server using the Code Mode search/execute model over STDIO with direct HTTPS and automatic SSH tunneling.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "pnpm@12.26.0",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "safeline-mcp": "./dist/cli/index.js"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "README.zh-CN.md",
+    "SECURITY.md",
+    "CHANGELOG.md"
+  ],
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "safeline",
+    "waf",
+    "codemode",
+    "ssh",
+    "security"
+  ],
+  "scripts": {
+    "dev": "tsc -p tsconfig.build.json --watch",
+    "build": "tsc -p tsconfig.build.json && node scripts/chmod-bin.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "test:e2e": "vitest run tests/e2e",
+    "lint": "biome lint .",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
+    "knip": "knip",
+    "check": "pnpm run format:check && pnpm run lint && pnpm run typecheck && pnpm run knip && pnpm run test:coverage",
+    "verify:pack": "node scripts/verify-pack.mjs",
+    "clean": "node scripts/clean.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/pi-codemode": "1.7.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "ajv": "8.20.0",
+    "commander": "15.1.0",
+    "ssh2": "1.17.0",
+    "swagger2openapi": "7.0.8",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@types/node": "24.19.4",
+    "@types/ssh2": "1.15.6",
+    "@types/swagger2openapi": "7.0.4",
+    "@vitest/coverage-v8": "5.1.2",
+    "knip": "6.49.0",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2"
+  }
+}
