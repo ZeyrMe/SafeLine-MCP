@@ -1,75 +1,96 @@
 # SafeLine MCP（非官方）
 
-> **非官方声明**：本项目为独立的第三方 SafeLine（雷池 WAF）Model Context Protocol (MCP) 集成实现，与长亭科技（Chaitin Tech）**无任何官方关联、背书或维护关系**。禁止使用雷池/长亭官方 Logo 或冒充官方维护者。
+[![npm version](https://img.shields.io/npm/v/%40zeyrme%2Fsafeline-mcp?color=cb3837)](https://www.npmjs.com/package/@zeyrme/safeline-mcp)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Node.js >=24](https://img.shields.io/badge/Node.js-%3E%3D24_LTS-339933?logo=node.js&logoColor=white)](.node-version)
+[![CI](https://github.com/ZeyrMe/SafeLine-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/ZeyrMe/SafeLine-MCP/actions/workflows/ci.yml)
+[![MCP: 3 Tools (Code Mode)](https://img.shields.io/badge/MCP-3_Tools_(Code_Mode)-6e56cf)](docs/architecture.md)
+[![Default: readonly](https://img.shields.io/badge/Default-readonly_(236_ops_audited)-0e8a16)](docs/api-audit.md)
 
-[English Documentation (README.md)](README.md) · [架构与信任边界](docs/architecture.md) · [236 项 API 审查表](docs/api-audit.md) · [安全策略](SECURITY.md)
+[English (README.md)](README.md) · [架构与信任边界](docs/architecture.md) · [236 项 API 审查表](docs/api-audit.md) · [测试与性能基线](docs/testing-and-performance.md) · [安全策略](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
 
-SafeLine MCP 通过标准 **MCP STDIO** 将 AI 助手连接到任意数量的雷池 WAF 实例，支持公网 HTTPS 直连、回环地址 HTTP 以及内置进程内 SSH 隧道。项目采用 Cloudflare **Code Mode** 搜索与执行模型（仅暴露 `instances`、`search`、`execute` 三个工具），并在隔离的 **QuickJS WebAssembly** 沙箱（`@earendil-works/pi-codemode`）中执行模型代码。
+> **非官方声明**：本项目为独立的第三方 SafeLine（雷池 WAF）Model Context Protocol (MCP) 集成实现，与长亭科技（Chaitin Tech）**无任何官方关联、背书或维护关系**。禁止使用雷池/长亭官方商标或 Logo。
+
+**SafeLine MCP** 通过标准 **MCP STDIO** 将 AI 编码助手连接到任意数量的雷池 WAF 实例，支持公网 HTTPS 直连、回环地址 HTTP 以及进程内 SSH 隧道——全程仅暴露 **3 个工具（`instances`、`search`、`execute`）**，模型代码运行在隔离的 **QuickJS WebAssembly** 沙箱（`@earendil-works/pi-codemode`）中。
+
+## 为什么采用 Code Mode？
+
+如果把雷池白名单中的 `162` 个接口逐一注册为 MCP 工具，仅 `tools/list` 元数据就会膨胀到 **`54,320` 字节（约 `13,580` tokens）**，且像 `GET /api/open/site` 这样的接口会返回约 `130 KB+` 的应用图标 Base64 数据。SafeLine MCP 将 `tools/list` 压缩到 **`3,668` 字节（约 `917` tokens，上下文开销降低 93.25%）**，并让模型在无网络、无状态切换的 QuickJS WASM Worker 中完成过滤与字段裁剪后再返回精简结果。
+
+```text
+MCP 客户端（STDIO JSON-RPC）
+  └─▶ instances / search / execute
+        ├─ QuickJS WASM Worker（无网络权限、无 Node 全局对象、单次无状态）
+        └─ 宿主 RequestGuard + 密钥脱敏 + 236 项静态白名单
+             └─ 宿主 HTTP(S) / ssh2.forwardOut + 仅宿主注入 X-SLCE-API-TOKEN ─▶ 雷池 WAF
+```
 
 ## 核心特性
 
-- **仅三个工具**：`instances`、`search`、`execute`，大幅降低 `tools/list` 上下文占用，同时覆盖全部已审查 API。
-- **默认只读**：所有实例默认 `--permission readonly`；只有显式设置 `full` 时才允许执行白名单内的写入操作。
-- **236 项接口逐条审查**：针对雷池 `v9.4.7` Swagger 全部 236 个操作建立静态白名单（`readonly` / `full` / `denied`），在任何模式下均禁止访问 Token、用户、认证源密钥、TOTP、许可证、私钥证书、SSRF 及二进制下载接口（详见 [docs/api-audit.md](docs/api-audit.md)）。
-- **多实例与自动 SSH 隧道**：通过可重复的 `--instance` JSON 参数连接多套实例；内置 `ssh2.forwardOut` 隧道（不监听本地端口、不调用外部 `ssh` 进程、不开启远端 shell）。
-- **强沙箱与传输隔离**：QuickJS WASM Worker 线程隔离（`60s` 超时、`64 MiB` 内存上限、全局最多 `4` 个活跃 Worker、单次 `execute` 最多 `50` 次请求 / `4` 并发）、仅宿主注入 `X-SLCE-API-TOKEN`、严格校验 `known_hosts` / SHA-256 指纹、响应体 `4 MiB` 流式硬上限。
+- **仅三个工具**：`instances`、`search`、`execute`（`stdout` 严格保留给 JSON-RPC）。
+- **默认只读**：所有实例默认 `--permission readonly`；变更类接口必须显式开启 `--permission full`。
+- **236 项逐条审查白名单**：`83` 个只读、`79` 个 `full` 写操作、`74` 个全模式拒绝（详见 [docs/api-audit.md](docs/api-audit.md)），任何模式下均禁止访问鉴权、Token、用户、TOTP、许可证、私钥证书、SSRF 及原始二进制下载端点。
+- **多实例与进程内 SSH 隧道**：通过 `--instance` 混合直连与 SSH 隧道实例，基于 `ssh2.forwardOut` 直连对端地址（不监听本地端口、不调用外部 `ssh`、不开启远端 shell）。
+- **纵深隔离与防泄漏**：QuickJS WASM 资源限额、仅宿主注入 `X-SLCE-API-TOKEN`、拒绝 3xx 重定向、AJV 类型/格式强校验、`known_hosts` / SHA-256 指纹校验以及日志与响应秘密自动脱敏。
 
-## 兼容矩阵
+---
 
-| 组件                | 支持基线                                                                                                        |
-| ------------------- | --------------------------------------------------------------------------------------------------------------- |
-| 雷池 WAF (SafeLine) | 基于 `v9.4.7` Swagger 2.0（`156` 路径、`236` 操作、`270` 定义）审查；支持 Swagger 2.0 与 OpenAPI `3.x` 自动发现 |
-| Node.js             | `>= 24.0.0`（Node 24 LTS）                                                                                      |
-| 包管理器            | `pnpm@12.26.0`（冻结锁文件与供应链安全策略）；最终用户兼容 `npm` / `npx`                                        |
-| 操作系统            | Linux、macOS、Windows                                                                                           |
-| MCP 传输            | STDIO（`@modelcontextprotocol/sdk` `1.32.2`）                                                                   |
+## 快速开始
 
-## 安装与使用
-
-> **发布前提示**：正式发布到 npm 前，请先将示例与 `package.json` 中的 `@<owner>/safeline-mcp` 替换为维护者实际拥有的 npm scope。
-
-### 单实例模式（默认 `readonly`）
+先在环境中导出雷池 API Token（推荐从**只读 Token** 开始）：
 
 ```bash
 export SAFELINE_TOKEN="<your-safeline-api-token>"
-npx -y @<owner>/safeline-mcp --url https://waf.example.com:9443
 ```
 
-### 多实例与 SSH 隧道混合配置
+### Claude Code CLI 一键添加
 
 ```bash
-export WAF_HK_TOKEN="<hk-token>"
-export WAF_US_TOKEN="<us-token>"
-npx -y @<owner>/safeline-mcp \
-  --instance '{"name":"hk","url":"https://127.0.0.1:9443","ssh":"admin@hk.example.com","tokenEnv":"WAF_HK_TOKEN","insecure":true}' \
-  --instance '{"name":"us","url":"https://waf.example.com:9443","tokenEnv":"WAF_US_TOKEN","permission":"full"}'
+claude mcp add safeline \
+  -e SAFELINE_TOKEN="<your-safeline-api-token>" \
+  -- npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443
 ```
 
-## CLI 参数说明
+### Codex / Cursor / Claude Desktop（`mcpServers` JSON）
 
-### 单实例参数
+```json
+{
+  "mcpServers": {
+    "safeline": {
+      "command": "npx",
+      "args": ["-y", "@zeyrme/safeline-mcp", "--url", "https://waf.example.com:9443"],
+      "env": {
+        "SAFELINE_TOKEN": "<your-safeline-api-token>"
+      }
+    }
+  }
+}
+```
 
-| 参数                       | 默认值           | 说明                                                                                                                                                                 |
-| -------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--url <url>`              | 必填             | 绝对 `http://` 或 `https://` 管理端地址（禁止 query、fragment 和 userinfo）。未启用 `--ssh` 时，明文 `http://` 仅允许回环地址（`127.0.0.0/8`、`localhost`、`::1`）。 |
-| `--name <name>`            | `default`        | 实例名称（`[a-zA-Z0-9._-]{1,64}`）。                                                                                                                                 |
-| `--token-env <envVar>`     | `SAFELINE_TOKEN` | 存放 `X-SLCE-API-TOKEN` 的环境变量名称（禁止直接在命令行传入 Token）。                                                                                               |
-| `--permission <level>`     | `readonly`       | `readonly` 或 `full`。                                                                                                                                               |
-| `--ssh <user@host[:port]>` | -                | 可选 SSH 隧道（默认端口 `22`；IPv6 需加方括号，如 `admin@[::1]:2222`）。指定后目标 `--url` 从 SSH 服务端所在网络解析并连接。                                         |
-| `--ssh-key <path>`         | -                | 可选私钥路径（支持 `~`）。未指定时依次尝试 `SSH_AUTH_SOCK` 和 `~/.ssh/id_{ed25519,ecdsa,rsa}`。                                                                      |
-| `--ssh-fingerprint <fp>`   | -                | 可选 OpenSSH `SHA256:...` 主机密钥指纹；未指定时匹配系统 `known_hosts`，拒绝未知主机。                                                                               |
-| `--insecure`               | `false`          | 仅跳过当前实例的 HTTPS 证书校验（会在 `stderr` 输出风险警告，不影响 SSH 主机验证）。                                                                                 |
-| `--swagger-url <url>`      | 自动发现         | 可选同源 Swagger/OpenAPI JSON 路径或同源完整 URL 覆盖。                                                                                                              |
+### Zed（`settings.json`）与 PI（`~/.pi/agent/mcp.json`）
 
-### 多实例参数
+<details>
+<summary>展开 Zed 与 PI 客户端配置</summary>
 
-- `--instance <json>`（可重复传入，与单实例参数互斥）：JSON 对象支持 `name`、`url`、`tokenEnv`、`permission`、`ssh`、`sshKey`、`sshFingerprint`、`insecure`、`swaggerUrl`。启动时严格拒绝未知字段、重复实例名或缺失 Token。
+**Zed（`settings.json` 中的 `context_servers`）**
 
-## MCP 客户端配置示例
+```json
+{
+  "context_servers": {
+    "safeline": {
+      "command": {
+        "path": "npx",
+        "args": ["-y", "@zeyrme/safeline-mcp", "--url", "https://waf.example.com:9443"],
+        "env": {
+          "SAFELINE_TOKEN": "<your-safeline-api-token>"
+        }
+      }
+    }
+  }
+}
+```
 
-> 说明：以下配置均符合对应客户端的标准 `command` / `args` / `env` MCP 格式，并已在本地通过完整 MCP STDIO 协议握手与端到端测试验证。
-
-### Claude Code / Codex（`mcpServers` JSON）
+**PI（`~/.pi/agent/mcp.json`）**
 
 ```json
 {
@@ -78,9 +99,37 @@ npx -y @<owner>/safeline-mcp \
       "command": "npx",
       "args": [
         "-y",
-        "@<owner>/safeline-mcp",
+        "@zeyrme/safeline-mcp",
+        "--url",
+        "https://waf.example.com:9443",
+        "--permission",
+        "readonly"
+      ],
+      "env": {
+        "SAFELINE_TOKEN": "<your-safeline-api-token>"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+### 多实例与 SSH 堡垒机混合配置
+
+<details>
+<summary>展开多实例与 SSH 隧道示例（含 <code>readonly</code> / <code>full</code> 分级）</summary>
+
+```json
+{
+  "mcpServers": {
+    "safeline": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@zeyrme/safeline-mcp",
         "--instance",
-        "{\"name\":\"hk\",\"url\":\"https://127.0.0.1:9443\",\"ssh\":\"admin@hk.example.com\",\"tokenEnv\":\"WAF_HK_TOKEN\",\"insecure\":true}",
+        "{\"name\":\"hk\",\"url\":\"https://127.0.0.1:9443\",\"ssh\":\"root@bastion.example.com:2201\",\"tokenEnv\":\"WAF_HK_TOKEN\",\"insecure\":true}",
         "--instance",
         "{\"name\":\"us\",\"url\":\"https://waf.example.com:9443\",\"tokenEnv\":\"WAF_US_TOKEN\",\"permission\":\"full\"}"
       ],
@@ -93,70 +142,129 @@ npx -y @<owner>/safeline-mcp \
 }
 ```
 
-### Zed（`settings.json` 中的 `context_servers`）
+</details>
 
-```json
-{
-  "context_servers": {
-    "safeline": {
-      "command": {
-        "path": "npx",
-        "args": ["-y", "@<owner>/safeline-mcp", "--url", "https://waf.example.com:9443"],
-        "env": {
-          "SAFELINE_TOKEN": "<token>"
-        }
-      }
-    }
-  }
-}
+### 从本地源码直接运行（发版前或本地调试）
+
+<details>
+<summary>编译后直接通过 <code>node dist/cli/index.js</code> 接入客户端</summary>
+
+```bash
+corepack pnpm install --frozen-lockfile
+corepack pnpm run build
 ```
-
-### PI（`~/.pi/agent/mcp.json`）
 
 ```json
 {
   "mcpServers": {
     "safeline": {
-      "command": "npx",
+      "command": "node",
       "args": [
-        "-y",
-        "@<owner>/safeline-mcp",
+        "/abs/path/to/SafeLine-MCP/dist/cli/index.js",
         "--url",
-        "https://waf.example.com:9443",
-        "--permission",
-        "readonly"
+        "https://waf.example.com:9443"
       ],
       "env": {
-        "SAFELINE_TOKEN": "<token>"
+        "SAFELINE_TOKEN": "<your-safeline-api-token>"
       }
     }
   }
 }
 ```
 
-## 工具说明
+</details>
 
-1. **`instances()`**：返回所有实例的 `{ name, status, permission, docsStatus, availableOperations, error? }`，绝不返回 Token 或内部地址。
-2. **`search({ instance?, code, truncate? })`**：在无网络权限的 QuickJS WASM 沙箱中执行 JS 异步函数体，通过 `await safeline.schema()` 检索和筛选已授权 API schema。
-3. **`execute({ instance?, code, truncate? })`**：在 QuickJS WASM 沙箱中通过 `await safeline.request({ method, path, query?, body?, headers? })` 调用已授权 API。路径必须是规范 API 路径（例如 `/api/open/events`），单实例可省略 `instance`，多实例必须指定。
+---
+
+## 常见对话示例与 Code Mode 实战
+
+接入后你可以直接这样向 AI 提问：
+
+- **“检查所有雷池实例的就绪状态和当前权限级别。”** → 调用 `instances()`
+- **“列出当前防护的应用名称、域名和拦截数，不要返回图标 Base64。”** → `search()` 查表后在 `execute()` 中做字段投影
+- **“分页拉取最近 20 条攻击事件并按站点或规则汇总。”** → 在 `execute()` 沙箱内一次请求或并发汇总
+- **“尝试新建一条防护规则。”** → 在默认 `--permission readonly` 下，请求会在发起网络前被本地 Guard 直接拦截（`PERMISSION_DENIED`）
+
+由于雷池列表接口（例如 `GET /api/open/site`）普遍采用两层信封 `{ data: { data: [...], total }, err, msg }` 且条目中包含大体积 `icon` Base64 字段，模型可在 `execute()` 中精准裁剪输出：
+
+```js
+const res = await safeline.request({ method: "GET", path: "/api/open/site" });
+const sites = res.data?.data?.data ?? [];
+return {
+  total: res.data?.data?.total ?? 0,
+  sites: sites.map((s) => ({
+    id: s.id,
+    title: s.title,
+    domains: s.server_names,
+    enabled: s.is_enabled,
+    requests: s.req_value,
+    blocked: s.denied_value,
+  })),
+};
+```
+
+---
+
+## 工具一览
+
+| 工具        | 入参                             | 说明                                                                                                                            |
+| ----------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `instances` | _(无)_                           | 返回 `[{ name, status, permission, docsStatus, availableOperations, error? }]`，绝不泄露 Token 或内网拓扑。                     |
+| `search`    | `{ instance?, code, truncate? }` | 在无网络 QuickJS WASM 中执行异步 JS，通过 `await safeline.schema()` 搜索并阅读当前权限可见的 API Schema。                       |
+| `execute`   | `{ instance?, code, truncate? }` | 在 QuickJS WASM 中通过 `await safeline.request({ method, path, query?, body?, headers? })` 发起经白名单与 AJV 校验的 API 调用。 |
+
+---
+
+## CLI 参数与多实例配置
+
+### 单实例参数
+
+| 参数                       | 默认值           | 说明                                                                                                                                                         |
+| -------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--url <url>`              | 必填             | 绝对 `http://` 或 `https://` 地址（禁止 query、fragment、userinfo）。未启用 `--ssh` 时，明文 `http://` 仅允许回环主机（`127.0.0.0/8`、`localhost`、`::1`）。 |
+| `--name <name>`            | `default`        | 实例名称（`[a-zA-Z0-9._-]{1,64}`）。                                                                                                                         |
+| `--token-env <envVar>`     | `SAFELINE_TOKEN` | 存放 `X-SLCE-API-TOKEN` 的环境变量名。                                                                                                                       |
+| `--permission <level>`     | `readonly`       | `readonly` 或 `full`。                                                                                                                                       |
+| `--ssh <user@host[:port]>` | -                | SSH 隧道（默认端口 `22`；IPv6 需用方括号如 `admin@[::1]:2222`），指定后目标 `--url` 在 SSH 远端解析。                                                        |
+| `--ssh-key <path>`         | -                | 显式私钥路径（支持 `~`）。未指定时先探测并尝试可达的 `SSH_AUTH_SOCK`，再依次回退 `~/.ssh/id_{ed25519,ecdsa,rsa}`。                                           |
+| `--ssh-fingerprint <fp>`   | -                | OpenSSH `SHA256:...` 主机密钥指纹；未指定时校验系统 `known_hosts` 并拒绝未知主机。                                                                           |
+| `--insecure`               | `false`          | **仅跳过当前实例的 HTTPS 证书校验**（会在 `stderr` 打印警告，不影响 SSH 主机校验）。                                                                         |
+| `--swagger-url <url>`      | 自动发现         | 可选同源 Swagger/OpenAPI JSON 路径或完整 URL 覆盖。                                                                                                          |
+
+### 多实例模式（`--instance`）
+
+可重复传入 `--instance <json>`（与单实例参数互斥），支持键：`name`、`url`、`tokenEnv`、`permission`、`ssh`、`sshKey`、`sshFingerprint`、`insecure`、`swaggerUrl`。启动时严格拒绝未知字段、重复实例名及空 Token。
+
+---
 
 ## SSH、自签证书与故障排查
 
-- **SSH Agent 与私钥**：未传 `--ssh-key` 时自动尝试 `SSH_AUTH_SOCK` 及 `~/.ssh/id_ed25519`、`~/.ssh/id_ecdsa`、`~/.ssh/id_rsa`；禁用交互式密码输入提示。
-- **主机验证（`known_hosts`）**：支持标准主机条目、`[host]:port`、逗号分隔主机模式、哈希条目（`|1|...`）和 `@revoked` 撤销标记；若需固定主机指纹，可通过 `--ssh-fingerprint SHA256:...` 指定，系统不会自动信任或写入新主机。
-- **自签证书**：雷池管理端常见自签 TLS 证书，推荐通过 `NODE_EXTRA_CA_CERTS` 信任 CA，或仅在需要的实例上启用 `--insecure`。
-- **HTTP 200 业务错误**：雷池部分接口在失败时返回 HTTP `200` 且响应 JSON 中含非空 `err` 字段；本服务会准确识别并报错，而仅含 `msg` 且无 `err` 的响应视作正常。
+- **自签 HTTPS 证书**：雷池管理端常见自签证书。优先通过 Node 24 原生 `--use-system-ca` 或 `NODE_EXTRA_CA_CERTS=/path/to/ca.pem` 信任证书，仅在确有需要时对特定实例启用 `--insecure`。
+- **SSH Agent 与私钥回退**：当环境变量 `SSH_AUTH_SOCK` 存在（如 macOS `launchd`）但 Agent 中只有其他无关密钥或 socket 已失效时，程序会自动探测连通性并通过 `ssh2` `authHandler` 无缝回退到本地 `~/.ssh/id_{ed25519,ecdsa,rsa}`。交互式私钥密码输入保持禁用。
+- **`known_hosts` 校验**：支持普通主机、`[host]:port`、逗号列表、哈希 `|1|...` 条目与 `@revoked` 撤销标记（全文件扫描，撤销优先），绝不自动信任未知主机。
+- **HTTP 200 `{ err }` 业务错误**：雷池许多接口在业务失败时仍返回 HTTP `200`，并在 JSON 中附带非空 `err` 字段；本服务会自动将其识别为错误，而 `{ err: null, msg: "..." }` 视为正常。
 
-## 开发与验收
+---
+
+## 文档与开发
+
+| 文档                                                               | 说明                                                  |
+| ------------------------------------------------------------------ | ----------------------------------------------------- |
+| [docs/architecture.md](docs/architecture.md)                       | 信任边界、SSH 隧道机制、雷池双层响应与 Code Mode 隔离 |
+| [docs/api-audit.md](docs/api-audit.md)                             | 236 个 SafeLine WAF 操作的完整分级审计表              |
+| [docs/testing-and-performance.md](docs/testing-and-performance.md) | 质量门禁、供应链审计、覆盖率与实测性能基准            |
+| [SECURITY.md](SECURITY.md)                                         | 漏洞反馈流程与安全模型概要                            |
+| [CONTRIBUTING.md](CONTRIBUTING.md)                                 | 开发环境、测试覆盖率门槛与提交流程                    |
+| [CHANGELOG.md](CHANGELOG.md)                                       | 版本变更记录                                          |
 
 ```bash
 corepack pnpm install --frozen-lockfile
 corepack pnpm run check        # Biome 格式/Lint + tsc + knip + Vitest 覆盖率
-corepack pnpm run test:e2e     # STDIO 与传输端到端测试
-corepack pnpm run build        # 编译生成 dist/
-corepack pnpm run verify:pack  # 在干净临时目录安装本地 tarball 并验证 MCP STDIO 握手
+corepack pnpm run test:e2e     # STDIO 与 HTTP/HTTPS/SSH2 端到端测试
+corepack pnpm run build        # 编译 dist/
+corepack pnpm run verify:pack  # 本地打包、干净目录安装并验证 MCP STDIO 握手
 ```
 
-## 许可证与声明
+## 许可证
 
-本项目基于 [Apache License 2.0](LICENSE) 开源，第三方依赖版权声明见 [NOTICE](NOTICE)。
+基于 [Apache License 2.0](LICENSE) 开源，第三方依赖声明见 [NOTICE](NOTICE)。

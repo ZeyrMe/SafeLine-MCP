@@ -1,75 +1,96 @@
 # SafeLine MCP (Unofficial)
 
-> **Unofficial Notice**: This is an independent, third-party Model Context Protocol (MCP) server for SafeLine WAF (雷池). It is **not** affiliated with, endorsed by, or maintained by Chaitin Tech (长亭科技). Do not use official Chaitin/SafeLine logos or represent this project as an official integration.
+[![npm version](https://img.shields.io/npm/v/%40zeyrme%2Fsafeline-mcp?color=cb3837)](https://www.npmjs.com/package/@zeyrme/safeline-mcp)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Node.js >=24](https://img.shields.io/badge/Node.js-%3E%3D24_LTS-339933?logo=node.js&logoColor=white)](.node-version)
+[![CI](https://github.com/ZeyrMe/SafeLine-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/ZeyrMe/SafeLine-MCP/actions/workflows/ci.yml)
+[![MCP: 3 Tools (Code Mode)](https://img.shields.io/badge/MCP-3_Tools_(Code_Mode)-6e56cf)](docs/architecture.md)
+[![Default: readonly](https://img.shields.io/badge/Default-readonly_(236_ops_audited)-0e8a16)](docs/api-audit.md)
 
-[中文文档 (README.zh-CN.md)](README.zh-CN.md) · [Architecture](docs/architecture.md) · [API Audit (236 ops)](docs/api-audit.md) · [Security Policy](SECURITY.md)
+[简体中文 (README.zh-CN.md)](README.zh-CN.md) · [Architecture](docs/architecture.md) · [API Audit (236 ops)](docs/api-audit.md) · [Benchmarks](docs/testing-and-performance.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
-SafeLine MCP connects AI assistants over **MCP STDIO** to any number of SafeLine WAF instances via direct HTTPS, loopback HTTP, or automatic in-process SSH tunnels. Instead of registering hundreds of bloated MCP tools, it uses the **Code Mode** model (`instances`, `search`, `execute`) backed by an isolated **QuickJS WebAssembly** sandbox (`@earendil-works/pi-codemode`).
+> **Unofficial Notice**: Independent, third-party Model Context Protocol (MCP) server for SafeLine WAF (雷池). **Not** affiliated with, endorsed by, or maintained by Chaitin Tech (长亭科技). Do not use official Chaitin/SafeLine trademarks or logos.
 
-## Key Features
+**SafeLine MCP** connects AI coding assistants over **MCP STDIO** to one or more SafeLine WAF instances via direct HTTPS, loopback HTTP, or automatic in-process SSH tunnels—using only **three tools (`instances`, `search`, `execute`)** powered by an isolated **QuickJS WebAssembly** sandbox (`@earendil-works/pi-codemode`).
 
-- **Three Tools Only**: `instances`, `search`, and `execute`—keeping MCP `tools/list` context overhead minimal while covering the full audited SafeLine API.
-- **Read-Only by Default**: Instances default to `readonly`; mutating WAF/site/policy endpoints require explicit `--permission full` per instance.
-- **236-Operation Audited Whitelist**: Every operation from SafeLine WAF `v9.4.7` Swagger is manually reviewed (`readonly` / `full` / `denied`), blocking token/auth/user/TOTP/license/private-key/SSRF/binary-download endpoints in all modes ([docs/api-audit.md](docs/api-audit.md)).
-- **Multi-Instance & Automatic SSH Tunneling**: Connect multiple instances concurrently via `--instance` JSON flags with built-in `ssh2.forwardOut` tunneling (no local port forwarding, no external `ssh` binary, no remote shell).
-- **Strong Sandbox & Transport Isolation**: QuickJS WASM worker threads (`60s` timeout, `64 MiB` heap, `4` global workers, `50` requests / `4` concurrent per `execute`), host-only `X-SLCE-API-TOKEN` injection, strict `known_hosts` / SHA-256 fingerprint verification, and `4 MiB` streaming response caps.
+## Why Code Mode?
 
-## Compatibility Matrix
+Registering all `162` allowed SafeLine WAF APIs as individual MCP tools balloons `tools/list` to **`54,320` bytes (~`13,580` tokens)**, and endpoints like `GET /api/open/site` embed `~130 KB+` of Base64 app icons in raw responses. SafeLine MCP keeps `tools/list` at **`3,668` bytes (~`917` tokens — a 93.25% reduction)** and lets the model filter, aggregate, and project only needed fields inside a stateless QuickJS WASM worker before anything reaches the context window.
 
-| Component         | Supported Baseline                                                                                                            |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| SafeLine WAF      | Tested against `v9.4.7` Swagger 2.0 (`156` paths, `236` operations, `270` definitions); also supports OpenAPI `3.x` discovery |
-| Node.js           | `>= 24.0.0` (Node 24 LTS)                                                                                                     |
-| Package Manager   | `pnpm@12.26.0` (frozen lockfile + supply-chain policy); `npm` / `npx` compatible for end users                                |
-| Operating Systems | Linux, macOS, Windows                                                                                                         |
-| MCP Transport     | STDIO (`@modelcontextprotocol/sdk` `1.32.2`)                                                                                  |
+```text
+MCP Client (STDIO JSON-RPC)
+  └─▶ instances / search / execute
+        ├─ QuickJS WASM Worker (no network, no Node APIs, stateless)
+        └─ Host RequestGuard + Secret Redaction + 236-Op Whitelist
+             └─ Host HTTP(S) / ssh2.forwardOut + X-SLCE-API-TOKEN ─▶ SafeLine WAF
+```
 
-## Installation & Usage
+## Key Capabilities
 
-> **Publishing Note**: Before publishing to npm, replace the `@<owner>/safeline-mcp` placeholder in examples and `package.json` with your actual owned npm scope.
+- **Three Tools Only**: `instances`, `search`, and `execute` over STDIO (`stdout` strictly JSON-RPC).
+- **Read-Only by Default**: Every instance defaults to `readonly`; mutating operations require explicit `--permission full`.
+- **236-Operation Audited Whitelist**: `83 readonly`, `79 full`, `74 denied` ([docs/api-audit.md](docs/api-audit.md)). Auth, tokens, users, TOTP, licenses, private-key certificates, SSRF, and raw binary downloads are blocked in all modes.
+- **Multi-Instance & In-Process SSH Tunneling**: Mix direct and SSH-tunneled instances via `--instance`, using `ssh2.forwardOut` without local port listeners, external `ssh` binaries, or remote shells.
+- **Defense-in-Depth Isolation**: QuickJS WASM resource caps, host-only `X-SLCE-API-TOKEN` injection, redirect rejection, AJV schema validation, `known_hosts` / SHA-256 host pinning, and automatic secret/log redaction.
 
-### Single Instance (Default `readonly`)
+---
+
+## Quick Start
+
+Export a SafeLine API token (use a **readonly** token to start):
 
 ```bash
 export SAFELINE_TOKEN="<your-safeline-api-token>"
-npx -y @<owner>/safeline-mcp --url https://waf.example.com:9443
 ```
 
-### Multi-Instance with SSH Tunnel & Mixed Permissions
+### Claude Code CLI
 
 ```bash
-export WAF_HK_TOKEN="<hk-token>"
-export WAF_US_TOKEN="<us-token>"
-npx -y @<owner>/safeline-mcp \
-  --instance '{"name":"hk","url":"https://127.0.0.1:9443","ssh":"admin@hk.example.com","tokenEnv":"WAF_HK_TOKEN","insecure":true}' \
-  --instance '{"name":"us","url":"https://waf.example.com:9443","tokenEnv":"WAF_US_TOKEN","permission":"full"}'
+claude mcp add safeline \
+  -e SAFELINE_TOKEN="<your-safeline-api-token>" \
+  -- npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443
 ```
 
-## CLI Reference
+### Codex / Cursor / Claude Desktop (`mcpServers` JSON)
 
-### Single-Instance Flags
+```json
+{
+  "mcpServers": {
+    "safeline": {
+      "command": "npx",
+      "args": ["-y", "@zeyrme/safeline-mcp", "--url", "https://waf.example.com:9443"],
+      "env": {
+        "SAFELINE_TOKEN": "<your-safeline-api-token>"
+      }
+    }
+  }
+}
+```
 
-| Flag                       | Default          | Description                                                                                                                                                                                  |
-| -------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--url <url>`              | Required         | Absolute `http://` or `https://` SafeLine management URL (no query, fragment, or userinfo). Plain `http://` without `--ssh` is allowed only on loopback (`127.0.0.0/8`, `localhost`, `::1`). |
-| `--name <name>`            | `default`        | Instance identifier (`[a-zA-Z0-9._-]{1,64}`).                                                                                                                                                |
-| `--token-env <envVar>`     | `SAFELINE_TOKEN` | Environment variable name holding the `X-SLCE-API-TOKEN` value.                                                                                                                              |
-| `--permission <level>`     | `readonly`       | `readonly` or `full`.                                                                                                                                                                        |
-| `--ssh <user@host[:port]>` | -                | Optional SSH tunnel (`port` defaults to `22`; IPv6 requires brackets, e.g. `admin@[::1]:2222`). Target `--url` is resolved/connected from the SSH host.                                      |
-| `--ssh-key <path>`         | -                | Optional private key path (supports `~`). Falls back to `SSH_AUTH_SOCK` or default `~/.ssh/id_{ed25519,ecdsa,rsa}`.                                                                          |
-| `--ssh-fingerprint <fp>`   | -                | Optional OpenSSH `SHA256:...` host key fingerprint. If omitted, verifies against system `known_hosts`. Unknown hosts are always rejected.                                                    |
-| `--insecure`               | `false`          | Skip TLS certificate verification **only for this instance's HTTPS requests** (prints a warning to `stderr`; does not weaken SSH host verification).                                         |
-| `--swagger-url <url>`      | Auto-discover    | Optional same-origin Swagger/OpenAPI JSON path or URL override.                                                                                                                              |
+### Zed (`context_servers` in `settings.json`) & PI (`~/.pi/agent/mcp.json`)
 
-### Multi-Instance Flag
+<details>
+<summary>Show Zed &amp; PI configurations</summary>
 
-- `--instance <json>` (repeatable, mutually exclusive with single-instance flags): JSON object supporting `name`, `url`, `tokenEnv`, `permission`, `ssh`, `sshKey`, `sshFingerprint`, `insecure`, and `swaggerUrl`. Unknown fields, duplicate names, and missing env tokens are rejected at startup.
+**Zed (`settings.json`)**
 
-## MCP Client Configuration Examples
+```json
+{
+  "context_servers": {
+    "safeline": {
+      "command": {
+        "path": "npx",
+        "args": ["-y", "@zeyrme/safeline-mcp", "--url", "https://waf.example.com:9443"],
+        "env": {
+          "SAFELINE_TOKEN": "<your-safeline-api-token>"
+        }
+      }
+    }
+  }
+}
+```
 
-> Note: The JSON configurations below follow each client's standard MCP `command` / `args` / `env` schema and have been verified at the protocol level via MCP STDIO E2E tests (`InMemoryTransport` + spawned binary handshake).
-
-### Claude Code / Codex (`mcpServers` JSON)
+**PI (`~/.pi/agent/mcp.json`)**
 
 ```json
 {
@@ -78,9 +99,37 @@ npx -y @<owner>/safeline-mcp \
       "command": "npx",
       "args": [
         "-y",
-        "@<owner>/safeline-mcp",
+        "@zeyrme/safeline-mcp",
+        "--url",
+        "https://waf.example.com:9443",
+        "--permission",
+        "readonly"
+      ],
+      "env": {
+        "SAFELINE_TOKEN": "<your-safeline-api-token>"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+### Multi-Instance with SSH Bastion & Mixed Permissions
+
+<details>
+<summary>Show multi-instance + SSH tunnel configuration</summary>
+
+```json
+{
+  "mcpServers": {
+    "safeline": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@zeyrme/safeline-mcp",
         "--instance",
-        "{\"name\":\"hk\",\"url\":\"https://127.0.0.1:9443\",\"ssh\":\"admin@hk.example.com\",\"tokenEnv\":\"WAF_HK_TOKEN\",\"insecure\":true}",
+        "{\"name\":\"hk\",\"url\":\"https://127.0.0.1:9443\",\"ssh\":\"root@bastion.example.com:2201\",\"tokenEnv\":\"WAF_HK_TOKEN\",\"insecure\":true}",
         "--instance",
         "{\"name\":\"us\",\"url\":\"https://waf.example.com:9443\",\"tokenEnv\":\"WAF_US_TOKEN\",\"permission\":\"full\"}"
       ],
@@ -93,70 +142,129 @@ npx -y @<owner>/safeline-mcp \
 }
 ```
 
-### Zed (`context_servers` in `settings.json`)
+</details>
 
-```json
-{
-  "context_servers": {
-    "safeline": {
-      "command": {
-        "path": "npx",
-        "args": ["-y", "@<owner>/safeline-mcp", "--url", "https://waf.example.com:9443"],
-        "env": {
-          "SAFELINE_TOKEN": "<token>"
-        }
-      }
-    }
-  }
-}
+### Run Directly from Local Source (Pre-Publish / Development)
+
+<details>
+<summary>Build once and point your MCP client to <code>dist/cli/index.js</code></summary>
+
+```bash
+corepack pnpm install --frozen-lockfile
+corepack pnpm run build
 ```
-
-### PI (`~/.pi/agent/mcp.json`)
 
 ```json
 {
   "mcpServers": {
     "safeline": {
-      "command": "npx",
+      "command": "node",
       "args": [
-        "-y",
-        "@<owner>/safeline-mcp",
+        "/abs/path/to/SafeLine-MCP/dist/cli/index.js",
         "--url",
-        "https://waf.example.com:9443",
-        "--permission",
-        "readonly"
+        "https://waf.example.com:9443"
       ],
       "env": {
-        "SAFELINE_TOKEN": "<token>"
+        "SAFELINE_TOKEN": "<your-safeline-api-token>"
       }
     }
   }
 }
 ```
 
-## Tools Overview
+</details>
 
-1. **`instances()`**: Returns `{ instances: [{ name, status, permission, docsStatus, availableOperations, error? }] }`. Never leaks tokens or internal host addresses.
-2. **`search({ instance?, code, truncate? })`**: Runs an async JS function body inside QuickJS WASM with `await safeline.schema()` (no network access).
-3. **`execute({ instance?, code, truncate? })`**: Runs an async JS function body inside QuickJS WASM with `await safeline.request({ method, path, query?, body?, headers? })`. Paths must be canonical SafeLine API paths (e.g. `/api/open/events`).
+---
+
+## Example Prompts & Code Mode in Action
+
+Once connected, you can ask your assistant:
+
+- _"Check which SafeLine instances are ready and inspect their permission level."_ → calls `instances()`
+- _"List all protected sites with request/deny counts, without returning icon blobs."_ → calls `search()` then projects fields in `execute()`
+- _"Find the 20 latest attack events and group them by rule or source IP."_ → paginates `/api/open/events` in `execute()`
+- _"Try creating a site on the readonly instance."_ → blocked locally by `RequestGuard` (`PERMISSION_DENIED`) before any network I/O
+
+For example, SafeLine's `GET /api/open/site` returns a double-enveloped payload `{ data: { data: [...], total }, err, msg }` where each site may carry a large `icon` data URL. Inside `execute()`, the model retrieves only what matters:
+
+```js
+const res = await safeline.request({ method: "GET", path: "/api/open/site" });
+const sites = res.data?.data?.data ?? [];
+return {
+  total: res.data?.data?.total ?? 0,
+  sites: sites.map((s) => ({
+    id: s.id,
+    title: s.title,
+    domains: s.server_names,
+    enabled: s.is_enabled,
+    requests: s.req_value,
+    blocked: s.denied_value,
+  })),
+};
+```
+
+---
+
+## Tools
+
+| Tool        | Inputs                           | Behavior                                                                                                                                        |
+| ----------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `instances` | _(none)_                         | Returns `[{ name, status, permission, docsStatus, availableOperations, error? }]`. Never exposes tokens or internal host addresses.             |
+| `search`    | `{ instance?, code, truncate? }` | Runs async JS in a networkless QuickJS WASM worker with `await safeline.schema()` to inspect permitted endpoints and typed schemas.             |
+| `execute`   | `{ instance?, code, truncate? }` | Runs async JS in QuickJS WASM with `await safeline.request({ method, path, query?, body?, headers? })` validated against the whitelist and AJV. |
+
+---
+
+## Configuration & CLI Options
+
+### Single-Instance Flags
+
+| Flag                       | Default          | Description                                                                                                                                                             |
+| -------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--url <url>`              | Required         | Absolute `http://` or `https://` URL (no query, fragment, or userinfo). Direct `http://` without `--ssh` is restricted to loopback (`127.0.0.0/8`, `localhost`, `::1`). |
+| `--name <name>`            | `default`        | Instance identifier (`[a-zA-Z0-9._-]{1,64}`).                                                                                                                           |
+| `--token-env <envVar>`     | `SAFELINE_TOKEN` | Environment variable name holding `X-SLCE-API-TOKEN`.                                                                                                                   |
+| `--permission <level>`     | `readonly`       | `readonly` or `full`.                                                                                                                                                   |
+| `--ssh <user@host[:port]>` | -                | SSH tunnel (`port` defaults to `22`; IPv6 requires brackets, e.g. `admin@[::1]:2222`). Target `--url` connects from the SSH host.                                       |
+| `--ssh-key <path>`         | -                | Explicit SSH private key path (supports `~`). If omitted, tries reachable `SSH_AUTH_SOCK`, then falls back across `~/.ssh/id_{ed25519,ecdsa,rsa}`.                      |
+| `--ssh-fingerprint <fp>`   | -                | OpenSSH `SHA256:...` host key fingerprint. When omitted, verifies against system `known_hosts` and rejects unknown hosts.                                               |
+| `--insecure`               | `false`          | Skip TLS verification **only for this instance's HTTPS requests** (logs a `stderr` warning; does not affect SSH host verification).                                     |
+| `--swagger-url <url>`      | Auto-discover    | Same-origin Swagger/OpenAPI JSON path or URL override.                                                                                                                  |
+
+### Multi-Instance Mode (`--instance`)
+
+Pass `--instance <json>` repeatedly (mutually exclusive with single-instance flags). Supports keys: `name`, `url`, `tokenEnv`, `permission`, `ssh`, `sshKey`, `sshFingerprint`, `insecure`, `swaggerUrl`. Unknown properties, duplicate names, and missing env tokens fail fast at startup.
+
+---
 
 ## SSH, Certificates & Troubleshooting
 
-- **SSH Agent & Keys**: If `--ssh-key` is omitted, `safeline-mcp` checks `SSH_AUTH_SOCK` and then `~/.ssh/id_ed25519`, `~/.ssh/id_ecdsa`, and `~/.ssh/id_rsa`. Interactive passphrase prompts are intentionally disabled.
-- **Host Verification (`known_hosts`)**: Supports standard `host`, `[host]:port`, comma-separated patterns, hashed `|1|...` entries, and `@revoked` markers in `~/.ssh/known_hosts` and `/etc/ssh/ssh_known_hosts`. Use `ssh-keyscan -p <port> <host>` or `--ssh-fingerprint SHA256:...` to pin a host explicitly; unknown hosts are never auto-trusted.
-- **Self-Signed SafeLine Certificates**: SafeLine management UIs often use self-signed TLS certificates. Prefer pinning/trusting the CA via `NODE_EXTRA_CA_CERTS`, or pass `--insecure` only on the specific instance that needs it.
-- **HTTP 200 `{ err }` Errors**: SafeLine returns HTTP `200` with a non-empty `err` field for API-level errors; `safeline-mcp` detects and reports these cleanly while treating `{ msg: "..." }` without `err` as success.
+- **Self-Signed SafeLine Certificates**: SafeLine management ports commonly serve self-signed TLS certs. Prefer trusting your CA via Node 24's `--use-system-ca` or `NODE_EXTRA_CA_CERTS=/path/to/ca.pem`, or pass `--insecure` strictly on that instance.
+- **SSH Agent & Default Keys**: When `SSH_AUTH_SOCK` is present (e.g., macOS `launchd`) with unrelated keys or a stale socket, `safeline-mcp` probes socket reachability and automatically falls through from the agent to readable `~/.ssh/id_{ed25519,ecdsa,rsa}` keys via `ssh2`'s `authHandler`. Passphrase prompts are intentionally disabled.
+- **Host Verification (`known_hosts`)**: Supports standard `host`, `[host]:port`, comma patterns, hashed `|1|...` hosts, and `@revoked` overrides in `~/.ssh/known_hosts` and `/etc/ssh/ssh_known_hosts`. Unknown hosts are never auto-trusted.
+- **HTTP 200 `{ err }` Responses**: SafeLine reports API errors inside HTTP `200` JSON when `err` is non-empty; `{ err: null, msg: "..." }` is treated as success.
 
-## Development & Verification
+---
+
+## Documentation & Development
+
+| Document                                                           | Purpose                                                                            |
+| ------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
+| [docs/architecture.md](docs/architecture.md)                       | Trust boundaries, SSH tunneling, SafeLine envelope quirks, and Code Mode isolation |
+| [docs/api-audit.md](docs/api-audit.md)                             | Complete 236-operation SafeLine WAF security classification                        |
+| [docs/testing-and-performance.md](docs/testing-and-performance.md) | Verification gates, supply-chain audits, and local benchmarks                      |
+| [SECURITY.md](SECURITY.md)                                         | Vulnerability disclosure policy and security model summary                         |
+| [CONTRIBUTING.md](CONTRIBUTING.md)                                 | Setup, conventions, and coverage requirements                                      |
+| [CHANGELOG.md](CHANGELOG.md)                                       | Release history                                                                    |
 
 ```bash
 corepack pnpm install --frozen-lockfile
 corepack pnpm run check        # Biome format/lint + tsc + knip + Vitest coverage
-corepack pnpm run test:e2e     # STDIO & transport E2E tests
-corepack pnpm run build        # Build dist/
-corepack pnpm run verify:pack  # Install local tarball in clean temp dir and test STDIO MCP
+corepack pnpm run test:e2e     # Spawned STDIO & HTTP/HTTPS/SSH2 E2E suite
+corepack pnpm run build        # Compile dist/
+corepack pnpm run verify:pack  # Pack tarball, install cleanly, and verify STDIO MCP
 ```
 
-## License & Attribution
+## License
 
-Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for third-party dependency attributions.
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for third-party attributions.

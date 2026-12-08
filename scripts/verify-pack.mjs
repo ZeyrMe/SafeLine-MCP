@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 
 const rootDir = process.cwd();
+const packageJson = JSON.parse(readFileSync(path.join(rootDir, "package.json"), "utf8"));
+const packageNameParts = String(packageJson.name).split("/").filter(Boolean);
 const tempRoot = mkdtempSync(path.join(os.tmpdir(), "safeline-mcp-pack-"));
 
 function run(cmd, args, cwd) {
@@ -200,7 +202,7 @@ try {
   const installedBin = path.join(
     installDir,
     "node_modules",
-    "safeline-mcp",
+    ...packageNameParts,
     "dist",
     "cli",
     "index.js",

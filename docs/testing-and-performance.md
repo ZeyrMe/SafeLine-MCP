@@ -10,9 +10,9 @@ The `test`, `test:coverage`, and `test:e2e` scripts build the CLI before running
 | `corepack pnpm run lint`          | Biome 2.6.9 lint                                     | Zero errors/warnings                                                                                                                                                      |
 | `corepack pnpm run typecheck`     | `tsc -p tsconfig.json --noEmit`                      | Zero errors under strict TS (`skipLibCheck: false`, `exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`)                                                 |
 | `corepack pnpm run knip`          | Unused files, deps, exports                          | Zero unused exports/dependencies                                                                                                                                          |
-| `corepack pnpm run test:coverage` | All 15 unit/integration/E2E suites (`212` tests)     | Global `lines >= 85%` (`87.68%`), `stmts >= 85%` (`87.10%`), `funcs >= 85%` (`89.87%`), `branches >= 80%` (`81.40%`); `src/security/**/*.ts` `branches >= 95%` (`96.89%`) |
+| `corepack pnpm run test:coverage` | All 15 unit/integration/E2E suites (`212` tests)     | Global `lines >= 85%` (`87.88%`), `stmts >= 85%` (`87.22%`), `funcs >= 85%` (`89.45%`), `branches >= 80%` (`81.54%`); `src/security/**/*.ts` `branches >= 95%` (`96.89%`) |
 | `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2             | Full `instances` / `search` / `execute` protocol flow                                                                                                                     |
-| `corepack pnpm run verify:pack`   | `pnpm pack` -> clean temp `npm install` -> STDIO MCP | Valid tarball whitelist (`52` files), LF shebang, `0755` bin, `tools/list` = `["execute", "instances", "search"]`                                                         |
+| `corepack pnpm run verify:pack`   | `pnpm pack` -> clean temp `npm install` -> STDIO MCP | Valid tarball whitelist (`52` files, `zeyrme-safeline-mcp-1.0.0.tgz`), LF shebang, `0755` bin, `tools/list` = `["execute", "instances", "search"]`                        |
 
 ## Supply-Chain & License Verification
 
@@ -25,6 +25,15 @@ The `test`, `test:coverage`, and `test:e2e` scripts build the CLI before running
 - **SBOM**: Generated in `.github/workflows/release.yml` via `anchore/sbom-action` (`spdx-json`) alongside SHA-256 manifests (`syft`/`cdxgen` are not pre-installed in the local dev container).
 - **CI secret scanning**: Gitleaks `8.24.3` is downloaded with a pinned SHA-256 checksum and scans the complete history reachable from the checked-out commit, including the root commit, on both pushes and pull requests. `.gitleaksignore` identifies reviewed synthetic redaction-test findings by commit, file, rule, and line. Redacted SARIF reports are retained as workflow artifacts for 7 days; detected secrets or scanner errors fail the job.
 - **CodeQL**: The CI workflow uses workflow-based (advanced) setup and uploads analysis results to GitHub Code scanning with `security-events: write`. Code scanning is available for this public repository; private repositories require an eligible GitHub Code Security plan.
+
+## Live SafeLine Read-Only Verification
+
+Verified non-destructively (`--permission readonly` and read-only `GET` queries under explicit `--permission full`) against a live SafeLine WAF instance over both direct HTTPS tunnel and `ssh2` bastion (`<user>@<bastion>:2201` -> `127.0.0.1:9443`):
+
+- Self-signed HTTPS certificates are rejected cleanly without `--insecure` on both direct and SSH paths; per-instance `--insecure` emits `stderr` warnings and enables live Swagger discovery.
+- Omitting `--permission` defaults to `readonly` (`83` operations exposed), while `--permission full` exposes `162` operations (`83 readonly + 79 full`).
+- SSH host verification succeeded with both `~/.ssh/known_hosts` and explicit `--ssh-fingerprint`, and reachable `SSH_AUTH_SOCK` + ordered `authHandler` fallback authenticated cleanly via default private keys when unrelated agent keys were loaded.
+- `GET /api/open/site` returned `5` live protected applications (`data.data.data` pagination), while mutations (`POST`/`PUT`/`DELETE`), `denied` routes, traversal segments, and forbidden headers were blocked locally in `readonly` mode.
 
 ## Measured Benchmarks (Local Baseline)
 

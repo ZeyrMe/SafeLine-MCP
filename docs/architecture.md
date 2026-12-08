@@ -58,6 +58,8 @@ src/server/mcp-server.ts
 
 5. **Host Transport & SSH Boundary (`src/transport/`)**
    - `X-SLCE-API-TOKEN` and configured secrets are injected solely in the host HTTP client and scrubbed (including object keys and over-depth subtrees) from upstream response payloads, sandbox outputs, logs, and errors via `src/security/redact.ts`.
+   - SafeLine management endpoints commonly wrap responses in `{ data, err, msg }` (and paginated lists in `{ data: { data, total }, err, msg }`); non-empty `err` strings with HTTP `200` raise `SafeLineHttpError`, whereas `{ err: null, msg }` succeeds.
    - SSH tunnels use `ssh2.Client.forwardOut()` directly into Node `http`/`https`/`tls.connect` (passing `host` for literal IP SAN verification and `servername` for DNS SNI, preserving TLS cert verification unless per-instance `--insecure` is set), without opening local listening ports or remote shells.
+   - When `--ssh-key` is omitted, `SshTunnelManager` probes `SSH_AUTH_SOCK` reachability (`isAgentSocketReachable()`) and constructs an ordered `ssh2` `authHandler` (reachable agent first, then readable `~/.ssh/id_{ed25519,ecdsa,rsa}`) so unrelated agent keys or stale sockets still fall back to default keys.
    - SSH host keys must match an explicit `--ssh-fingerprint` (`SHA256:...`) or check every entry across configured `known_hosts` files (plain, `[host]:port`, hashed `|1|...`, giving `@revoked` priority over earlier trusted entries); unknown hosts are never auto-trusted.
    - HTTP `GET` retries at most once on transient socket/connect failures; write methods (`POST`/`PUT`/`DELETE`/`PATCH`) never auto-replay.
