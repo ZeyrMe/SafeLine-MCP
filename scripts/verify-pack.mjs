@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -8,9 +8,30 @@ import path from "node:path";
 const rootDir = process.cwd();
 const packageJson = JSON.parse(readFileSync(path.join(rootDir, "package.json"), "utf8"));
 const packageNameParts = String(packageJson.name).split("/").filter(Boolean);
+const pnpmEntry = process.env.npm_execpath;
+if (!pnpmEntry) {
+  throw new Error("Run the pack verifier through corepack pnpm run verify:pack");
+}
+const npmEntry = path.resolve(
+  path.dirname(process.execPath),
+  process.platform === "win32"
+    ? "node_modules/npm/bin/npm-cli.js"
+    : "../lib/node_modules/npm/bin/npm-cli.js",
+);
 const tempRoot = mkdtempSync(path.join(os.tmpdir(), "safeline-mcp-pack-"));
 
 function run(cmd, args, cwd) {
+  // Windows .cmd shims cannot be launched with execFileSync. Invoke the CLI directly.
+  if (cmd === "pnpm") {
+    cmd = pnpmEntry;
+    if (/\.[cm]?js$/i.test(cmd)) {
+      args = [cmd, ...args];
+      cmd = process.execPath;
+    }
+  } else if (cmd === "npm") {
+    args = [npmEntry, ...args];
+    cmd = process.execPath;
+  }
   return execFileSync(cmd, args, {
     cwd,
     encoding: "utf8",
@@ -152,7 +173,8 @@ async function verifyMcpStdioHandshake(binPath, mockUrl) {
 try {
   const packDir = path.join(tempRoot, "pack");
   const installDir = path.join(tempRoot, "install");
-  run("mkdir", ["-p", packDir, installDir], rootDir);
+  mkdirSync(packDir, { recursive: true });
+  mkdirSync(installDir, { recursive: true });
 
   const packOutput = run("pnpm", ["pack", "--pack-destination", packDir], rootDir)
     .trim()
