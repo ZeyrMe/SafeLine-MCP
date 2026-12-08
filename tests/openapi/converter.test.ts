@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
-  buildOpenApiIndex,
-  normalizeApiPath,
-  toSanitizedSchemaDocument,
   type BuildOpenApiIndexOptions,
+  buildOpenApiIndex,
+  getApiOperation,
+  getVisibleOperations,
+  normalizeApiPath,
+  toApiCatalog,
+  toSanitizedSchemaDocument,
 } from "../../src/openapi/converter.js";
 import type { HttpMethod, NormalizedOperation, OpenApiIndex } from "../../src/types/contracts.js";
 
@@ -459,8 +462,11 @@ describe("buildOpenApiIndex", () => {
     };
 
     const started = Date.now();
-    await expect(buildOpenApiIndex(bombDoc, allowAll)).rejects.toThrow(/node limit/i);
+    const index = await buildOpenApiIndex(bombDoc, allowAll);
     expect(Date.now() - started).toBeLessThan(2_000);
+    expect(index.skippedOperations).toBe(1);
+    expect(index.operations).toHaveLength(0);
+    expect(index.warnings?.some((warning) => /node limit/i.test(warning))).toBe(true);
   });
 
   it("caps deeply nested plain object schemas without blowing the stack", async () => {
@@ -524,7 +530,471 @@ describe("buildOpenApiIndex", () => {
     };
 
     const started = Date.now();
-    await expect(buildOpenApiIndex(enumBombDoc, allowAll)).rejects.toThrow(/node limit/i);
+    const index = await buildOpenApiIndex(enumBombDoc, allowAll);
     expect(Date.now() - started).toBeLessThan(1_000);
+    expect(index.skippedOperations).toBe(1);
+    expect(index.warnings?.some((warning) => /node limit/i.test(warning))).toBe(true);
+  });
+});
+
+describe("OpenAPI compatibility features", () => {
+  it("preserves boolean schemas (true/false) end to end", async () => {
+    const document = {
+      openapi: "3.1.0",
+      info: { title: "Booleans", version: "1.0.0" },
+      paths: {
+        "/anything": {
+          post: {
+            operationId: "postAnything",
+            requestBody: {
+              required: true,
+              content: { "application/json": { schema: true } },
+            },
+            responses: {
+              "200": {
+                description: "ok",
+                content: {
+                  "application/json": {
+                    schema: { type: "object", properties: { blocked: false } },
+                  },
+                },
+              },
+              "201": {
+                description: "created",
+                content: {
+                  "application/json": { schema: { $ref: "#/components/schemas/Always" } },
+                },
+              },
+            },
+          },
+        },
+      },
+      components: {
+        schemas: {
+          Always: true,
+        },
+      },
+    };
+
+    const index = await buildOpenApiIndex(document, allowAll);
+    const operation = requireOperation(index, "POST", "/anything");
+    expect(operation.requestBodySchema).toBe(true);
+    expect(operation.operationId).toBe("postAnything");
+
+    const sanitized = toSanitizedSchemaDocument("inst", "full", index);
+    const sanitizedOperation = sanitized.operations[0];
+    expect(sanitizedOperation?.requestBodySchema).toBe(true);
+    expect(sanitizedOperation?.responseSchema).toMatchObject({
+      properties: { blocked: false },
+    });
+
+    const created = getApiOperation("full", index, "POST", "/anything");
+    expect(created).not.toBeNull();
+  });
+
+  it("preserves operationId and boolean deprecated, and keeps unknown x-* data usable", async () => {
+    const document = {
+      openapi: "3.0.3",
+      info: { title: "Ops", version: "1.0.0" },
+      paths: {
+        "/things": {
+          get: {
+            operationId: "listThings",
+            deprecated: true,
+            summary: "List things",
+            tags: ["things"],
+            "x-internal": { priority: 1 },
+            responses: { "200": { description: "ok" } },
+          },
+          post: {
+            operationId: "createThing",
+            deprecated: false,
+            responses: { "200": { description: "ok" } },
+          },
+        },
+      },
+    };
+
+    const index = await buildOpenApiIndex(document, allowAll);
+    const list = requireOperation(index, "GET", "/things");
+    expect(list.operationId).toBe("listThings");
+    expect(list.deprecated).toBe(true);
+
+    const create = requireOperation(index, "POST", "/things");
+    expect(create.operationId).toBe("createThing");
+    expect(create.deprecated).toBe(false);
+
+    const apiOperation = getApiOperation("full", index, "GET", "/things");
+    expect(apiOperation).toMatchObject({ operationId: "listThings", deprecated: true });
+
+    const catalog = toApiCatalog("inst", "full", index);
+    expect(catalog.operations[0]).toMatchObject({
+      method: "GET",
+      path: "/things",
+      deprecated: true,
+    });
+  });
+
+  it("inspects 2xx statuses in priority order and handles 204 cleanly", async () => {
+    const document = {
+      openapi: "3.0.3",
+      info: { title: "Responses", version: "1.0.0" },
+      paths: {
+        "/ordered": {
+          get: {
+            responses: {
+              "201": {
+                description: "created",
+                content: { "application/json": { schema: { type: "object", x: "created" } } },
+              },
+              "200": {
+                description: "ok",
+                content: { "application/json": { schema: { type: "object", x: "ok" } } },
+              },
+            },
+          },
+        },
+        "/no-content": {
+          delete: {
+            responses: {
+              "204": { description: "no content" },
+              default: {
+                description: "error",
+                content: { "application/json": { schema: { type: "object", x: "err" } } },
+              },
+            },
+          },
+        },
+        "/odd-status": {
+          get: {
+            responses: {
+              "299": {
+                description: "odd",
+                content: { "application/json": { schema: { type: "object", x: "299" } } },
+              },
+              "250": {
+                description: "other",
+                content: { "application/json": { schema: { type: "object", x: "250" } } },
+              },
+            },
+          },
+        },
+      },
+    };
+
+    const index = await buildOpenApiIndex(document, allowAll);
+
+    expect(requireOperation(index, "GET", "/ordered").responseSchema).toMatchObject({
+      x: "ok",
+    });
+    expect(requireOperation(index, "DELETE", "/no-content").responseSchema).toBeUndefined();
+    expect(requireOperation(index, "GET", "/odd-status").responseSchema).toMatchObject({
+      x: "250",
+    });
+  });
+
+  it("isolates a broken operation while healthy operations remain usable", async () => {
+    const document = {
+      openapi: "3.0.3",
+      info: { title: "Mixed", version: "1.0.0" },
+      paths: {
+        "/good": {
+          get: { responses: { "200": { description: "ok" } } },
+        },
+        "/broken": {
+          get: {
+            responses: {
+              "200": {
+                description: "ok",
+                content: {
+                  "application/json": { schema: { $ref: "#/components/schemas/Missing" } },
+                },
+              },
+            },
+          },
+        },
+      },
+      components: { schemas: {} },
+    };
+
+    const index = await buildOpenApiIndex(document, allowAll);
+    expect(index.operations.map((operation) => operation.operationKey)).toEqual(["GET /good"]);
+    expect(index.byKey.has("GET /broken")).toBe(false);
+    expect(index.skippedOperations).toBe(1);
+    expect(index.warnings?.[0]).toContain("Skipped operation GET /broken");
+    expect(index.totalDiscovered).toBe(2);
+  });
+
+  it("captures x-s2o-warning strings from swagger2openapi conversion", async () => {
+    const document = {
+      swagger: "2.0",
+      info: { title: "Warnings", version: "1.0.0" },
+      paths: {
+        "/weird": {
+          get: {
+            parameters: [{ name: "tags", in: "header", type: "array", collectionFormat: "ssv" }],
+            responses: { "200": { description: "ok" } },
+          },
+        },
+      },
+    };
+
+    const index = await buildOpenApiIndex(document, allowAll);
+    expect(index.operations).toHaveLength(1);
+    expect(index.warnings?.some((warning) => warning.includes("collectionFormat:ssv"))).toBe(true);
+  });
+});
+
+describe("getVisibleOperations", () => {
+  async function mixedIndex(): Promise<OpenApiIndex> {
+    const document = {
+      swagger: "2.0",
+      info: { title: "Mixed", version: "1.0.0" },
+      paths: {
+        "/read": { get: { responses: { "200": { description: "ok" } } } },
+        "/write": { post: { responses: { "200": { description: "ok" } } } },
+      },
+    };
+    const tiers = new Map([
+      ["GET /read", { tier: "readonly" as const, category: "inventory" }],
+      ["POST /write", { tier: "full" as const, category: "mutation" }],
+    ]);
+    return buildOpenApiIndex(document, {
+      resolveTier: (method, path) => {
+        const entry = tiers.get(`${method} ${path}`);
+        return entry === undefined ? { allowed: false } : { allowed: true, ...entry };
+      },
+    });
+  }
+
+  it("filters readonly operations under readonly permission", async () => {
+    const index = await mixedIndex();
+    expect(getVisibleOperations(index, "readonly").map((o) => o.operationKey)).toEqual([
+      "GET /read",
+    ]);
+    expect(getVisibleOperations(index, "full").map((o) => o.operationKey)).toEqual([
+      "GET /read",
+      "POST /write",
+    ]);
+  });
+});
+
+describe("toApiCatalog", () => {
+  async function catalogIndex(): Promise<OpenApiIndex> {
+    const document = {
+      openapi: "3.0.3",
+      info: { title: "Catalog", version: "1.0.0" },
+      paths: {
+        "/sites": {
+          get: {
+            operationId: "listSites",
+            summary: "List sites",
+            tags: ["sites", "read"],
+            responses: { "200": { description: "ok" } },
+          },
+          post: {
+            operationId: "createSite",
+            summary: "Create site",
+            tags: ["sites"],
+            responses: { "200": { description: "ok" } },
+          },
+        },
+        "/alias": {
+          get: {
+            operationId: "aliasSite",
+            deprecated: true,
+            summary: "Alias site",
+            tags: ["sites"],
+            responses: { "200": { description: "ok" } },
+          },
+        },
+      },
+    };
+    const tiers = new Map([
+      ["GET /sites", { tier: "readonly" as const, category: "inventory" }],
+      ["POST /sites", { tier: "full" as const, category: "inventory" }],
+      ["GET /alias", { tier: "readonly" as const, category: "aliases" }],
+    ]);
+    return buildOpenApiIndex(document, {
+      resolveTier: (method, path) => {
+        const entry = tiers.get(`${method} ${path}`);
+        return entry === undefined ? { allowed: false } : { allowed: true, ...entry };
+      },
+    });
+  }
+
+  it("returns all matched operations when limit is omitted", async () => {
+    const index = await catalogIndex();
+    const catalog = toApiCatalog("inst", "readonly", index, { tag: "sites" });
+    expect(catalog.matchedOperations).toBe(2);
+    expect(catalog.operations.map((entry) => entry.path)).toEqual(["/sites", "/alias"]);
+    expect(catalog.hasMore).toBe(false);
+    expect(catalog.operations.map((entry) => entry.deprecated)).toEqual([undefined, true]);
+  });
+
+  it("paginates when limit/offset are provided and scopes by permission", async () => {
+    const index = await catalogIndex();
+    const catalog = toApiCatalog("inst", "full", index, { offset: 1, limit: 2 });
+    expect(catalog.totalOperations).toBe(3);
+    expect(catalog.matchedOperations).toBe(3);
+    expect(catalog.offset).toBe(1);
+    expect(catalog.limit).toBe(2);
+    expect(catalog.hasMore).toBe(false);
+    expect(catalog.operations).toHaveLength(2);
+
+    const readonlyCatalog = toApiCatalog("inst", "readonly", index);
+    expect(readonlyCatalog.totalOperations).toBe(2);
+    expect(readonlyCatalog.operations.every((entry) => entry.tier === "readonly")).toBe(true);
+  });
+
+  it("filters case-insensitively on query, path, category, tag, method, and tier", async () => {
+    const index = await catalogIndex();
+    expect(
+      toApiCatalog("inst", "full", index, { query: "LIST SITES" }).operations.map(
+        (entry) => entry.path,
+      ),
+    ).toEqual(["/sites"]);
+    expect(toApiCatalog("inst", "full", index, { path: "SITES" }).matchedOperations).toBe(2);
+    expect(toApiCatalog("inst", "full", index, { category: "INVENTORY" }).matchedOperations).toBe(
+      2,
+    );
+    expect(toApiCatalog("inst", "full", index, { tag: "READ" }).matchedOperations).toBe(1);
+    expect(toApiCatalog("inst", "full", index, { method: "post" }).matchedOperations).toBe(1);
+    expect(toApiCatalog("inst", "full", index, { tier: "readonly" }).matchedOperations).toBe(2);
+  });
+
+  it("throws on unknown filter keys and invalid offset/limit", async () => {
+    const index = await catalogIndex();
+    expect(() => toApiCatalog("inst", "full", index, { unknownKey: 1 } as never)).toThrow(
+      /Unknown catalog filter key/,
+    );
+    expect(() => toApiCatalog("inst", "full", index, { offset: -1 })).toThrow(
+      /Invalid catalog filter offset/,
+    );
+    expect(() => toApiCatalog("inst", "full", index, { limit: 1.5 })).toThrow(
+      /Invalid catalog filter limit/,
+    );
+  });
+});
+
+describe("getApiOperation", () => {
+  it("normalizes method case and path shapes, and scopes by permission", async () => {
+    const index = await buildOpenApiIndex(
+      {
+        swagger: "2.0",
+        info: { title: "Site", version: "1.0.0" },
+        basePath: "/api",
+        paths: {
+          "/site/:id": {
+            get: { operationId: "getSite", responses: { "200": { description: "ok" } } },
+            delete: { operationId: "deleteSite", responses: { "200": { description: "ok" } } },
+          },
+        },
+      },
+      {
+        resolveTier: (method) =>
+          method === "GET"
+            ? { allowed: true, tier: "readonly" as const, category: "inventory" }
+            : { allowed: true, tier: "full" as const, category: "inventory" },
+      },
+    );
+
+    expect(getApiOperation("full", index, "get", "/api/site/{id}")).toMatchObject({
+      method: "GET",
+      path: "/api/site/{id}",
+      operationId: "getSite",
+    });
+    expect(getApiOperation("readonly", index, "DELETE", "/api/site/:id")).toBeNull();
+    expect(getApiOperation("full", index, "delete", "/api/site/:id")).toMatchObject({
+      method: "DELETE",
+      operationId: "deleteSite",
+    });
+    expect(getApiOperation("full", index, "HEAD", "/api/site/7")).toBeNull();
+  });
+
+  it("preserves boolean $ref sibling constraints, deduplicates canonical collisions, and supports 2XX range", async () => {
+    const index = await buildOpenApiIndex(
+      {
+        openapi: "3.1.0",
+        info: { title: "Compat", version: "1.0.0" },
+        components: {
+          schemas: {
+            AllowAny: true,
+            DenyAll: false,
+            BaseItem: { type: "object", properties: { id: { type: "integer" } } },
+          },
+        },
+        paths: {
+          "/api/site": {
+            post: {
+              requestBody: {
+                required: true,
+                content: {
+                  "application/json": {
+                    schema: { $ref: "#/components/schemas/AllowAny", type: "integer" },
+                  },
+                },
+              },
+              responses: {
+                "2XX": {
+                  description: "Range success",
+                  content: {
+                    "application/json": {
+                      schema: { $ref: "#/components/schemas/BaseItem", required: ["id"] },
+                    },
+                  },
+                },
+                default: {
+                  description: "Fallback error",
+                  content: { "application/json": { schema: { type: "string" } } },
+                },
+              },
+            },
+          },
+          "/api/site/": {
+            post: {
+              requestBody: {
+                required: true,
+                content: {
+                  "application/json": { schema: { type: "string" } },
+                },
+              },
+              responses: { "200": { description: "dup" } },
+            },
+          },
+          "/api/deny-sibling": {
+            post: {
+              requestBody: {
+                required: true,
+                content: {
+                  "application/json": {
+                    schema: { $ref: "#/components/schemas/DenyAll", type: "string" },
+                  },
+                },
+              },
+              responses: { "200": { description: "ok" } },
+            },
+          },
+        },
+      },
+      {
+        resolveTier: () => ({ allowed: true, tier: "full", category: "test" }),
+      },
+    );
+
+    expect(index.operations).toHaveLength(2);
+    expect(index.skippedOperations).toBe(1);
+    expect(
+      index.warnings?.some((w) =>
+        w.includes("Skipped duplicate canonical operation POST /api/site"),
+      ),
+    ).toBe(true);
+
+    const siteOp = requireOperation(index, "POST", "/api/site");
+    expect(siteOp.requestBodySchema).toEqual({ type: "integer" });
+    expect(siteOp.responseSchema).toEqual({
+      allOf: [{ type: "object", properties: { id: { type: "integer" } } }, { required: ["id"] }],
+    });
+    expect(requireOperation(index, "POST", "/api/deny-sibling").requestBodySchema).toBe(false);
   });
 });

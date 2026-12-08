@@ -1,6 +1,7 @@
-import { Ajv, type ValidateFunction } from "ajv";
+import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
 import type {
   HttpMethod,
+  JsonSchema,
   NormalizedOperation,
   OpenApiIndex,
   PermissionLevel,
@@ -432,10 +433,7 @@ function isQueryScalar(value: unknown): value is string | number | boolean {
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean";
 }
 
-function findParameterSchema(
-  operation: NormalizedOperation,
-  name: string,
-): Record<string, unknown> | undefined {
+function findParameterSchema(operation: NormalizedOperation, name: string): JsonSchema | undefined {
   for (const parameter of operation.parameters) {
     if (parameter.name === name && parameter.in === "query") {
       return parameter.schema;
@@ -444,14 +442,12 @@ function findParameterSchema(
   return undefined;
 }
 
-function coerceToSchema(schema: Record<string, unknown>, value: unknown): QueryValue | undefined {
-  const type = schema["type"];
-  if (type === "number" || type === "integer") {
+function coerceToSchema(schema: JsonSchema, value: unknown): QueryValue | undefined {
+  const type = isPlainSchemaObject(schema) ? schema["type"] : undefined;
+  const types = Array.isArray(type) ? (type as readonly unknown[]) : [type];
+  if (types.includes("number") || types.includes("integer")) {
     if (typeof value === "number") {
       return matchesNumericType(type, value) ? value : undefined;
-    }
-    if (typeof value === "boolean") {
-      return value;
     }
     if (typeof value === "string" && value.trim().length > 0) {
       const numeric = Number(value);
@@ -459,7 +455,7 @@ function coerceToSchema(schema: Record<string, unknown>, value: unknown): QueryV
     }
     return undefined;
   }
-  if (type === "boolean") {
+  if (types.includes("boolean")) {
     if (typeof value === "boolean") {
       return value;
     }
@@ -538,7 +534,7 @@ function validatePathParams(
 function findPathParameterSchema(
   operation: NormalizedOperation,
   name: string,
-): Record<string, unknown> | undefined {
+): JsonSchema | undefined {
   for (const parameter of operation.parameters) {
     if (parameter.name === name && parameter.in === "path") {
       return parameter.schema;
@@ -547,20 +543,18 @@ function findPathParameterSchema(
   return undefined;
 }
 
-function coercePathParam(
-  schema: Record<string, unknown>,
-  rawValue: string,
-): string | number | boolean {
-  const type = schema["type"];
-  if (type === "integer" && /^-?\d+$/.test(rawValue)) {
+function coercePathParam(schema: JsonSchema, rawValue: string): string | number | boolean {
+  const type = isPlainSchemaObject(schema) ? schema["type"] : undefined;
+  const types = Array.isArray(type) ? (type as readonly unknown[]) : [type];
+  if (types.includes("integer") && /^-?\d+$/.test(rawValue)) {
     const parsed = Number(rawValue);
     return Number.isSafeInteger(parsed) ? parsed : rawValue;
   }
-  if (type === "number" && rawValue.trim().length > 0) {
+  if (types.includes("number") && rawValue.trim().length > 0) {
     const parsed = Number(rawValue);
     return Number.isFinite(parsed) ? parsed : rawValue;
   }
-  if (type === "boolean") {
+  if (types.includes("boolean")) {
     if (rawValue === "true") {
       return true;
     }
@@ -665,6 +659,24 @@ const OPENAPI_ANNOTATION_KEYS: ReadonlySet<string> = new Set([
   "allowEmptyValue",
 ]);
 
+const RECURSIVE_SCHEMA_KEYS: readonly string[] = [
+  "propertyNames",
+  "contains",
+  "if",
+  "then",
+  "else",
+];
+const SINGLE_SCHEMA_KEYS: readonly string[] = [
+  "additionalItems",
+  "items",
+  "additionalProperties",
+  "not",
+  "unevaluatedItems",
+  "unevaluatedProperties",
+  "contentSchema",
+];
+const ARRAY_SCHEMA_KEYS: readonly string[] = ["allOf", "anyOf", "oneOf"];
+
 const INT32_MIN = -2_147_483_648;
 const INT32_MAX = 2_147_483_647;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -673,8 +685,8 @@ const DATE_TIME_PATTERN =
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const IPV4_PATTERN = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
 
-function createOpenApiAjv(): Ajv {
-  const ajv = new Ajv({
+function createOpenApiAjv(): Ajv2020 {
+  const ajv = new Ajv2020({
     allErrors: true,
     coerceTypes: false,
     allowUnionTypes: true,
@@ -734,8 +746,72 @@ function normalizeSchemaForAjv(
     const result: Record<string, unknown> = {};
     const isNullable = source["nullable"] === true;
 
+    // Draft-04 / Swagger 2.0 boolean exclusive bounds pair with minimum/maximum.
+    const minimum = source["minimum"];
+    const maximum = source["maximum"];
+    const rawExclusiveMinimum = source["exclusiveMinimum"];
+    const rawExclusiveMaximum = source["exclusiveMaximum"];
+    const hasExclusiveMinimum = typeof rawExclusiveMinimum === "boolean" && minimum !== undefined;
+    const hasExclusiveMaximum = typeof rawExclusiveMaximum === "boolean" && maximum !== undefined;
+    if (hasExclusiveMinimum && rawExclusiveMinimum === true) {
+      result["exclusiveMinimum"] = minimum;
+    }
+    if (hasExclusiveMaximum && rawExclusiveMaximum === true) {
+      result["exclusiveMaximum"] = maximum;
+    }
+
+    // Draft-07 tuple items arrays become OAS 3.1 / 2020-12 prefixItems, with
+    // sibling additionalItems mapped to items.
+    const rawItems = source["items"];
+    const hasDraft07Tuple = Array.isArray(rawItems) && source["prefixItems"] === undefined;
+    if (hasDraft07Tuple) {
+      result["prefixItems"] = rawItems.map((item) =>
+        normalizeSchemaForAjv(item, ancestors, depth + 1),
+      );
+      if (source["additionalItems"] !== undefined) {
+        result["items"] = normalizeSchemaForAjv(source["additionalItems"], ancestors, depth + 1);
+      }
+    }
+
     for (const [key, value] of Object.entries(source)) {
       if (key === "nullable" || key.startsWith("x-") || OPENAPI_ANNOTATION_KEYS.has(key)) {
+        continue;
+      }
+      if (key === "exclusiveMinimum" && hasExclusiveMinimum) {
+        continue;
+      }
+      if (key === "exclusiveMaximum" && hasExclusiveMaximum) {
+        continue;
+      }
+      if (key === "minimum" && hasExclusiveMinimum && rawExclusiveMinimum === true) {
+        continue;
+      }
+      if (key === "maximum" && hasExclusiveMaximum && rawExclusiveMaximum === true) {
+        continue;
+      }
+      if (hasDraft07Tuple && (key === "items" || key === "additionalItems")) {
+        continue;
+      }
+      if (key === "dependencies" && isPlainSchemaObject(value)) {
+        const depReq: Record<string, string[]> = isPlainSchemaObject(result["dependentRequired"])
+          ? { ...(result["dependentRequired"] as Record<string, string[]>) }
+          : {};
+        const depSchemas: Record<string, unknown> = isPlainSchemaObject(result["dependentSchemas"])
+          ? { ...(result["dependentSchemas"] as Record<string, unknown>) }
+          : {};
+        for (const [depKey, depVal] of Object.entries(value)) {
+          if (Array.isArray(depVal)) {
+            depReq[depKey] = depVal.filter((entry): entry is string => typeof entry === "string");
+          } else if (isSchemaLike(depVal)) {
+            depSchemas[depKey] = normalizeSchemaForAjv(depVal, ancestors, depth + 1);
+          }
+        }
+        if (Object.keys(depReq).length > 0) {
+          result["dependentRequired"] = depReq;
+        }
+        if (Object.keys(depSchemas).length > 0) {
+          result["dependentSchemas"] = depSchemas;
+        }
         continue;
       }
       if (key === "enum" && Array.isArray(value)) {
@@ -750,25 +826,47 @@ function normalizeSchemaForAjv(
         result["properties"] = normalizedProps;
         continue;
       }
+      if (key === "prefixItems" && Array.isArray(value)) {
+        result["prefixItems"] = value.map((item) =>
+          normalizeSchemaForAjv(item, ancestors, depth + 1),
+        );
+        continue;
+      }
       if (key === "items") {
-        result["items"] = Array.isArray(value)
-          ? value.map((item) => normalizeSchemaForAjv(item, ancestors, depth + 1))
-          : normalizeSchemaForAjv(value, ancestors, depth + 1);
+        result["items"] = normalizeSchemaForAjv(value, ancestors, depth + 1);
+        continue;
+      }
+      if (key === "$defs" || key === "definitions") {
+        if (isPlainSchemaObject(value)) {
+          const normalizedEntries: Record<string, unknown> = {};
+          for (const [entryName, entrySchema] of Object.entries(value)) {
+            normalizedEntries[entryName] = normalizeSchemaForAjv(entrySchema, ancestors, depth + 1);
+          }
+          result[key] = normalizedEntries;
+        }
         continue;
       }
       if (
-        key === "additionalProperties" &&
-        (isPlainSchemaObject(value) || typeof value === "boolean")
+        (key === "patternProperties" || key === "dependentSchemas") &&
+        isPlainSchemaObject(value)
       ) {
-        result["additionalProperties"] = normalizeSchemaForAjv(value, ancestors, depth + 1);
+        const normalizedEntries: Record<string, unknown> = {};
+        for (const [entryName, entrySchema] of Object.entries(value)) {
+          normalizedEntries[entryName] = normalizeSchemaForAjv(entrySchema, ancestors, depth + 1);
+        }
+        result[key] = normalizedEntries;
         continue;
       }
-      if ((key === "allOf" || key === "anyOf" || key === "oneOf") && Array.isArray(value)) {
+      if (RECURSIVE_SCHEMA_KEYS.includes(key) && isSchemaLike(value)) {
+        result[key] = normalizeSchemaForAjv(value, ancestors, depth + 1);
+        continue;
+      }
+      if (SINGLE_SCHEMA_KEYS.includes(key) && isSchemaLike(value)) {
+        result[key] = normalizeSchemaForAjv(value, ancestors, depth + 1);
+        continue;
+      }
+      if (ARRAY_SCHEMA_KEYS.includes(key) && Array.isArray(value)) {
         result[key] = value.map((branch) => normalizeSchemaForAjv(branch, ancestors, depth + 1));
-        continue;
-      }
-      if (key === "not" && (isPlainSchemaObject(value) || typeof value === "boolean")) {
-        result["not"] = normalizeSchemaForAjv(value, ancestors, depth + 1);
         continue;
       }
       result[key] = value;
@@ -791,6 +889,9 @@ function normalizeSchemaForAjv(
   }
 }
 
+function isSchemaLike(value: unknown): value is Record<string, unknown> | boolean {
+  return isPlainSchemaObject(value) || typeof value === "boolean";
+}
 function deduplicateEnum(values: readonly unknown[]): unknown[] {
   const unique: unknown[] = [];
   const seenKeys = new Set<string>();
