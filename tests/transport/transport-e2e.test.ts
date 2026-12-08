@@ -436,6 +436,27 @@ describe("transport HTTP/HTTPS/SSH integration", () => {
         });
         await expect(badKeyTunnel.openChannel("127.0.0.1", httpSrv.port)).rejects.toThrow();
         await badKeyTunnel.close();
+
+        // 6b. Non-matching/unavailable SSH_AUTH_SOCK falls through via authHandler to valid default key
+        const agentFallbackClient = createSafeLineClient(
+          makeConfig({
+            url: `http://127.0.0.1:${httpSrv.port}/`,
+            origin: `http://127.0.0.1:${httpSrv.port}`,
+            ssh: {
+              username: "admin",
+              host: "127.0.0.1",
+              port: bastion.port,
+              fingerprint: bastion.hostFingerprint,
+            },
+          }),
+          {
+            agentSocket: pathMod.join(badKeyDir, "missing-agent.sock"),
+            defaultKeyPaths: [badKeyPath, bastion.clientPrivateKeyPath],
+          },
+        );
+        const agentFallbackRes = await agentFallbackClient.fetchText("/api/open/events");
+        expect(JSON.parse(agentFallbackRes.text)).toEqual({ via: "ssh-http" });
+        await agentFallbackClient.close();
       } finally {
         await rm(badKeyDir, { recursive: true, force: true });
       }

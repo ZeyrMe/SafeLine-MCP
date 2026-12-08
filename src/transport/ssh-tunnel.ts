@@ -1,7 +1,15 @@
 import { readFile } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
-import { Client, type ClientChannel, type VerifyCallback } from "ssh2";
+import {
+  type AgentAuthMethod,
+  type AuthMethod,
+  Client,
+  type ClientChannel,
+  type PublicKeyAuthMethod,
+  type VerifyCallback,
+} from "ssh2";
 import { verifyKnownHost, type VerifyKnownHostInput } from "./known-hosts.js";
 
 export interface SshTunnelConfig {
@@ -33,6 +41,7 @@ interface TunnelConnectConfig {
   readonly readyTimeout: number;
   readonly privateKey?: string;
   readonly agent?: string;
+  readonly authHandler?: AuthMethod[];
   readonly verificationError?: string;
 }
 
@@ -226,15 +235,12 @@ export class SshTunnelManager {
       readyTimeout: this.#readyTimeoutMs,
     };
     const privateKey = auth.privateKey;
-    const agent = auth.agent;
-    if (privateKey !== undefined && agent !== undefined) {
-      return { ...config, privateKey, agent };
-    }
+    const authHandler = auth.authHandler;
     if (privateKey !== undefined) {
       return { ...config, privateKey };
     }
-    if (agent !== undefined) {
-      return { ...config, agent };
+    if (authHandler !== undefined && authHandler.length > 0) {
+      return { ...config, authHandler };
     }
     return config;
   }
@@ -299,7 +305,7 @@ async function buildAuthConfig(
   ssh: SshTunnelConfig,
   agentSocket: string | undefined,
   defaultKeyPaths: readonly string[],
-): Promise<{ readonly privateKey?: string; readonly agent?: string }> {
+): Promise<{ readonly privateKey?: string; readonly authHandler?: AuthMethod[] }> {
   if (ssh.keyPath !== undefined) {
     try {
       const privateKey = await readFile(resolvePath(ssh.keyPath), "utf8");
@@ -309,20 +315,60 @@ async function buildAuthConfig(
     }
   }
 
-  if (agentSocket !== undefined && agentSocket.length > 0) {
-    return { agent: agentSocket };
+  const methods: AuthMethod[] = [];
+  if (
+    agentSocket !== undefined &&
+    agentSocket.length > 0 &&
+    (await isAgentSocketReachable(agentSocket))
+  ) {
+    const agentAuth: AgentAuthMethod = {
+      type: "agent",
+      username: ssh.username,
+      agent: agentSocket,
+    };
+    methods.push(agentAuth);
   }
-  const key = await readFirstExistingKey(defaultKeyPaths);
-  return key === undefined ? {} : { privateKey: key };
+  const keys = await readExistingKeys(defaultKeyPaths);
+  for (const key of keys) {
+    const keyAuth: PublicKeyAuthMethod = {
+      type: "publickey",
+      username: ssh.username,
+      key,
+    };
+    methods.push(keyAuth);
+  }
+  return methods.length === 0 ? {} : { authHandler: methods };
 }
 
-async function readFirstExistingKey(paths: readonly string[]): Promise<string | undefined> {
+async function isAgentSocketReachable(socketPath: string): Promise<boolean> {
+  return await new Promise<boolean>((resolvePromise) => {
+    let settled = false;
+    const finish = (reachable: boolean): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolvePromise(reachable);
+    };
+    const socket = createConnection(socketPath, () => finish(true));
+    socket.on("error", () => finish(false));
+    const timer = setTimeout(() => finish(false), 250);
+    timer.unref();
+  });
+}
+
+async function readExistingKeys(paths: readonly string[]): Promise<string[]> {
+  const keys: string[] = [];
   for (const path of paths) {
     const resolved = resolvePath(path);
     const contents = await readFile(resolved, "utf8").catch(() => undefined);
-    if (contents !== undefined) return contents;
+    if (contents !== undefined) {
+      keys.push(contents);
+    }
   }
-  return undefined;
+  return keys;
 }
 
 async function withAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
