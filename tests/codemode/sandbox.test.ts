@@ -1,0 +1,504 @@
+import { describe, expect, it } from "vitest";
+import type { SanitizedSchemaDocument } from "../../src/types/contracts.js";
+import type { FormattedOutput } from "../../src/codemode/output.js";
+import { DEFAULT_OUTPUT_MAX_CHARS } from "../../src/codemode/output.js";
+import {
+  MAX_CODE_BYTES,
+  WorkerPool,
+  getExecuteDeclarations,
+  getSearchDeclarations,
+  runExecuteSandbox,
+  runSearchSandbox,
+} from "../../src/codemode/sandbox.js";
+
+const schemaDocument: SanitizedSchemaDocument = {
+  instance: "prod",
+  permission: "readonly",
+  totalOperations: 3,
+  operations: [
+    {
+      method: "GET",
+      path: "/api/status",
+      summary: "Instance status",
+      tags: ["system"],
+      category: "system",
+      tier: "readonly",
+      parameters: [],
+      requestBodyRequired: false,
+    },
+    {
+      method: "GET",
+      path: "/api/events",
+      summary: "List events",
+      tags: ["events"],
+      category: "events",
+      tier: "readonly",
+      parameters: [],
+      requestBodyRequired: false,
+    },
+    {
+      method: "POST",
+      path: "/api/events",
+      summary: "Create event",
+      tags: ["events"],
+      category: "events",
+      tier: "full",
+      parameters: [],
+      requestBodyRequired: true,
+    },
+  ],
+};
+
+function contentOf(result: FormattedOutput): Record<string, unknown> {
+  return result.structuredContent;
+}
+
+function errorOf(result: FormattedOutput): Record<string, unknown> {
+  const error = contentOf(result)["error"];
+  return typeof error === "object" && error !== null ? (error as Record<string, unknown>) : {};
+}
+
+function errorKind(result: FormattedOutput): string | undefined {
+  const kind = errorOf(result)["kind"];
+  return typeof kind === "string" ? kind : undefined;
+}
+
+function errorMessage(result: FormattedOutput): string {
+  const message = errorOf(result)["message"];
+  return typeof message === "string" ? message : "";
+}
+
+async function waitForActiveCount(
+  pool: WorkerPool,
+  expected: number,
+  timeoutMs = 15_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (pool.activeCount === expected) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 50);
+    });
+  }
+  expect(pool.activeCount).toBe(expected);
+}
+
+describe("search sandbox", () => {
+  it("filters the schema document in JS and has no request access", async () => {
+    const result = await runSearchSandbox({
+      instanceName: schemaDocument.instance,
+      schemaDocument,
+      code: `
+        const schema = await safeline.schema();
+        const paths = schema.operations
+          .filter((operation) => operation.method === "GET")
+          .map((operation) => operation.path);
+        return {
+          instance: schema.instance,
+          totalOperations: schema.totalOperations,
+          getPaths: paths,
+          hasRequest: "request" in safeline,
+          members: Object.keys(safeline),
+        };
+      `,
+    });
+
+    expect(result.isError).toBe(false);
+    const value = contentOf(result)["value"] as Record<string, unknown>;
+    expect(value["instance"]).toBe("prod");
+    expect(value["totalOperations"]).toBe(3);
+    expect(value["getPaths"]).toEqual(["/api/status", "/api/events"]);
+    expect(value["hasRequest"]).toBe(false);
+    expect(value["members"]).toEqual(["schema"]);
+  });
+
+  it("declares only the schema global", () => {
+    const declarations = getSearchDeclarations();
+    expect(declarations).toContain("safeline");
+    expect(declarations).toContain("schema");
+    expect(declarations).not.toContain("request");
+  });
+});
+
+describe("execute sandbox", () => {
+  it("supports sequential and concurrent requests", async () => {
+    const seenPaths: string[] = [];
+    const executeRequest = async (request: unknown) => {
+      const parsed = request as { path: string };
+      seenPaths.push(parsed.path);
+      return { data: { path: parsed.path, answered: true } };
+    };
+
+    const result = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        const first = await safeline.request({ method: "GET", path: "/api/one" });
+        const rest = await Promise.all([
+          safeline.request({ method: "GET", path: "/api/two" }),
+          safeline.request({ method: "GET", path: "/api/three" }),
+        ]);
+        return [first.data.path, ...rest.map((item) => item.data.path)];
+      `,
+      executeRequest,
+    });
+
+    expect(result.isError).toBe(false);
+    expect(contentOf(result)["value"]).toEqual(["/api/one", "/api/two", "/api/three"]);
+    expect(contentOf(result)["requestCount"]).toBe(3);
+    expect([...seenPaths].sort()).toEqual(["/api/one", "/api/three", "/api/two"]);
+  });
+
+  it("propagates request errors into the script", async () => {
+    const executeRequest = async (): Promise<{ data: unknown }> => {
+      throw new Error("upstream exploded");
+    };
+
+    const caught = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        try {
+          await safeline.request({ method: "GET", path: "/api/fail" });
+          return "unexpected";
+        } catch (error) {
+          return error.message;
+        }
+      `,
+      executeRequest,
+    });
+
+    expect(caught.isError).toBe(false);
+    expect(contentOf(caught)["value"]).toBe("upstream exploded");
+
+    const uncaught = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        await safeline.request({ method: "GET", path: "/api/fail" });
+        return "unexpected";
+      `,
+      executeRequest,
+    });
+
+    expect(uncaught.isError).toBe(true);
+    expect(errorMessage(uncaught)).toContain("upstream exploded");
+  });
+
+  it("forwards abort signals to in-flight requests", async () => {
+    const controller = new AbortController();
+    let forwarded: AbortSignal | undefined;
+    let markStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+
+    const executeRequest = (_request: unknown, signal: AbortSignal): Promise<{ data: unknown }> => {
+      forwarded = signal;
+      markStarted?.();
+      return new Promise<{ data: unknown }>((_resolve, reject) => {
+        if (signal.aborted) {
+          reject(new Error("aborted"));
+          return;
+        }
+        signal.addEventListener("abort", () => reject(new Error("aborted")), {
+          once: true,
+        });
+      });
+    };
+
+    const running = runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        await safeline.request({ method: "GET", path: "/api/slow" });
+        return "done";
+      `,
+      executeRequest,
+      signal: controller.signal,
+    });
+
+    await started;
+    expect(forwarded?.aborted).toBe(false);
+    controller.abort();
+
+    const result = await running;
+    expect(result.isError).toBe(true);
+    expect(errorKind(result)).toBe("aborted");
+    expect(forwarded?.aborted).toBe(true);
+  });
+
+  it("declares only the request global", () => {
+    const declarations = getExecuteDeclarations();
+    expect(declarations).toContain("safeline");
+    expect(declarations).toContain("request");
+    expect(declarations).not.toContain("schema");
+  });
+
+  it("rejects code larger than 64 KiB", async () => {
+    const code = "x".repeat(MAX_CODE_BYTES + 1);
+    await expect(
+      runSearchSandbox({
+        instanceName: "prod",
+        schemaDocument,
+        code,
+      }),
+    ).rejects.toThrow(/maximum is 65536 bytes/);
+
+    await expect(
+      runExecuteSandbox({
+        instanceName: "prod",
+        code,
+        executeRequest: async () => ({ data: null }),
+      }),
+    ).rejects.toThrow(/maximum is 65536 bytes/);
+  });
+});
+
+describe("execute limits", () => {
+  it("rejects more than 50 requests", async () => {
+    const executeRequest = async () => ({ data: { ok: true } });
+    const result = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        for (let index = 0; index < 51; index += 1) {
+          await safeline.request({ method: "GET", path: "/api/" + index });
+        }
+        return "done";
+      `,
+      executeRequest,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(contentOf(result)["requestCount"]).toBe(50);
+    expect(errorMessage(result)).toContain("Request limit exceeded");
+  });
+
+  it("rejects more than 4 concurrent requests", async () => {
+    const executeRequest = async (request: unknown) => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 50);
+      });
+      return { data: request };
+    };
+
+    const result = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        const responses = await Promise.all(
+          Array.from({ length: 5 }, (_, index) =>
+            safeline.request({ method: "GET", path: "/api/" + index }),
+          ),
+        );
+        return responses.length;
+      `,
+      executeRequest,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(contentOf(result)["requestCount"]).toBe(4);
+    expect(errorMessage(result)).toContain("Concurrent request limit exceeded");
+  });
+
+  it("enforces the cumulative response byte budget", async () => {
+    const executeRequest = async () => ({ data: { payload: "x" }, rawBytes: 60 });
+    const result = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        await safeline.request({ method: "GET", path: "/api/one" });
+        await safeline.request({ method: "GET", path: "/api/two" });
+        return "done";
+      `,
+      executeRequest,
+      maxCumulativeBytes: 100,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(contentOf(result)["requestCount"]).toBe(2);
+    expect(errorMessage(result)).toContain("Cumulative response size limit exceeded");
+  });
+
+  it("rejects the fifth concurrent sandbox and releases slots after exit", async () => {
+    const pool = new WorkerPool(4);
+    const runs = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        runSearchSandbox({
+          instanceName: "prod",
+          schemaDocument,
+          code: "while (true) {}",
+          timeoutMs: 1_000,
+          workerPool: pool,
+        }),
+      ),
+    );
+
+    const timedOut = runs.filter((run) => errorKind(run) === "timeout");
+    const denied = runs.filter((run) => errorKind(run) === "sandbox");
+    expect(timedOut).toHaveLength(4);
+    expect(denied).toHaveLength(1);
+    expect(denied.map(errorMessage).some((message) => message.includes("exhausted"))).toBe(true);
+
+    await waitForActiveCount(pool, 0);
+  });
+});
+
+describe("worker pool", () => {
+  it("reserves synchronously and releases idempotently", () => {
+    const pool = new WorkerPool(2);
+    const releaseFirst = pool.acquire();
+    const releaseSecond = pool.acquire();
+
+    expect(pool.activeCount).toBe(2);
+    expect(() => pool.acquire()).toThrow(/exhausted/);
+
+    releaseFirst();
+    releaseFirst();
+    expect(pool.activeCount).toBe(1);
+
+    releaseSecond();
+    expect(pool.activeCount).toBe(0);
+  });
+
+  it("rejects invalid pool sizes", () => {
+    expect(() => new WorkerPool(0)).toThrow(/positive integer/);
+  });
+});
+
+describe("sandbox isolation", () => {
+  it("hides Node and web globals", async () => {
+    const probes = await runSearchSandbox({
+      instanceName: "prod",
+      schemaDocument,
+      code: `
+        return {
+          process: typeof process,
+          require: typeof require,
+          fetch: typeof fetch,
+          wasm: typeof WebAssembly,
+        };
+      `,
+    });
+
+    expect(contentOf(probes)["value"]).toEqual({
+      process: "undefined",
+      require: "undefined",
+      fetch: "undefined",
+      wasm: "undefined",
+    });
+
+    for (const name of ["process", "require", "fetch", "WebAssembly"]) {
+      const direct = await runSearchSandbox({
+        instanceName: "prod",
+        schemaDocument,
+        code: `return ${name};`,
+      });
+      expect(direct.isError).toBe(true);
+      expect(errorMessage(direct)).toContain(`${name} is not defined`);
+    }
+  });
+
+  it("times out infinite loops", async () => {
+    const started = Date.now();
+    const result = await runSearchSandbox({
+      instanceName: "prod",
+      schemaDocument,
+      code: "while (true) {}",
+      timeoutMs: 250,
+    });
+
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(result.isError).toBe(true);
+    expect(errorKind(result)).toBe("timeout");
+  });
+
+  it("fails allocations beyond the memory limit", async () => {
+    const result = await runSearchSandbox({
+      instanceName: "prod",
+      schemaDocument,
+      code: `
+        const chunks = [];
+        while (true) {
+          chunks.push(new Array(1_000_000).fill("x"));
+        }
+      `,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(errorKind(result)).toBe("script");
+    expect(errorMessage(result).toLowerCase()).toContain("out of memory");
+  });
+
+  it("settles cleanly when the script leaves a pending promise", async () => {
+    const result = await runSearchSandbox({
+      instanceName: "prod",
+      schemaDocument,
+      code: "new Promise(() => {}); return 7;",
+      timeoutMs: 2_000,
+    });
+
+    expect(result.isError).toBe(false);
+    expect(contentOf(result)["value"]).toBe(7);
+  });
+
+  it("does not leak store values between calls", async () => {
+    const first = await runSearchSandbox({
+      instanceName: "prod",
+      schemaDocument,
+      code: 'store("cache", { hits: 1 }); return "stored";',
+    });
+    expect(contentOf(first)["value"]).toBe("stored");
+
+    const second = await runSearchSandbox({
+      instanceName: "prod",
+      schemaDocument,
+      code: 'return load("cache") ?? "missing";',
+    });
+    expect(contentOf(second)["value"]).toBe("missing");
+  });
+});
+
+describe("sandbox output truncation", () => {
+  it("truncates large returned arrays while preserving metadata", async () => {
+    const executeRequest = async () => ({ data: { ok: true } });
+    const result = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        return {
+          data: Array.from({ length: 1_500 }, (_, index) => ({
+            id: index,
+            name: "row-" + index,
+            payload: "p".repeat(80),
+          })),
+          total: 1_500,
+          page: 3,
+          page_size: 500,
+          has_more: true,
+        };
+      `,
+      executeRequest,
+    });
+
+    expect(result.text.length).toBeLessThanOrEqual(DEFAULT_OUTPUT_MAX_CHARS);
+    const content = contentOf(result);
+    expect(content["instance"]).toBe("prod");
+    expect(content["mode"]).toBe("execute");
+    expect(content["ok"]).toBe(true);
+    expect(content["truncated"]).toBe(true);
+
+    const value = content["value"] as Record<string, unknown>;
+    expect(value["total"]).toBe(1_500);
+    expect(value["page"]).toBe(3);
+    expect(value["page_size"]).toBe(500);
+    expect(value["has_more"]).toBe(true);
+
+    const rows = value["data"] as unknown[];
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.length).toBeLessThan(1_500);
+
+    const info = content["truncationInfo"] as {
+      originalChars: number;
+      finalChars: number;
+      reason: string;
+    };
+    expect(info.originalChars).toBeGreaterThan(DEFAULT_OUTPUT_MAX_CHARS);
+    expect(info.finalChars).toBe(result.text.length);
+  });
+});
