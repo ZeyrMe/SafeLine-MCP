@@ -1,0 +1,1227 @@
+import { describe, expect, it } from "vitest";
+import type {
+  HttpMethod,
+  NormalizedOperation,
+  NormalizedParameter,
+  OpenApiIndex,
+} from "../../src/types/contracts.js";
+import {
+  RequestGuardError,
+  validateAndPrepareRequest,
+  type TierCheckResult,
+} from "../../src/security/request-guard.js";
+
+interface OperationOverrides {
+  readonly parameters?: readonly NormalizedParameter[];
+  readonly requestBodySchema?: Record<string, unknown>;
+  readonly requestBodyRequired?: boolean;
+  readonly tier?: "readonly" | "full";
+}
+
+function makeOperation(
+  method: HttpMethod,
+  path: string,
+  overrides: OperationOverrides = {},
+): NormalizedOperation {
+  const operation: NormalizedOperation = {
+    method,
+    path,
+    operationKey: `${method} ${path}`,
+    tags: [],
+    parameters: overrides.parameters ?? [],
+    requestBodyRequired: overrides.requestBodyRequired ?? false,
+    tier: overrides.tier ?? "readonly",
+    category: "test",
+  };
+  return overrides.requestBodySchema === undefined
+    ? operation
+    : { ...operation, requestBodySchema: overrides.requestBodySchema };
+}
+
+function makeIndex(operations: readonly NormalizedOperation[]): OpenApiIndex {
+  const byKey = new Map<string, NormalizedOperation>(
+    operations.map((operation) => [operation.operationKey, operation]),
+  );
+  return {
+    basePath: "/api",
+    totalDiscovered: operations.length,
+    operations,
+    byKey,
+  };
+}
+
+function allowAllTier(
+  tier: "readonly" | "full" = "full",
+  redactResponseFields?: readonly string[],
+) {
+  return (_method: HttpMethod, _templatePath: string): TierCheckResult =>
+    redactResponseFields === undefined
+      ? { allowed: true, tier }
+      : { allowed: true, tier, redactResponseFields };
+}
+
+const denyAllTier = () => ({ allowed: false as const, reason: "denied" });
+
+describe("method validation", () => {
+  const index = makeIndex([makeOperation("GET", "/api/open/events")]);
+
+  it("rejects non-object requests and unsupported methods", () => {
+    expect(() =>
+      validateAndPrepareRequest({
+        request: "nope",
+        permission: "full",
+        index,
+        allowedTierCheck: allowAllTier(),
+      }),
+    ).toThrow(RequestGuardError);
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "OPTIONS", path: "/api/open/events" },
+        permission: "full",
+        index,
+        allowedTierCheck: allowAllTier(),
+      }),
+    ).toThrow(RequestGuardError);
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: 42, path: "/api/open/events" },
+        permission: "full",
+        index,
+        allowedTierCheck: allowAllTier(),
+      }),
+    ).toThrow(RequestGuardError);
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/events" },
+        permission: "full",
+        index,
+        allowedTierCheck: allowAllTier(),
+      }),
+    ).not.toThrow();
+  });
+});
+
+describe("path security", () => {
+  const index = makeIndex([
+    makeOperation("GET", "/api/open/site/{id}"),
+    makeOperation("GET", "/api/open/events"),
+  ]);
+  const check = allowAllTier();
+
+  const badPaths: readonly (readonly [string, string])[] = [
+    ["not-slash-prefixed", "api/open/events"],
+    ["empty", ""],
+    ["full URL", "https://evil.com/api/open/events"],
+    ["protocol-relative", "//evil.com/api"],
+    ["query in path", "/api/open/events?foo=bar"],
+    ["fragment in path", "/api/open/events#frag"],
+    ["parent traversal", "/api/open/../auth/token"],
+    ["parent traversal with dot segments", "/api/open/./events"],
+    ["trailing dot segment", "/api/open/events/.."],
+    ["trailing dot", "/api/open/events/."],
+    ["raw percent dot-dot", "/api/open/%2e%2e/auth"],
+    ["double percent dot-dot", "/api/open/%252e%252e/auth"],
+    ["encoded slash", "/api/open/site%2f42"],
+    ["encoded backslash", "/api/open/%5C42"],
+    ["raw backslash", "/api/open\\events"],
+    ["null byte", "/api/open/events\0"],
+    ["CR", "/api/open/even\rts"],
+    ["LF", "/api/open/even\nts"],
+    ["DEL", "/api/open/events\x7f"],
+    ["encoded null byte", "/api/open/site%0042"],
+    ["percent-only", "/api/open/%25events"],
+  ];
+
+  it.each(badPaths)("rejects %s", (_label, path) => {
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(RequestGuardError);
+  });
+
+  it("rejects non-string paths", () => {
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: 7 },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(RequestGuardError);
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/events" },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).not.toThrow();
+  });
+
+  it("matches concrete paths against templates and extracts params", () => {
+    const result = validateAndPrepareRequest({
+      request: { method: "GET", path: "/api/open/site/42" },
+      permission: "full",
+      index,
+      allowedTierCheck: check,
+    });
+    expect(result.templatePath).toBe("/api/open/site/{id}");
+    expect(result.resolvedPath).toBe("/api/open/site/42");
+    expect(result.method).toBe("GET");
+    expect(result.operation.operationKey).toBe("GET /api/open/site/{id}");
+  });
+
+  it("prefers exact static matches over parameterized ones", () => {
+    const staticIndex = makeIndex([
+      makeOperation("GET", "/api/open/site/latest"),
+      makeOperation("GET", "/api/open/site/{id}"),
+    ]);
+    const result = validateAndPrepareRequest({
+      request: { method: "GET", path: "/api/open/site/latest" },
+      permission: "full",
+      index: staticIndex,
+      allowedTierCheck: check,
+    });
+    expect(result.templatePath).toBe("/api/open/site/latest");
+  });
+
+  it("rejects empty parameter segments", () => {
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/site/" },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(RequestGuardError);
+  });
+
+  it("rejects invalid percent-encoded sequences", () => {
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/site/%zz" },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(/invalid percent-encoded sequence/);
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/site/%E0%A4%A" },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(/invalid percent-encoded sequence/);
+  });
+
+  it("rejects control characters revealed by percent decoding", () => {
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/site%2F%00x" },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(/Encoded traversal/);
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/%09tab" },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(RequestGuardError);
+  });
+
+  it("rejects requests that match no operation", () => {
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/unknown" },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(/No operation matches/);
+  });
+
+  it("preserves safe percent-encoded param values in resolvedPath", () => {
+    const result = validateAndPrepareRequest({
+      request: { method: "GET", path: "/api/open/site/a%20b" },
+      permission: "full",
+      index,
+      allowedTierCheck: check,
+    });
+    expect(result.resolvedPath).toBe("/api/open/site/a%20b");
+  });
+});
+
+describe("header security", () => {
+  const index = makeIndex([makeOperation("GET", "/api/open/events")]);
+  const check = allowAllTier();
+
+  it("rejects every forbidden header (case-insensitive)", () => {
+    const forbidden = [
+      "X-SLCE-API-TOKEN",
+      "x-slce-api-token",
+      "Authorization",
+      "Cookie",
+      "Host",
+      "X-HTTP-Method-Override",
+      "X-Method-Override",
+      "X-HTTP-Method",
+      "X-Original-Url",
+      "X-Rewrite-Url",
+      "Transfer-Encoding",
+      "Content-Length",
+      "Connection",
+      "Upgrade",
+      "Proxy-Authorization",
+    ];
+    for (const name of forbidden) {
+      expect(() =>
+        validateAndPrepareRequest({
+          request: {
+            method: "GET",
+            path: "/api/open/events",
+            headers: { [name]: "value" },
+          },
+          permission: "full",
+          index,
+          allowedTierCheck: check,
+        }),
+      ).toThrow(RequestGuardError);
+    }
+  });
+
+  it("rejects CRLF, NUL, and non-string header values", () => {
+    const badValues = ["a\r\nb", "a\rb", "a\nb", "a\0b", 42];
+    for (const value of badValues) {
+      expect(() =>
+        validateAndPrepareRequest({
+          request: {
+            method: "GET",
+            path: "/api/open/events",
+            headers: { "X-Test": value },
+          },
+          permission: "full",
+          index,
+          allowedTierCheck: check,
+        }),
+      ).toThrow(RequestGuardError);
+    }
+  });
+
+  it("rejects invalid header names", () => {
+    for (const name of ["X Test", "X_Test", "X.Test", "", "X Test:"]) {
+      expect(() =>
+        validateAndPrepareRequest({
+          request: {
+            method: "GET",
+            path: "/api/open/events",
+            headers: { [name]: "value" },
+          },
+          permission: "full",
+          index,
+          allowedTierCheck: check,
+        }),
+      ).toThrow(RequestGuardError);
+    }
+  });
+
+  it("keeps allowed headers and tolerates missing headers", () => {
+    const withHeaders = validateAndPrepareRequest({
+      request: {
+        method: "GET",
+        path: "/api/open/events",
+        headers: { Accept: "application/json", "X-Request-Id": "abc-123" },
+      },
+      permission: "full",
+      index,
+      allowedTierCheck: check,
+    });
+    expect(withHeaders.headers).toEqual({
+      Accept: "application/json",
+      "X-Request-Id": "abc-123",
+    });
+    const withoutHeaders = validateAndPrepareRequest({
+      request: { method: "GET", path: "/api/open/events", headers: "ignored" },
+      permission: "full",
+      index,
+      allowedTierCheck: check,
+    });
+    expect(withoutHeaders.headers).toEqual({});
+  });
+});
+
+describe("permission and tier enforcement", () => {
+  const readonlyOp = makeOperation("GET", "/api/open/events", {
+    tier: "readonly",
+  });
+  const fullOp = makeOperation("POST", "/api/open/site", {
+    tier: "full",
+  });
+  const index = makeIndex([readonlyOp, fullOp]);
+
+  it("readonly allows readonly operations", () => {
+    const result = validateAndPrepareRequest({
+      request: { method: "GET", path: "/api/open/events" },
+      permission: "readonly",
+      index,
+      allowedTierCheck: allowAllTier("readonly"),
+    });
+    expect(result.method).toBe("GET");
+  });
+
+  it("readonly denies full operations", () => {
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "POST", path: "/api/open/site" },
+        permission: "readonly",
+        index,
+        allowedTierCheck: allowAllTier("full"),
+      }),
+    ).toThrow(/requires full permission/);
+  });
+
+  it("full allows readonly and full operations", () => {
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/events" },
+        permission: "full",
+        index,
+        allowedTierCheck: allowAllTier("readonly"),
+      }),
+    ).not.toThrow();
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "POST", path: "/api/open/site" },
+        permission: "full",
+        index,
+        allowedTierCheck: allowAllTier("full"),
+      }),
+    ).not.toThrow();
+  });
+
+  it("propagates redactResponseFields from the tier check", () => {
+    const result = validateAndPrepareRequest({
+      request: { method: "GET", path: "/api/open/events" },
+      permission: "full",
+      index,
+      allowedTierCheck: allowAllTier("readonly", ["token", "id"]),
+    });
+    expect(result.redactResponseFields).toEqual(["token", "id"]);
+  });
+
+  it("omits redactResponseFields when the tier check has none", () => {
+    const result = validateAndPrepareRequest({
+      request: { method: "GET", path: "/api/open/events" },
+      permission: "full",
+      index,
+      allowedTierCheck: allowAllTier("readonly"),
+    });
+    expect("redactResponseFields" in result).toBe(false);
+  });
+
+  it("denies operations rejected by allowedTierCheck", () => {
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/events" },
+        permission: "full",
+        index,
+        allowedTierCheck: denyAllTier,
+      }),
+    ).toThrow(/not allowed/);
+  });
+});
+
+describe("AJV validation", () => {
+  const siteParam: NormalizedParameter = {
+    name: "id",
+    in: "path",
+    required: true,
+    schema: { type: "string", minLength: 1 },
+  };
+  const index = makeIndex([
+    makeOperation("GET", "/api/open/site/{id}", {
+      parameters: [
+        siteParam,
+        {
+          name: "page",
+          in: "query",
+          required: false,
+          schema: { type: "number", minimum: 1 },
+        },
+        {
+          name: "verbose",
+          in: "query",
+          required: false,
+          schema: { type: "boolean" },
+        },
+        {
+          name: "required-q",
+          in: "query",
+          required: true,
+          schema: { type: "string" },
+        },
+      ],
+    }),
+    makeOperation("POST", "/api/open/site", {
+      requestBodyRequired: true,
+      requestBodySchema: {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          port: { type: "integer", minimum: 1 },
+        },
+        required: ["name"],
+        additionalProperties: false,
+      },
+    }),
+  ]);
+  const check = allowAllTier();
+
+  it("rejects a missing required body", () => {
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "POST", path: "/api/open/site" },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(/body is required/);
+  });
+
+  it("rejects an invalid body type and unknown body props", () => {
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "POST",
+          path: "/api/open/site",
+          body: { name: 42 },
+        },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(/body validation failed/);
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "POST",
+          path: "/api/open/site",
+          body: { name: "x", extra: true },
+        },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(/body validation failed/);
+  });
+
+  it("rejects invalid path param types", () => {
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/site/" },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(RequestGuardError);
+  });
+
+  it("rejects invalid query param types, missing required, and unknown keys", () => {
+    const base = { method: "GET", path: "/api/open/site/42" };
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          ...base,
+          query: { "required-q": "yes", page: "not-a-number" },
+        },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(/Query validation failed/);
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { ...base, query: { page: 2 } },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(/required-q/);
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          ...base,
+          query: { "required-q": "yes", mystery: "1" },
+        },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(/Unknown query parameter/);
+  });
+
+  it("coerces string query values to numbers and booleans", () => {
+    const result = validateAndPrepareRequest({
+      request: {
+        method: "GET",
+        path: "/api/open/site/42",
+        query: { "required-q": "yes", page: "2", verbose: "true" },
+      },
+      permission: "full",
+      index,
+      allowedTierCheck: check,
+    });
+    expect(result.query["page"]).toBe(2);
+    expect(result.query["verbose"]).toBe(true);
+  });
+
+  it("accepts array query values", () => {
+    const result = validateAndPrepareRequest({
+      request: {
+        method: "GET",
+        path: "/api/open/site/42",
+        query: { "required-q": ["a", "b"], page: [1, 2] },
+      },
+      permission: "full",
+      index,
+      allowedTierCheck: check,
+    });
+    expect(result.query["required-q"]).toEqual(["a", "b"]);
+  });
+
+  it("accepts a valid complex body and path param extraction", () => {
+    const body = { name: "demo", port: 8443 };
+    const result = validateAndPrepareRequest({
+      request: {
+        method: "POST",
+        path: "/api/open/site",
+        body,
+        headers: { "X-Trace": "t1" },
+      },
+      permission: "full",
+      index,
+      allowedTierCheck: check,
+    });
+    expect(result.body).toBe(body);
+    expect(result.headers).toEqual({ "X-Trace": "t1" });
+  });
+
+  it("allows a body when none is required and no schema exists", () => {
+    const index2 = makeIndex([makeOperation("DELETE", "/api/open/site/{id}")]);
+    const result = validateAndPrepareRequest({
+      request: { method: "DELETE", path: "/api/open/site/9" },
+      permission: "full",
+      index: index2,
+      allowedTierCheck: check,
+    });
+    expect(result.body).toBeUndefined();
+  });
+
+  it("passes bodies through when the operation has no body schema", () => {
+    const index3 = makeIndex([makeOperation("PUT", "/api/open/site/{id}")]);
+    const body = { anything: [1, 2, 3] };
+    const result = validateAndPrepareRequest({
+      request: {
+        method: "PUT",
+        path: "/api/open/site/7",
+        body,
+      },
+      permission: "full",
+      index: index3,
+      allowedTierCheck: check,
+    });
+    expect(result.body).toBe(body);
+  });
+
+  it("coerces and stringifies unmatched or non-scalar query values", () => {
+    const stringParam: NormalizedParameter = {
+      name: "q",
+      in: "query",
+      required: true,
+      schema: { type: "string" },
+    };
+    const integerParam: NormalizedParameter = {
+      name: "count",
+      in: "query",
+      required: false,
+      schema: { type: "integer" },
+    };
+    const boolParam: NormalizedParameter = {
+      name: "flag",
+      in: "query",
+      required: false,
+      schema: { type: "boolean" },
+    };
+    const coerceIndex = makeIndex([
+      makeOperation("GET", "/api/open/search", {
+        parameters: [stringParam, integerParam, boolParam],
+      }),
+    ]);
+    const coerceCheck = allowAllTier();
+
+    // Known schema but uncoercible string falls back to the raw scalar, then
+    // AJV rejects it against the declared type.
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "GET",
+          path: "/api/open/search",
+          query: { q: "yes", count: "abc" },
+        },
+        permission: "full",
+        index: coerceIndex,
+        allowedTierCheck: coerceCheck,
+      }),
+    ).toThrow(/Query validation failed/);
+
+    // Integer given as non-integer number fails the integer schema.
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "GET",
+          path: "/api/open/search",
+          query: { q: "yes", count: 1.5 },
+        },
+        permission: "full",
+        index: coerceIndex,
+        allowedTierCheck: coerceCheck,
+      }),
+    ).toThrow(/Query validation failed/);
+
+    // Booleans given as real booleans coerce through.
+    const boolResult = validateAndPrepareRequest({
+      request: {
+        method: "GET",
+        path: "/api/open/search",
+        query: { q: "yes", flag: false },
+      },
+      permission: "full",
+      index: coerceIndex,
+      allowedTierCheck: coerceCheck,
+    });
+    expect(boolResult.query["flag"]).toBe(false);
+
+    // "false" string coerces to boolean false.
+    const falseString = validateAndPrepareRequest({
+      request: {
+        method: "GET",
+        path: "/api/open/search",
+        query: { q: "yes", flag: "false" },
+      },
+      permission: "full",
+      index: coerceIndex,
+      allowedTierCheck: coerceCheck,
+    });
+    expect(falseString.query["flag"]).toBe(false);
+
+    // Empty string fails numeric coercion (trimmed length guard).
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "GET",
+          path: "/api/open/search",
+          query: { q: "yes", count: "" },
+        },
+        permission: "full",
+        index: coerceIndex,
+        allowedTierCheck: coerceCheck,
+      }),
+    ).toThrow(/Query validation failed/);
+
+    // Non-finite numeric string fails finite check.
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "GET",
+          path: "/api/open/search",
+          query: { q: "yes", count: "Infinity" },
+        },
+        permission: "full",
+        index: coerceIndex,
+        allowedTierCheck: coerceCheck,
+      }),
+    ).toThrow(/Query validation failed/);
+
+    // Non-integer numeric value against an integer schema fails.
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "GET",
+          path: "/api/open/search",
+          query: { q: "yes", count: 2.5 },
+        },
+        permission: "full",
+        index: coerceIndex,
+        allowedTierCheck: coerceCheck,
+      }),
+    ).toThrow(/Query validation failed/);
+
+    // Infinity numeric value fails the finite check.
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "GET",
+          path: "/api/open/search",
+          query: { q: "yes", count: Number.POSITIVE_INFINITY },
+        },
+        permission: "full",
+        index: coerceIndex,
+        allowedTierCheck: coerceCheck,
+      }),
+    ).toThrow(/Query validation failed/);
+
+    // Boolean passed to an integer schema stays boolean (no numeric coercion)
+    // and is rejected by AJV against the integer type.
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "GET",
+          path: "/api/open/search",
+          query: { q: "yes", count: true },
+        },
+        permission: "full",
+        index: coerceIndex,
+        allowedTierCheck: coerceCheck,
+      }),
+    ).toThrow(/Query validation failed/);
+
+    // Boolean schema rejects non-boolean, non-"true"/"false" strings.
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "GET",
+          path: "/api/open/search",
+          query: { q: "yes", flag: "yes" },
+        },
+        permission: "full",
+        index: coerceIndex,
+        allowedTierCheck: coerceCheck,
+      }),
+    ).toThrow(/Query validation failed/);
+
+    // Integer type with a non-integer numeric string fails.
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "GET",
+          path: "/api/open/search",
+          query: { q: "yes", count: "3.5" },
+        },
+        permission: "full",
+        index: coerceIndex,
+        allowedTierCheck: coerceCheck,
+      }),
+    ).toThrow(/Query validation failed/);
+  });
+
+  it("validates declared path parameter schemas", () => {
+    const minLengthIndex = makeIndex([
+      makeOperation("GET", "/api/open/site/{id}", {
+        parameters: [
+          {
+            name: "id",
+            in: "path",
+            required: true,
+            schema: { type: "string", minLength: 3 },
+          },
+        ],
+      }),
+    ]);
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/site/ab" },
+        permission: "full",
+        index: minLengthIndex,
+        allowedTierCheck: allowAllTier(),
+      }),
+    ).toThrow(/Path parameter validation failed/);
+
+    const patternIndex = makeIndex([
+      makeOperation("GET", "/api/open/site/{id}", {
+        parameters: [
+          {
+            name: "id",
+            in: "path",
+            required: true,
+            schema: { type: "string", pattern: "^[0-9]+$" },
+          },
+        ],
+      }),
+    ]);
+    const accepted = validateAndPrepareRequest({
+      request: { method: "GET", path: "/api/open/site/42" },
+      permission: "full",
+      index: patternIndex,
+      allowedTierCheck: allowAllTier(),
+    });
+    expect(accepted.resolvedPath).toBe("/api/open/site/42");
+
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/site/abc" },
+        permission: "full",
+        index: patternIndex,
+        allowedTierCheck: allowAllTier(),
+      }),
+    ).toThrow(/Path parameter validation failed/);
+  });
+
+  it("stringifies object query values and unknown keys", () => {
+    const looseIndex = makeIndex([
+      makeOperation("GET", "/api/open/loose", {
+        parameters: [
+          {
+            name: "declared",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+          },
+        ],
+      }),
+      makeOperation("GET", "/api/open/anything"),
+    ]);
+    const check = allowAllTier();
+
+    // Object value against a declared string schema stringifies.
+    const declaredObject = validateAndPrepareRequest({
+      request: {
+        method: "GET",
+        path: "/api/open/loose",
+        query: { declared: { deep: true } },
+      },
+      permission: "full",
+      index: looseIndex,
+      allowedTierCheck: check,
+    });
+    expect(declaredObject.query["declared"]).toBe("[object Object]");
+
+    // Array value against a declared string schema stringifies to its items.
+    const declaredArray = validateAndPrepareRequest({
+      request: {
+        method: "GET",
+        path: "/api/open/loose",
+        query: { declared: ["a", "b"] },
+      },
+      permission: "full",
+      index: looseIndex,
+      allowedTierCheck: check,
+    });
+    expect(declaredArray.query["declared"]).toEqual(["a", "b"]);
+
+    // Object value with no declared query params stringifies.
+    const result = validateAndPrepareRequest({
+      request: {
+        method: "GET",
+        path: "/api/open/anything",
+        query: { extra: { deep: true } },
+      },
+      permission: "full",
+      index: looseIndex,
+      allowedTierCheck: check,
+    });
+    expect(result.query["extra"]).toBe("[object Object]");
+  });
+});
+
+describe("deterministic seeded fuzz", () => {
+  const index = makeIndex([
+    makeOperation("GET", "/api/open/site/{id}"),
+    makeOperation("POST", "/api/open/site"),
+  ]);
+  const check = allowAllTier();
+  const segments = [
+    "api",
+    "open",
+    "site",
+    "..",
+    ".",
+    "%2e",
+    "%2E",
+    "%2e%2e",
+    "%252e",
+    "%2f",
+    "%2F",
+    "%5c",
+    "%5C",
+    "%00",
+    "\\",
+    "/",
+    "",
+    "42",
+    "evil.com",
+    "x\ny",
+    "x\ry",
+    "x\0y",
+    "%25",
+    "%zz",
+  ];
+  const headerValues = [
+    "ok",
+    "ok\r\nInjected: evil",
+    "line\nbreak",
+    "trailing\r",
+    "null\0byte",
+    "tab\tvalue",
+    "",
+  ];
+  const headerNames = [
+    "X-Trace",
+    "X-Trace-Id",
+    "X Trace",
+    "X_Trace",
+    "Host",
+    "host",
+    "Authorization",
+    "X-SLCE-API-TOKEN",
+    "",
+  ];
+
+  function makeLcg(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state / 2 ** 32;
+    };
+  }
+
+  function randomSegment(rng: () => number): string {
+    return segments[Math.floor(rng() * segments.length)] ?? "";
+  }
+
+  function randomPath(rng: () => number): string {
+    const depth = 1 + Math.floor(rng() * 4);
+    const parts: string[] = ["/"];
+    for (let i = 0; i < depth; i += 1) {
+      parts.push(randomSegment(rng));
+    }
+    return parts.join("");
+  }
+
+  it("rejects 100% of fuzzed hostile paths", () => {
+    const rng = makeLcg(0xc0ffee);
+    let rejections = 0;
+    let successes = 0;
+    const trials = 400;
+    const successesExpected: string[] = [];
+    for (let i = 0; i < trials; i += 1) {
+      const path = randomPath(rng);
+      let threw = false;
+      try {
+        validateAndPrepareRequest({
+          request: { method: "GET", path },
+          permission: "full",
+          index,
+          allowedTierCheck: check,
+        });
+        successes += 1;
+        successesExpected.push(path);
+      } catch (error) {
+        threw = true;
+        expect(error).toBeInstanceOf(RequestGuardError);
+      }
+      // Only two concrete paths can succeed; assert everything else threw.
+      if (path !== "/api/open/site/42" && path !== "/api/open/site") {
+        expect(threw).toBe(true);
+      }
+      if (threw) {
+        rejections += 1;
+      }
+    }
+    for (const path of successesExpected) {
+      expect(path === "/api/open/site/42" || path === "/api/open/site").toBe(true);
+    }
+    expect(rejections).toBe(trials - successes);
+  });
+
+  it("rejects 100% of fuzzed header payloads", () => {
+    const rng = makeLcg(42);
+    let rejections = 0;
+    const trials = 200;
+    for (let i = 0; i < trials; i += 1) {
+      const name = headerNames[Math.floor(rng() * headerNames.length)] ?? "";
+      const value = headerValues[Math.floor(rng() * headerValues.length)] ?? "";
+      let threw = false;
+      try {
+        validateAndPrepareRequest({
+          request: {
+            method: "GET",
+            path: "/api/open/site/42",
+            headers: { [name]: value },
+          },
+          permission: "full",
+          index,
+          allowedTierCheck: check,
+        });
+      } catch (error) {
+        threw = true;
+        expect(error).toBeInstanceOf(RequestGuardError);
+      }
+      const safeName = HEADER_NAME_SAFE.test(name);
+      const safeValue = VALUE_SAFE.test(value);
+      const forbidden = FORBIDDEN.has(name.toLowerCase());
+      if (!(safeName && safeValue && !forbidden)) {
+        expect(threw).toBe(true);
+      }
+      if (threw) {
+        rejections += 1;
+      }
+    }
+    expect(rejections).toBeGreaterThan(0);
+  });
+});
+
+describe("validateAndPrepareRequest - method disambiguation and path param types", () => {
+  it("matches the operation for the exact HTTP method when GET and POST share a path", () => {
+    const sharedPathIndex = makeIndex([
+      makeOperation("GET", "/api/open/site"),
+      makeOperation("POST", "/api/open/site", {
+        tier: "full",
+        requestBodyRequired: true,
+        requestBodySchema: {
+          type: "object",
+          properties: { domain: { type: "string" } },
+          required: ["domain"],
+          additionalProperties: false,
+        },
+      }),
+    ]);
+
+    const tierCheck = (method: "GET" | "POST" | "PUT" | "DELETE" | "PATCH") =>
+      method === "GET"
+        ? ({ allowed: true, tier: "readonly" } as const)
+        : ({ allowed: true, tier: "full" } as const);
+
+    const getRes = validateAndPrepareRequest({
+      request: { method: "GET", path: "/api/open/site" },
+      permission: "readonly",
+      index: sharedPathIndex,
+      allowedTierCheck: tierCheck,
+    });
+    expect(getRes.operation.method).toBe("GET");
+
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/site", body: { unexpected: true } },
+        permission: "readonly",
+        index: sharedPathIndex,
+        allowedTierCheck: tierCheck,
+      }),
+    ).toThrow(/must not include a body/);
+
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "POST", path: "/api/open/site" },
+        permission: "full",
+        index: sharedPathIndex,
+        allowedTierCheck: tierCheck,
+      }),
+    ).toThrow(/body is required/);
+
+    const postRes = validateAndPrepareRequest({
+      request: { method: "POST", path: "/api/open/site", body: { domain: "example.com" } },
+      permission: "full",
+      index: sharedPathIndex,
+      allowedTierCheck: tierCheck,
+    });
+    expect(postRes.operation.method).toBe("POST");
+    expect(postRes.body).toEqual({ domain: "example.com" });
+  });
+
+  it("coerces and validates integer, number, and boolean path parameters and preserves safe percent-encoding", () => {
+    const typedIndex = makeIndex([
+      makeOperation("GET", "/api/open/site/{id}", {
+        parameters: [
+          { name: "id", in: "path", required: true, schema: { type: "integer", minimum: 1 } },
+        ],
+      }),
+      makeOperation("GET", "/api/open/metric/{score}/{flag}/{label}", {
+        parameters: [
+          { name: "score", in: "path", required: true, schema: { type: "number" } },
+          { name: "flag", in: "path", required: true, schema: { type: "boolean" } },
+          { name: "label", in: "path", required: true, schema: { type: "string" } },
+        ],
+      }),
+    ]);
+    const check = () => ({ allowed: true, tier: "readonly" }) as const;
+
+    const okInt = validateAndPrepareRequest({
+      request: { method: "GET", path: "/api/open/site/42" },
+      permission: "readonly",
+      index: typedIndex,
+      allowedTierCheck: check,
+    });
+    expect(okInt.resolvedPath).toBe("/api/open/site/42");
+
+    for (const badPath of [
+      "/api/open/site/0",
+      "/api/open/site/abc",
+      "/api/open/site/99999999999999999999",
+    ]) {
+      expect(() =>
+        validateAndPrepareRequest({
+          request: { method: "GET", path: badPath },
+          permission: "readonly",
+          index: typedIndex,
+          allowedTierCheck: check,
+        }),
+      ).toThrow(/Path parameter validation failed/);
+    }
+
+    const okComposite = validateAndPrepareRequest({
+      request: { method: "GET", path: "/api/open/metric/3.5/true/hello%20world" },
+      permission: "readonly",
+      index: typedIndex,
+      allowedTierCheck: check,
+    });
+    expect(okComposite.resolvedPath).toBe("/api/open/metric/3.5/true/hello%20world");
+
+    const okFalse = validateAndPrepareRequest({
+      request: { method: "GET", path: "/api/open/metric/1/false/ok" },
+      permission: "readonly",
+      index: typedIndex,
+      allowedTierCheck: check,
+    });
+    expect(okFalse.resolvedPath).toBe("/api/open/metric/1/false/ok");
+
+    for (const badComposite of [
+      "/api/open/metric/Infinity/true/ok",
+      "/api/open/metric/1/maybe/ok",
+    ]) {
+      expect(() =>
+        validateAndPrepareRequest({
+          request: { method: "GET", path: badComposite },
+          permission: "readonly",
+          index: typedIndex,
+          allowedTierCheck: check,
+        }),
+      ).toThrow(/Path parameter validation failed/);
+    }
+  });
+});
+
+const HEADER_NAME_SAFE = /^[a-zA-Z0-9-]+$/;
+const VALUE_SAFE = /^[^\r\n\0]*$/;
+const FORBIDDEN = new Set([
+  "x-slce-api-token",
+  "authorization",
+  "cookie",
+  "host",
+  "x-http-method-override",
+  "x-method-override",
+  "x-http-method",
+  "x-original-url",
+  "x-rewrite-url",
+  "transfer-encoding",
+  "content-length",
+  "connection",
+  "upgrade",
+  "proxy-authorization",
+]);

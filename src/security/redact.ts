@@ -1,0 +1,140 @@
+const REDACTED = "[REDACTED]";
+const MAX_OBJECT_DEPTH = 64;
+
+interface HeaderRedaction {
+  readonly pattern: RegExp;
+  readonly replace: (match: string) => string;
+}
+
+const HEADER_REDACTIONS: readonly HeaderRedaction[] = [
+  {
+    pattern: /(^|\n)(x-slce-api-token:)([ \t]*)([^\r\n]*)/gi,
+    replace: (match) => match.replace(/(:[ \t]*)([^\r\n]*)$/, `$1${REDACTED}`),
+  },
+  {
+    pattern: /(^|\n)(authorization:)([ \t]*)([^\r\n]*)/gi,
+    replace: (match) => match.replace(/(:[ \t]*)([^\r\n]*)$/, `$1${REDACTED}`),
+  },
+  {
+    pattern: /(^|\n)(cookie:)([ \t]*)([^\r\n]*)/gi,
+    replace: (match) => match.replace(/(:[ \t]*)([^\r\n]*)$/, `$1${REDACTED}`),
+  },
+  {
+    pattern: /(^|\n)(set-cookie:)([ \t]*)([^;\r\n]*)/gi,
+    replace: (match) => match.replace(/(:)([ \t]*)([^;\r\n]*)$/, `$1$2${REDACTED}`),
+  },
+];
+
+const PEM_BLOCK_PATTERN =
+  /-----BEGIN[^\r\n]*PRIVATE KEY-----[\s\S]*?-----END[^\r\n]*PRIVATE KEY-----/g;
+
+/**
+ * Replace explicitly supplied secret values and common secret-shaped patterns
+ * inside a log/error string with `[REDACTED]`.
+ */
+export function redactSecrets(text: string, secrets?: readonly string[]): string {
+  let result = text;
+
+  if (secrets !== undefined) {
+    for (const secret of secrets) {
+      if (secret.length > 0) {
+        result = result.split(secret).join(REDACTED);
+      }
+    }
+  }
+
+  result = result.replace(PEM_BLOCK_PATTERN, REDACTED);
+
+  for (const { pattern, replace } of HEADER_REDACTIONS) {
+    result = result.replace(pattern, replace);
+  }
+
+  result = result.replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, `Bearer ${REDACTED}`);
+  result = result.replace(/\btoken=[^\s;&"']+/gi, `token=${REDACTED}`);
+  result = result.replace(/\bsecret=[^\s;&"']+/gi, `secret=${REDACTED}`);
+
+  return result;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/**
+ * Recursively clone plain objects/arrays, replacing values of keys matching
+ * (case-insensitively) any of the given field names with `[REDACTED]`.
+ * Circular references terminate with the depth limit; other value types and
+ * non-plain objects (Map, Date, class instances) pass through unchanged.
+ */
+export function redactObjectFields(value: unknown, fieldNames: readonly string[]): unknown {
+  const matchers = new Set(fieldNames.map((name) => name.toLowerCase()));
+  const seen = new WeakSet<object>();
+  return redactValue(value, matchers, seen);
+}
+
+function redactValue(
+  value: unknown,
+  matchers: ReadonlySet<string>,
+  seen: WeakSet<object>,
+  depth: number = 0,
+): unknown {
+  if (depth >= MAX_OBJECT_DEPTH) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      return REDACTED;
+    }
+    seen.add(value);
+    const cloned: unknown[] = [];
+    for (const item of value) {
+      cloned.push(redactValue(item, matchers, seen, depth + 1));
+    }
+    return cloned;
+  }
+  if (isPlainObject(value)) {
+    if (seen.has(value)) {
+      return REDACTED;
+    }
+    seen.add(value);
+    const cloned: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      cloned[key] = matchers.has(key.toLowerCase())
+        ? REDACTED
+        : redactValue(entry, matchers, seen, depth + 1);
+    }
+    return cloned;
+  }
+  return value;
+}
+
+/**
+ * Normalize an unknown thrown value into a single-line string with secrets
+ * and secret-shaped patterns removed.
+ */
+export function formatSafeError(error: unknown, secrets?: readonly string[]): string {
+  const text = errorToString(error);
+  return redactSecrets(text, secrets).replace(/[\r\n\t]+/g, " ");
+}
+
+function errorToString(error: unknown): string {
+  if (typeof error === "string") {
+    return error;
+  }
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "message" in error &&
+    typeof (error as { message: unknown }).message === "string"
+  ) {
+    return (error as { message: string }).message;
+  }
+  return String(error);
+}

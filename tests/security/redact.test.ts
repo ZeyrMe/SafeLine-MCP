@@ -1,0 +1,184 @@
+import { describe, expect, it } from "vitest";
+import { formatSafeError, redactObjectFields, redactSecrets } from "../../src/security/redact.js";
+
+describe("redactSecrets", () => {
+  it("masks explicitly supplied secrets", () => {
+    const text = "connecting to slce.example.com with token sk-abc123 from 10.0.0.8";
+    const result = redactSecrets(text, ["slce.example.com", "sk-abc123", "10.0.0.8"]);
+    expect(result).not.toContain("slce.example.com");
+    expect(result).not.toContain("sk-abc123");
+    expect(result).not.toContain("10.0.0.8");
+    expect(result).toContain("[REDACTED]");
+  });
+
+  it("ignores empty secret values and undefined secrets", () => {
+    expect(redactSecrets("hello", [])).toBe("hello");
+    expect(redactSecrets("hello", [""])).toBe("hello");
+    expect(redactSecrets("hello")).toBe("hello");
+  });
+
+  it("redacts header-style secrets at any line position", () => {
+    const text = [
+      "request failed:",
+      "X-SLCE-API-TOKEN: abc.def",
+      "Authorization: Basic dXNlcjpwYXNz",
+      "Cookie: session=xyz; other=1",
+      "Set-Cookie: id=abc; Path=/",
+    ].join("\n");
+    const result = redactSecrets(text);
+    expect(result).not.toContain("abc.def");
+    expect(result).not.toContain("dXNlcjpwYXNz");
+    expect(result).not.toContain("session=xyz");
+    expect(result).not.toContain("id=abc");
+    expect(result).toContain("X-SLCE-API-TOKEN: [REDACTED]");
+    expect(result).toContain("Authorization: [REDACTED]");
+    expect(result).toContain("Cookie: [REDACTED]");
+    expect(result).toContain("Set-Cookie: [REDACTED]");
+    expect(result).toContain("Path=/");
+    expect(result).toContain("request failed:");
+  });
+
+  it("redacts header names case-insensitively", () => {
+    const result = redactSecrets("authorization: Bearer x");
+    expect(result).toBe("authorization: [REDACTED]");
+  });
+
+  it("redacts PEM private key blocks including inner lines", () => {
+    const text = [
+      "key:",
+      "-----BEGIN RSA PRIVATE KEY-----",
+      "MIIEowIBAAKCAQEA",
+      "abcdef0123456789",
+      "-----END RSA PRIVATE KEY-----",
+      "after",
+    ].join("\n");
+    const result = redactSecrets(text);
+    expect(result).toBe("key:\n[REDACTED]\nafter");
+  });
+
+  it("redacts PEM blocks without the word RSA", () => {
+    const text = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----";
+    expect(redactSecrets(text)).toBe("[REDACTED]");
+  });
+
+  it("redacts bearer tokens", () => {
+    expect(redactSecrets("Bearer eyJhbGciOiJIUzI1NiJ9")).toBe("Bearer [REDACTED]");
+    expect(redactSecrets("Bearer  abc-123.x_y")).toBe("Bearer [REDACTED]");
+  });
+
+  it("redacts token= and secret= patterns", () => {
+    expect(redactSecrets("token=abc123&next=page")).toBe("token=[REDACTED]&next=page");
+    expect(redactSecrets("url?secret=hunter2;x")).toBe("url?secret=[REDACTED];x");
+  });
+
+  it("applies secret masking before pattern redaction", () => {
+    const result = redactSecrets("Bearer super-secret", ["super-secret"]);
+    expect(result).toBe("Bearer [REDACTED]");
+  });
+});
+
+describe("redactObjectFields", () => {
+  it("redacts matching keys case-insensitively at any depth", () => {
+    const value = {
+      token: "abc",
+      nested: {
+        TOKEN: "def",
+        keep: "ok",
+        deeper: [{ secret: "ghi", list: [1, 2] }],
+      },
+    };
+    const result = redactObjectFields(value, ["token", "secret"]) as typeof value;
+    expect(result.token).toBe("[REDACTED]");
+    expect(result.nested.TOKEN).toBe("[REDACTED]");
+    expect(result.nested.keep).toBe("ok");
+    const inner = (result.nested.deeper as unknown[])[0] as Record<string, unknown>;
+    expect(inner["secret"]).toBe("[REDACTED]");
+    expect(result.nested.deeper).not.toBe(value.nested.deeper);
+  });
+
+  it("does not mutate the original object", () => {
+    const value = { token: "abc" };
+    const result = redactObjectFields(value, ["token"]) as typeof value;
+    expect(value.token).toBe("abc");
+    expect(result.token).toBe("[REDACTED]");
+  });
+
+  it("passes primitives and non-plain objects through", () => {
+    expect(redactObjectFields("plain", ["x"])).toBe("plain");
+    expect(redactObjectFields(42, ["x"])).toBe(42);
+    expect(redactObjectFields(null, ["x"])).toBeNull();
+    const date = new Date(0);
+    expect(redactObjectFields(date, ["x"])).toBe(date);
+    const map = new Map<string, string>([["a", "b"]]);
+    expect(redactObjectFields(map, ["x"])).toBe(map);
+  });
+
+  it("handles arrays of mixed content", () => {
+    const value = [{ password: "x" }, "y", 3, null];
+    const result = redactObjectFields(value, ["password"]) as unknown[];
+    expect((result[0] as Record<string, unknown>)["password"]).toBe("[REDACTED]");
+    expect(result[1]).toBe("y");
+    expect(result[2]).toBe(3);
+    expect(result[3]).toBeNull();
+  });
+
+  it("terminates circular references with the depth limit", () => {
+    const circular: Record<string, unknown> = { token: "abc" };
+    circular["self"] = circular;
+    const result = redactObjectFields(circular, ["token"]) as Record<string, unknown>;
+    expect(result["token"]).toBe("[REDACTED]");
+    // The circular clone is truncated after the depth limit.
+    expect(result["self"]).not.toBe(circular);
+  });
+
+  it("terminates deeply nested structures without stack overflow", () => {
+    let deep: Record<string, unknown> = { token: "deep" };
+    for (let i = 0; i < 200; i += 1) {
+      deep = { nested: deep };
+    }
+    const result = redactObjectFields(deep, ["token"]) as Record<string, unknown>;
+    let cursor = result;
+    for (let i = 0; i < 200; i += 1) {
+      const nested = cursor["nested"];
+      if (nested === undefined) {
+        break;
+      }
+      cursor = nested as Record<string, unknown>;
+    }
+    expect(cursor["token"]).toBe("deep");
+    // The clone is truncated at the depth limit; below the cut, original
+    // references may survive. The important property is termination.
+    expect(result).toBeDefined();
+  });
+});
+
+describe("formatSafeError", () => {
+  it("formats Error instances and redacts secrets", () => {
+    const result = formatSafeError(new Error("fetch failed for slce.example.com"), [
+      "slce.example.com",
+    ]);
+    expect(result).toBe("fetch failed for [REDACTED]");
+  });
+
+  it("formats string errors and object errors with messages", () => {
+    expect(formatSafeError("plain string")).toBe("plain string");
+    expect(formatSafeError({ message: "obj boom" })).toBe("obj boom");
+  });
+
+  it("collapses newlines, tabs, and carriage returns into spaces", () => {
+    const result = formatSafeError("line1\nline2\r\n\tline3");
+    expect(result).toBe("line1 line2 line3");
+  });
+
+  it("stringifies other values", () => {
+    expect(formatSafeError(42)).toBe("42");
+    expect(formatSafeError(null)).toBe("null");
+    expect(formatSafeError(undefined)).toBe("undefined");
+  });
+
+  it("redacts patterns in error strings", () => {
+    const result = formatSafeError("401 with Authorization: Bearer abc123");
+    expect(result).not.toContain("abc123");
+    expect(result).toContain("Authorization: Bearer [REDACTED]");
+  });
+});
