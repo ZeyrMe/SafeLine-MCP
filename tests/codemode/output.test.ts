@@ -229,4 +229,18 @@ describe("formatAndTruncateOutput", () => {
     const errObj = longErr.structuredContent["error"] as { message: string };
     expect(errObj.message.length).toBeLessThanOrEqual(4_000);
   });
+
+  it("redacts configured secrets present inside returned value payloads", () => {
+    const secret = "super-secret-api-token-xyz";
+    const result = formatAndTruncateOutput({
+      instance: "prod",
+      mode: "execute",
+      ok: true,
+      value: { note: `token was ${secret}`, items: [secret, "ok"] },
+      logs: [],
+      secrets: [secret],
+    });
+    expect(result.text).not.toContain(secret);
+    expect(result.text).toContain("[REDACTED]");
+  });
 });

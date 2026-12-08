@@ -76,6 +76,64 @@ export function redactObjectFields(value: unknown, fieldNames: readonly string[]
   return redactValue(value, matchers, seen);
 }
 
+/**
+ * Recursively clone plain objects/arrays and scrub exact configured secret
+ * values (such as API tokens or key paths) from all string leaves.
+ */
+export function redactSecretsInValue(value: unknown, secrets: readonly string[]): unknown {
+  const uniqueSecrets = [...new Set(secrets.filter((secret) => secret.length > 0))].sort(
+    (left, right) => right.length - left.length,
+  );
+  if (uniqueSecrets.length === 0) {
+    return value;
+  }
+  const seen = new WeakSet<object>();
+  return scrubValueSecrets(value, uniqueSecrets, seen);
+}
+
+function scrubValueSecrets(
+  value: unknown,
+  secrets: readonly string[],
+  seen: WeakSet<object>,
+  depth: number = 0,
+): unknown {
+  if (typeof value === "string") {
+    let result = value;
+    for (const secret of secrets) {
+      if (result.includes(secret)) {
+        result = result.split(secret).join(REDACTED);
+      }
+    }
+    return result;
+  }
+  if (depth >= MAX_OBJECT_DEPTH || typeof value !== "object" || value === null) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      return REDACTED;
+    }
+    seen.add(value);
+    const cloned: unknown[] = [];
+    for (const item of value) {
+      cloned.push(scrubValueSecrets(item, secrets, seen, depth + 1));
+    }
+    return cloned;
+  }
+  if (isPlainObject(value)) {
+    if (seen.has(value)) {
+      return REDACTED;
+    }
+    seen.add(value);
+    const cloned: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      cloned[key] = scrubValueSecrets(entry, secrets, seen, depth + 1);
+    }
+    return cloned;
+  }
+  return value;
+}
+
 function redactValue(
   value: unknown,
   matchers: ReadonlySet<string>,

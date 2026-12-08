@@ -501,4 +501,34 @@ describe("sandbox output truncation", () => {
     expect(info.originalChars).toBeGreaterThan(DEFAULT_OUTPUT_MAX_CHARS);
     expect(info.finalChars).toBe(result.text.length);
   });
+
+  it("terminally blocks further requests when cumulative response budget is exceeded even if caught", async () => {
+    let hostCalls = 0;
+    const executeRequest = async () => {
+      hostCalls += 1;
+      return { data: { chunk: "x".repeat(100) }, rawBytes: 600 };
+    };
+
+    const result = await runExecuteSandbox({
+      instanceName: "prod",
+      maxCumulativeBytes: 1_000,
+      code: `
+        let caught = 0;
+        for (let i = 0; i < 10; i++) {
+          try {
+            await safeline.request({ method: "GET", path: "/api/open/site" });
+          } catch (err) {
+            caught += 1;
+          }
+        }
+        return { caught };
+      `,
+      executeRequest,
+    });
+
+    // Call 1 (600B) succeeds, Call 2 (1200B > 1000B) exceeds budget and locks further calls.
+    // Calls 3..10 must NEVER reach host executeRequest.
+    expect(hostCalls).toBe(2);
+    expect(result.isError).toBe(true);
+  });
 });

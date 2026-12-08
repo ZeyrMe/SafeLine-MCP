@@ -92,6 +92,28 @@ describe("known-hosts verification", () => {
       verifyKnownHost({ host: "example.test", hostKey, knownHostsPaths: [revokedPath] }),
     ).resolves.toEqual({ ok: false, reason: "Host key is marked @revoked in known_hosts." });
 
+    // A later @revoked entry in the same file must override an earlier trusted entry.
+    const reversedRevokedPath = await createKnownHostsFile(
+      `example.test ssh-ed25519 ${encodedKey}\n@revoked example.test ssh-ed25519 ${encodedKey}\n`,
+    );
+    await expect(
+      verifyKnownHost({ host: "example.test", hostKey, knownHostsPaths: [reversedRevokedPath] }),
+    ).resolves.toEqual({ ok: false, reason: "Host key is marked @revoked in known_hosts." });
+
+    // A @revoked entry in a later file (e.g. /etc/ssh/ssh_known_hosts) must override
+    // an earlier trusted entry in ~/.ssh/known_hosts.
+    const userTrustedPath = await createKnownHostsFile(`example.test ssh-ed25519 ${encodedKey}\n`);
+    const systemRevokedPath = await createKnownHostsFile(
+      `@revoked example.test ssh-ed25519 ${encodedKey}\n`,
+    );
+    await expect(
+      verifyKnownHost({
+        host: "example.test",
+        hostKey,
+        knownHostsPaths: [userTrustedPath, systemRevokedPath],
+      }),
+    ).resolves.toEqual({ ok: false, reason: "Host key is marked @revoked in known_hosts." });
+
     await expect(
       verifyKnownHost({ host: "unknown.test", hostKey, knownHostsPaths: [mismatchedPath] }),
     ).resolves.toEqual({ ok: false, reason: "Host is not present in known_hosts." });

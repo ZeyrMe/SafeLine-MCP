@@ -1,6 +1,6 @@
 import { buildOpenApiIndex, toSanitizedSchemaDocument } from "../openapi/converter.js";
 import { discoverSwaggerDocument } from "../openapi/discovery.js";
-import { formatSafeError, redactObjectFields } from "../security/redact.js";
+import { formatSafeError, redactObjectFields, redactSecretsInValue } from "../security/redact.js";
 import { validateAndPrepareRequest } from "../security/request-guard.js";
 import { resolveWhitelistTier } from "../security/whitelist.js";
 import { createSafeLineClient } from "../transport/http-client.js";
@@ -203,10 +203,11 @@ export class InstanceManager {
         allowRetry: prepared.method === "GET",
       });
 
-      const data =
+      const fieldRedacted =
         prepared.redactResponseFields !== undefined && prepared.redactResponseFields.length > 0
           ? redactObjectFields(response.data, prepared.redactResponseFields)
           : response.data;
+      const data = redactSecretsInValue(fieldRedacted, this.#secrets);
 
       return {
         data,

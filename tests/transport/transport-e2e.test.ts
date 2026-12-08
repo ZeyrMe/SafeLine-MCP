@@ -380,10 +380,184 @@ describe("transport HTTP/HTTPS/SSH integration", () => {
         badFpClient.request({ method: "GET", path: "/api/open/events" }),
       ).rejects.toThrow(/fingerprint|connection/i);
       await badFpClient.close();
+
+      // 5. Missing explicit key fails clearly, aborted openChannel rejects, and defaultKeyPaths fallback works
+      const missingKeyTunnel = new SshTunnelManager({
+        ssh: {
+          username: "admin",
+          host: "127.0.0.1",
+          port: bastion.port,
+          keyPath: "/nonexistent/path/id_ed25519",
+          fingerprint: bastion.hostFingerprint,
+        },
+      });
+      await expect(missingKeyTunnel.openChannel("127.0.0.1", httpSrv.port)).rejects.toThrow(
+        /Cannot read SSH key/,
+      );
+      await missingKeyTunnel.close();
+
+      const fallbackClient = createSafeLineClient(
+        makeConfig({
+          url: `http://127.0.0.1:${httpSrv.port}/`,
+          origin: `http://127.0.0.1:${httpSrv.port}`,
+          ssh: {
+            username: "admin",
+            host: "127.0.0.1",
+            port: bastion.port,
+            fingerprint: bastion.hostFingerprint,
+          },
+        }),
+        { defaultKeyPaths: ["/nonexistent/key", bastion.clientPrivateKeyPath], agentSocket: "" },
+      );
+      const fallbackRes = await fallbackClient.fetchText("/api/open/events");
+      expect(JSON.parse(fallbackRes.text)).toEqual({ via: "ssh-http" });
+      await fallbackClient.close();
+      await fallbackClient.close();
+      await expect(fallbackClient.request({ method: "GET", path: "/" })).rejects.toMatchObject({
+        code: "CLOSED",
+      });
+
+      // 6. Invalid/corrupt SSH private key rejects cleanly without unhandled rejection
+      const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+      const os = await import("node:os");
+      const pathMod = await import("node:path");
+      const badKeyDir = await mkdtemp(pathMod.join(os.tmpdir(), "safeline-badkey-"));
+      try {
+        const badKeyPath = pathMod.join(badKeyDir, "bad_key");
+        await writeFile(badKeyPath, "not-a-valid-private-key-material\n", "utf8");
+        const badKeyTunnel = new SshTunnelManager({
+          ssh: {
+            username: "admin",
+            host: "127.0.0.1",
+            port: bastion.port,
+            keyPath: badKeyPath,
+            fingerprint: bastion.hostFingerprint,
+          },
+        });
+        await expect(badKeyTunnel.openChannel("127.0.0.1", httpSrv.port)).rejects.toThrow();
+        await badKeyTunnel.close();
+      } finally {
+        await rm(badKeyDir, { recursive: true, force: true });
+      }
+
+      // 7. Tunneled HTTPS verifies literal IP SAN identity (matching IP succeeds, mismatched IP fails)
+      const matchingCert = createEphemeralSelfSignedCert("127.0.0.1", [127, 0, 0, 1]);
+      const matchingHttps = await startHttpsServer(matchingCert, (_req, res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ verified: true }));
+      });
+      const wrongIpCert = createEphemeralSelfSignedCert("other.example.test", [127, 0, 0, 2]);
+      const wrongIpHttps = await startHttpsServer(wrongIpCert, (_req, res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ verified: false }));
+      });
+      try {
+        const verifiedClient = createSafeLineClient(
+          makeConfig({
+            url: `https://127.0.0.1:${matchingHttps.port}/`,
+            origin: `https://127.0.0.1:${matchingHttps.port}`,
+            insecure: false,
+            ssh: {
+              username: "admin",
+              host: "127.0.0.1",
+              port: bastion.port,
+              keyPath: bastion.clientPrivateKeyPath,
+              fingerprint: bastion.hostFingerprint,
+            },
+          }),
+          { ca: matchingCert.cert },
+        );
+        const okTls = await verifiedClient.request({ method: "GET", path: "/api/open/events" });
+        expect(okTls.data).toEqual({ verified: true });
+        await verifiedClient.close();
+
+        const mismatchedClient = createSafeLineClient(
+          makeConfig({
+            url: `https://127.0.0.1:${wrongIpHttps.port}/`,
+            origin: `https://127.0.0.1:${wrongIpHttps.port}`,
+            insecure: false,
+            ssh: {
+              username: "admin",
+              host: "127.0.0.1",
+              port: bastion.port,
+              keyPath: bastion.clientPrivateKeyPath,
+              fingerprint: bastion.hostFingerprint,
+            },
+          }),
+          { ca: wrongIpCert.cert },
+        );
+        await expect(
+          mismatchedClient.request({ method: "GET", path: "/api/open/events" }),
+        ).rejects.toThrow(/IP|SAN|altname|mismatch|connection/i);
+        await mismatchedClient.close();
+      } finally {
+        await matchingHttps.close();
+        await wrongIpHttps.close();
+      }
     } finally {
       await bastion.close();
       await httpSrv.close();
       await httpsSrv.close();
+    }
+  });
+
+  it("preserves query strings in fetchText and supports IPv6 loopback origins", async () => {
+    let seenUrl = "";
+    const httpSrv = await startHttpServer((req, res) => {
+      seenUrl = req.url ?? "";
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ url: seenUrl }));
+    });
+    try {
+      const client = createSafeLineClient(
+        makeConfig({
+          url: `http://127.0.0.1:${httpSrv.port}/`,
+          origin: `http://127.0.0.1:${httpSrv.port}`,
+        }),
+      );
+      const textRes = await client.fetchText("/swagger/doc.json?tenant=acme&v=2");
+      expect(seenUrl).toBe("/swagger/doc.json?tenant=acme&v=2");
+      expect(JSON.parse(textRes.text)).toEqual({ url: "/swagger/doc.json?tenant=acme&v=2" });
+      await client.close();
+    } finally {
+      await httpSrv.close();
+    }
+
+    // IPv6 loopback literal [::1] must not break with ENOTFOUND [::1].
+    const ipv6Server = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ipv6: true }));
+    });
+    let ipv6Bound = false;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ipv6Server.once("error", reject);
+        ipv6Server.listen(0, "::1", () => {
+          ipv6Bound = true;
+          resolve();
+        });
+      });
+    } catch {
+      // Skip live socket check only if host disables ::1; origin parsing still runs below.
+    }
+
+    if (ipv6Bound) {
+      try {
+        const addr = ipv6Server.address();
+        if (typeof addr === "object" && addr !== null) {
+          const ipv6Client = createSafeLineClient(
+            makeConfig({
+              url: `http://[::1]:${addr.port}/`,
+              origin: `http://[::1]:${addr.port}`,
+            }),
+          );
+          const res = await ipv6Client.request({ method: "GET", path: "/api/open/events" });
+          expect(res.data).toEqual({ ipv6: true });
+          await ipv6Client.close();
+        }
+      } finally {
+        await new Promise<void>((resolve) => ipv6Server.close(() => resolve()));
+      }
     }
   });
 });

@@ -356,8 +356,32 @@ describe("parseCliArgs multi-instance mode", () => {
     ).toThrow("unknown");
   });
 
-  it("rejects invalid JSON and invalid instance fields", () => {
-    expect(() => parseCliArgs(["--instance", "not-json"], ENV)).toThrow("expected JSON");
+  it("rejects invalid JSON and invalid instance fields without echoing raw secret-bearing payloads", () => {
+    const badJson = '{"name":"prod","token":"super-secret-leaked-value"';
+    const err = (() => {
+      try {
+        parseCliArgs(["--instance", badJson], ENV);
+      } catch (caught) {
+        return caught;
+      }
+      return undefined;
+    })();
+    expect(err).toBeInstanceOf(CliConfigError);
+    expect((err as Error).message).toContain("expected JSON");
+    expect((err as Error).message).not.toContain("super-secret-leaked-value");
+
+    const userinfoErr = (() => {
+      try {
+        parseCliArgs(["--url", "https://admin:top-secret-pass@waf.example.com:9443"], ENV);
+      } catch (caught) {
+        return caught;
+      }
+      return undefined;
+    })();
+    expect(userinfoErr).toBeInstanceOf(CliConfigError);
+    expect((userinfoErr as Error).message).toContain("userinfo");
+    expect((userinfoErr as Error).message).not.toContain("top-secret-pass");
+
     expect(() => parseCliArgs(["--instance", JSON.stringify({ name: "prod" })], ENV)).toThrow(
       CliConfigError,
     );

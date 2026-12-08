@@ -25,6 +25,30 @@ export interface BuildOpenApiIndexOptions {
 
 const HTTP_METHODS: readonly HttpMethod[] = ["GET", "POST", "PUT", "DELETE", "PATCH"];
 const MAX_REF_EXPANSION_DEPTH = 8;
+const MAX_STRUCTURAL_DEPTH = 32;
+const MAX_DOC_SCAN_DEPTH = 128;
+const MAX_SCHEMA_NODES_PER_OPERATION = 4_000;
+const MAX_TOTAL_SCHEMA_NODES = 100_000;
+
+interface ExpansionBudget {
+  operationNodes: number;
+  totalNodes: number;
+}
+
+function consumeExpansionNode(budget: ExpansionBudget): void {
+  budget.operationNodes += 1;
+  budget.totalNodes += 1;
+  if (budget.operationNodes > MAX_SCHEMA_NODES_PER_OPERATION) {
+    throw new Error(
+      `OpenAPI schema expansion exceeded per-operation node limit (${MAX_SCHEMA_NODES_PER_OPERATION})`,
+    );
+  }
+  if (budget.totalNodes > MAX_TOTAL_SCHEMA_NODES) {
+    throw new Error(
+      `OpenAPI schema expansion exceeded document node limit (${MAX_TOTAL_SCHEMA_NODES})`,
+    );
+  }
+}
 
 export function normalizeApiPath(basePath: string, rawPath: string): string {
   const normalizedBase = stripTrailingSlashes(basePath.trim());
@@ -82,6 +106,7 @@ export async function buildOpenApiIndex(
 
   const operations: NormalizedOperation[] = [];
   const byKey = new Map<string, NormalizedOperation>();
+  const budget: ExpansionBudget = { operationNodes: 0, totalNodes: 0 };
   let totalDiscovered = 0;
 
   for (const [rawPath, rawPathItem] of Object.entries(paths)) {
@@ -105,6 +130,7 @@ export async function buildOpenApiIndex(
         continue;
       }
 
+      budget.operationNodes = 0;
       const normalizedOperation = normalizeOperation(
         document,
         method,
@@ -112,6 +138,7 @@ export async function buildOpenApiIndex(
         operation,
         pathParameters,
         resolution,
+        budget,
       );
       operations.push(normalizedOperation);
       byKey.set(normalizedOperation.operationKey, normalizedOperation);
@@ -180,6 +207,7 @@ function normalizeOperation(
   operation: JsonObject,
   pathParameters: readonly unknown[],
   resolution: Extract<TierResolution, { readonly allowed: true }>,
+  budget: ExpansionBudget,
 ): NormalizedOperation {
   const summary = typeof operation["summary"] === "string" ? operation["summary"] : undefined;
   const description =
@@ -191,9 +219,10 @@ function normalizeOperation(
     document,
     pathParameters,
     Array.isArray(operation["parameters"]) ? operation["parameters"] : [],
+    budget,
   );
-  const requestBody = normalizeRequestBody(document, operation["requestBody"]);
-  const responseSchema = normalizeResponseSchema(document, operation["responses"]);
+  const requestBody = normalizeRequestBody(document, operation["requestBody"], budget);
+  const responseSchema = normalizeResponseSchema(document, operation["responses"], budget);
 
   return {
     method,
@@ -219,6 +248,7 @@ function normalizeParameters(
   document: JsonObject,
   pathParameters: readonly unknown[],
   operationParameters: readonly unknown[],
+  budget: ExpansionBudget,
 ): readonly NormalizedParameter[] {
   const merged = new Map<string, NormalizedParameter>();
 
@@ -241,7 +271,7 @@ function normalizeParameters(
     const description =
       typeof parameter["description"] === "string" ? parameter["description"] : undefined;
     const schema = isPlainObject(parameter["schema"])
-      ? expandSchema(parameter["schema"], document, 0, [])
+      ? expandSchema(parameter["schema"], document, 0, 0, [], budget)
       : buildSchemaFromParameter(parameter);
 
     merged.set(`${location}\u0000${name}`, {
@@ -292,13 +322,14 @@ interface NormalizedRequestBody {
 function normalizeRequestBody(
   document: JsonObject,
   rawRequestBody: unknown,
+  budget: ExpansionBudget,
 ): NormalizedRequestBody | undefined {
   const requestBody = resolveReferenceObject(rawRequestBody, document);
   if (requestBody === undefined) {
     return undefined;
   }
 
-  const selected = selectContent(document, requestBody["content"]);
+  const selected = selectContent(document, requestBody["content"], budget);
   return {
     ...(selected?.schema !== undefined ? { schema: selected.schema } : {}),
     required: requestBody["required"] === true,
@@ -309,6 +340,7 @@ function normalizeRequestBody(
 function normalizeResponseSchema(
   document: JsonObject,
   rawResponses: unknown,
+  budget: ExpansionBudget,
 ): JsonObject | undefined {
   if (!isPlainObject(rawResponses)) {
     return undefined;
@@ -319,7 +351,7 @@ function normalizeResponseSchema(
     if (response === undefined) {
       continue;
     }
-    const selected = selectContent(document, response["content"]);
+    const selected = selectContent(document, response["content"], budget);
     if (selected?.schema !== undefined) {
       return selected.schema;
     }
@@ -332,7 +364,11 @@ interface SelectedContent {
   readonly schema?: JsonObject;
 }
 
-function selectContent(document: JsonObject, rawContent: unknown): SelectedContent | undefined {
+function selectContent(
+  document: JsonObject,
+  rawContent: unknown,
+  budget: ExpansionBudget,
+): SelectedContent | undefined {
   if (!isPlainObject(rawContent)) {
     return undefined;
   }
@@ -353,7 +389,7 @@ function selectContent(document: JsonObject, rawContent: unknown): SelectedConte
 
   return {
     contentType,
-    schema: expandSchema(mediaType["schema"], document, 0, []),
+    schema: expandSchema(mediaType["schema"], document, 0, 0, [], budget),
   };
 }
 
@@ -387,11 +423,17 @@ function resolveReferenceObject(rawValue: unknown, document: JsonObject): JsonOb
 function expandSchema(
   schema: unknown,
   document: JsonObject,
-  depth: number,
+  refDepth: number,
+  structuralDepth: number,
   referenceStack: readonly string[],
+  budget: ExpansionBudget,
 ): JsonObject {
   if (!isPlainObject(schema)) {
     return {};
+  }
+  consumeExpansionNode(budget);
+  if (structuralDepth >= MAX_STRUCTURAL_DEPTH) {
+    return { type: "object", description: "[Max schema nesting depth exceeded]" };
   }
 
   const reference = schema["$ref"];
@@ -404,7 +446,7 @@ function expandSchema(
     if (referenceStack.includes(reference)) {
       return { type: "object", description: `[Circular ref: ${name}]` };
     }
-    if (depth >= MAX_REF_EXPANSION_DEPTH) {
+    if (refDepth >= MAX_REF_EXPANSION_DEPTH) {
       return { type: "object", description: `[Max ref depth exceeded: ${name}]` };
     }
 
@@ -413,11 +455,21 @@ function expandSchema(
       throw new Error(`Unable to resolve local $ref: ${reference}`);
     }
 
-    const expanded = expandSchema(target, document, depth + 1, [...referenceStack, reference]);
+    const expanded = expandSchema(
+      target,
+      document,
+      refDepth + 1,
+      structuralDepth + 1,
+      [...referenceStack, reference],
+      budget,
+    );
     const siblings = Object.fromEntries(
       Object.entries(schema)
         .filter(([key]) => key !== "$ref")
-        .map(([key, value]) => [key, expandSchemaEntry(value, document, depth, referenceStack)]),
+        .map(([key, value]) => [
+          key,
+          expandSchemaEntry(value, document, refDepth, structuralDepth + 1, referenceStack, budget),
+        ]),
     );
     return { ...expanded, ...siblings };
   }
@@ -425,7 +477,7 @@ function expandSchema(
   return Object.fromEntries(
     Object.entries(schema).map(([key, value]) => [
       key,
-      expandSchemaEntry(value, document, depth, referenceStack),
+      expandSchemaEntry(value, document, refDepth, structuralDepth + 1, referenceStack, budget),
     ]),
   );
 }
@@ -433,14 +485,22 @@ function expandSchema(
 function expandSchemaEntry(
   value: unknown,
   document: JsonObject,
-  depth: number,
+  refDepth: number,
+  structuralDepth: number,
   referenceStack: readonly string[],
+  budget: ExpansionBudget,
 ): unknown {
   if (Array.isArray(value)) {
-    return value.map((entry) => expandSchemaEntry(entry, document, depth, referenceStack));
+    consumeExpansionNode(budget);
+    if (structuralDepth >= MAX_STRUCTURAL_DEPTH) {
+      return [];
+    }
+    return value.map((entry) =>
+      expandSchemaEntry(entry, document, refDepth, structuralDepth + 1, referenceStack, budget),
+    );
   }
   if (isPlainObject(value)) {
-    return expandSchema(value, document, depth, referenceStack);
+    return expandSchema(value, document, refDepth, structuralDepth, referenceStack, budget);
   }
   return value;
 }
@@ -483,10 +543,15 @@ function referenceName(reference: string): string {
   }
 }
 
-function assertNoExternalReferences(value: unknown, path = "#"): void {
+function assertNoExternalReferences(value: unknown, path = "#", depth = 0): void {
+  if (depth > MAX_DOC_SCAN_DEPTH) {
+    throw new Error(
+      `OpenAPI document nesting depth exceeded limit (${MAX_DOC_SCAN_DEPTH}) at ${path}`,
+    );
+  }
   if (Array.isArray(value)) {
     value.forEach((entry, index) => {
-      assertNoExternalReferences(entry, `${path}/${index}`);
+      assertNoExternalReferences(entry, `${path}/${index}`, depth + 1);
     });
     return;
   }
@@ -506,7 +571,7 @@ function assertNoExternalReferences(value: unknown, path = "#"): void {
 
   for (const [key, entry] of Object.entries(value)) {
     if (key !== "$ref") {
-      assertNoExternalReferences(entry, `${path}/${key}`);
+      assertNoExternalReferences(entry, `${path}/${key}`, depth + 1);
     }
   }
 }

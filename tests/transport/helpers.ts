@@ -46,7 +46,10 @@ function derTime(date: Date): Buffer {
   return derTag(0x17, Buffer.from(iso, "ascii"));
 }
 
-export function createEphemeralSelfSignedCert(commonName = "127.0.0.1"): {
+export function createEphemeralSelfSignedCert(
+  commonName = "127.0.0.1",
+  ipOctets: readonly [number, number, number, number] | null = [127, 0, 0, 1],
+): {
   readonly cert: string;
   readonly key: string;
 } {
@@ -72,11 +75,11 @@ export function createEphemeralSelfSignedCert(commonName = "127.0.0.1"): {
     derTime(new Date(Date.now() - 60_000)),
     derTime(new Date(Date.now() + 86_400_000)),
   );
-  const sanSeq = derTag(
-    0x30,
-    derTag(0x82, Buffer.from(commonName, "ascii")),
-    derTag(0x87, Buffer.from([127, 0, 0, 1])),
-  );
+  const sanEntries: Buffer[] = [derTag(0x82, Buffer.from(commonName, "ascii"))];
+  if (ipOctets !== null) {
+    sanEntries.push(derTag(0x87, Buffer.from([...ipOctets])));
+  }
+  const sanSeq = derTag(0x30, ...sanEntries);
   const sanExt = derTag(0x30, derOid([0x55, 0x1d, 0x11]), derTag(0x04, sanSeq));
   const exts = derTag(0xa3, derTag(0x30, sanExt));
 

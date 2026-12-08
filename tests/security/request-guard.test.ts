@@ -1205,6 +1205,200 @@ describe("validateAndPrepareRequest - method disambiguation and path param types
       ).toThrow(/Path parameter validation failed/);
     }
   });
+
+  it("rejects raw dot segments without percent-encoding even when matching parameterized templates", () => {
+    const aclOp: NormalizedOperation = {
+      method: "PUT",
+      path: "/api/open/site/{id}/acl/{rule_id}",
+      operationKey: "PUT /api/open/site/{id}/acl/{rule_id}",
+      tags: ["web_services"],
+      parameters: [
+        { name: "id", in: "path", required: true, schema: { type: "string" } },
+        { name: "rule_id", in: "path", required: true, schema: { type: "string" } },
+      ],
+      requestBodyRequired: false,
+      tier: "full",
+      category: "web_services",
+    };
+    const aclIndex: OpenApiIndex = {
+      basePath: "/api",
+      totalDiscovered: 1,
+      operations: [aclOp],
+      byKey: new Map([[aclOp.operationKey, aclOp]]),
+    };
+    const allowFull = () => ({ allowed: true, tier: "full" }) as const;
+
+    for (const rawDotPath of [
+      "/api/open/site/../acl/..",
+      "/api/open/site/./acl/1",
+      "/api/open/site/1/acl/..",
+    ]) {
+      expect(() =>
+        validateAndPrepareRequest({
+          request: { method: "PUT", path: rawDotPath },
+          permission: "full",
+          index: aclIndex,
+          allowedTierCheck: allowFull,
+        }),
+      ).toThrowError(RequestGuardError);
+      try {
+        validateAndPrepareRequest({
+          request: { method: "PUT", path: rawDotPath },
+          permission: "full",
+          index: aclIndex,
+          allowedTierCheck: allowFull,
+        });
+      } catch (error) {
+        expect((error as RequestGuardError).code).toBe("PATH_TRAVERSAL");
+      }
+    }
+  });
+
+  it("compiles and validates OpenAPI formats, nullable fields, vendor extensions, and duplicate enums", () => {
+    const oasOp: NormalizedOperation = {
+      method: "POST",
+      path: "/api/open/policy/{id}",
+      operationKey: "POST /api/open/policy/{id}",
+      tags: ["policy"],
+      parameters: [
+        {
+          name: "id",
+          in: "path",
+          required: true,
+          schema: { type: "integer", format: "int64", example: 42 },
+        },
+        {
+          name: "since",
+          in: "query",
+          required: false,
+          schema: { type: "string", format: "date-time", nullable: true, "x-custom": true },
+        },
+      ],
+      requestBodySchema: {
+        type: "object",
+        required: ["action"],
+        properties: {
+          action: {
+            type: "integer",
+            enum: [0, 1, 1, 2],
+            "x-enum-varnames": ["ALLOW", "DENY", "DENY_DUP", "CHALLENGE"],
+            "x-enum-comments": { "0": "allow" },
+          },
+          note: {
+            type: "string",
+            nullable: true,
+            example: "optional note",
+            deprecated: false,
+          },
+        },
+      },
+      requestBodyRequired: true,
+      tier: "full",
+      category: "policy",
+    };
+    const oasIndex: OpenApiIndex = {
+      basePath: "/api",
+      totalDiscovered: 1,
+      operations: [oasOp],
+      byKey: new Map([[oasOp.operationKey, oasOp]]),
+    };
+    const allowFull = () => ({ allowed: true, tier: "full" }) as const;
+
+    const prepared = validateAndPrepareRequest({
+      request: {
+        method: "POST",
+        path: "/api/open/policy/123",
+        query: { since: "2026-12-08T00:00:00Z" },
+        body: { action: 1, note: null },
+      },
+      permission: "full",
+      index: oasIndex,
+      allowedTierCheck: allowFull,
+    });
+    expect(prepared.resolvedPath).toBe("/api/open/policy/123");
+    expect(prepared.body).toEqual({ action: 1, note: null });
+
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "POST",
+          path: "/api/open/policy/123",
+          body: { action: 99 },
+        },
+        permission: "full",
+        index: oasIndex,
+        allowedTierCheck: allowFull,
+      }),
+    ).toThrow(/Request body validation failed/);
+
+    // Exercise remaining OpenAPI format validators, combinators, items, additionalProperties,
+    // nullable array/untyped schemas, and object enum deduplication.
+    const cyclicSub: Record<string, unknown> = { type: "object", properties: {} };
+    (cyclicSub["properties"] as Record<string, unknown>)["loop"] = cyclicSub;
+
+    const richOp: NormalizedOperation = {
+      method: "POST",
+      path: "/api/open/rich",
+      operationKey: "POST /api/open/rich",
+      tags: ["policy"],
+      parameters: [],
+      requestBodySchema: {
+        type: "object",
+        properties: {
+          i32: { type: "integer", format: "int32" },
+          flt: { type: "number", format: "float" },
+          dbl: { type: "number", format: "double" },
+          tags: { type: "array", items: { type: "string" } },
+          tuple: { type: "array", items: [{ type: "string" }, { type: "integer" }] },
+          meta: { type: "object", additionalProperties: { type: "string" } },
+          combo: {
+            allOf: [{ type: "object" }],
+            anyOf: [{ type: "object" }],
+            oneOf: [{ type: "object" }],
+          },
+          excluded: { not: { type: "boolean" } },
+          unionNull: { type: ["string", "number"], nullable: true },
+          untypedNull: { nullable: true, description: "any or null" },
+          enumObj: { enum: [{ a: 1 }, { a: 1 }, { b: 2 }], nullable: true },
+          cyclic: cyclicSub,
+          notObject: null as unknown as Record<string, unknown>,
+        },
+      },
+      requestBodyRequired: true,
+      tier: "full",
+      category: "policy",
+    };
+    const richIndex: OpenApiIndex = {
+      basePath: "/api",
+      totalDiscovered: 1,
+      operations: [richOp],
+      byKey: new Map([[richOp.operationKey, richOp]]),
+    };
+
+    const richPrepared = validateAndPrepareRequest({
+      request: {
+        method: "POST",
+        path: "/api/open/rich",
+        body: {
+          i32: 42,
+          flt: 1.5,
+          dbl: 2.25,
+          tags: ["a", "b"],
+          tuple: ["x", 1],
+          meta: { env: "prod" },
+          combo: {},
+          excluded: "ok",
+          unionNull: null,
+          untypedNull: null,
+          enumObj: { a: 1 },
+        },
+      },
+      permission: "full",
+      index: richIndex,
+      allowedTierCheck: allowFull,
+    });
+    expect(richPrepared.resolvedPath).toBe("/api/open/rich");
+  });
 });
 
 const HEADER_NAME_SAFE = /^[a-zA-Z0-9-]+$/;

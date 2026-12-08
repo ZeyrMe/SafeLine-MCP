@@ -1354,8 +1354,9 @@ export const SAFELINE_WHITELIST_ENTRIES: readonly WhitelistEntry[] = [
     tier: "full",
     category: "web_services",
     reason:
-      "Updates application auth config (auth source ids, TFA, review); site-level policy write, no secrets in body.",
-    notes: "Site defense config references auth sources; embedded users may carry passwords.",
+      "Updates application auth config (auth_source_ids, TFA, review, pattern); site-level policy write, no user credentials or secrets in PutWebsiteDefenseReq.",
+    notes:
+      "Verified against site.PutWebsiteDefenseReq: references auth_source_ids only and carries no user passwords or secrets.",
   },
   {
     method: "GET",

@@ -233,6 +233,7 @@ function parsePath(path: unknown): string {
       `Backslashes are not allowed in the path (got "${path}")`,
     );
   }
+  validateDotSegments(path);
   if (path.includes("%")) {
     validatePercentDecoding(path);
   }
@@ -484,11 +485,7 @@ function getQueryValidator(operation: NormalizedOperation): QueryValidator {
   if (cached !== undefined) {
     return cached;
   }
-  const ajv = new Ajv({
-    allErrors: true,
-    coerceTypes: false,
-    allowUnionTypes: true,
-  });
+  const ajv = createOpenApiAjv();
   const known = new Set<string>();
   const properties: Record<string, unknown> = {};
   const required: string[] = [];
@@ -500,10 +497,11 @@ function getQueryValidator(operation: NormalizedOperation): QueryValidator {
     if (parameter.required) {
       required.push(parameter.name);
     }
+    const normalizedParamSchema = normalizeSchemaForAjv(parameter.schema);
     // Accept either a scalar matching the declared schema or an array of
     // scalars matching it (repeated query parameters).
     properties[parameter.name] = {
-      anyOf: [parameter.schema, { type: "array", items: parameter.schema }],
+      anyOf: [normalizedParamSchema, { type: "array", items: normalizedParamSchema }],
     };
   }
   const schema = {
@@ -578,11 +576,7 @@ function getPathParamValidator(operation: NormalizedOperation): PathParamValidat
   if (cached !== undefined) {
     return cached;
   }
-  const ajv = new Ajv({
-    allErrors: true,
-    coerceTypes: false,
-    allowUnionTypes: true,
-  });
+  const ajv = createOpenApiAjv();
   const properties: Record<string, unknown> = {};
   const required: string[] = [];
   for (const parameter of operation.parameters) {
@@ -592,7 +586,7 @@ function getPathParamValidator(operation: NormalizedOperation): PathParamValidat
     if (parameter.required) {
       required.push(parameter.name);
     }
-    properties[parameter.name] = parameter.schema;
+    properties[parameter.name] = normalizeSchemaForAjv(parameter.schema);
   }
   // When the operation declares no path parameters there is nothing to
   // check; otherwise validate each extracted param against its schema.
@@ -647,11 +641,164 @@ function getBodyValidator(operation: NormalizedOperation): BodyValidator {
   if (cached !== undefined) {
     return cached;
   }
-  const ajv = new Ajv({ allErrors: true });
-  const validate = ajv.compile(operation.requestBodySchema ?? true);
+  const ajv = createOpenApiAjv();
+  const normalizedSchema =
+    operation.requestBodySchema === undefined
+      ? true
+      : normalizeSchemaForAjv(operation.requestBodySchema);
+  const validate = ajv.compile(normalizedSchema);
   const validator: BodyValidator = { validate };
   bodyValidatorCache.set(operation, validator);
   return validator;
+}
+
+const OPENAPI_ANNOTATION_KEYS: ReadonlySet<string> = new Set([
+  "example",
+  "examples",
+  "xml",
+  "externalDocs",
+  "discriminator",
+  "deprecated",
+  "readOnly",
+  "writeOnly",
+  "collectionFormat",
+  "allowEmptyValue",
+]);
+
+const INT32_MIN = -2_147_483_648;
+const INT32_MAX = 2_147_483_647;
+const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const DATE_TIME_PATTERN =
+  /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$/i;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const IPV4_PATTERN = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
+
+function createOpenApiAjv(): Ajv {
+  const ajv = new Ajv({
+    allErrors: true,
+    coerceTypes: false,
+    allowUnionTypes: true,
+    strict: false,
+    strictNumbers: true,
+  });
+  ajv.addFormat("int32", {
+    type: "number",
+    validate: (value: number) =>
+      Number.isInteger(value) && value >= INT32_MIN && value <= INT32_MAX,
+  });
+  ajv.addFormat("int64", {
+    type: "number",
+    validate: (value: number) => Number.isSafeInteger(value),
+  });
+  ajv.addFormat("float", {
+    type: "number",
+    validate: (value: number) => Number.isFinite(value),
+  });
+  ajv.addFormat("double", {
+    type: "number",
+    validate: (value: number) => Number.isFinite(value),
+  });
+  ajv.addFormat("byte", true);
+  ajv.addFormat("binary", true);
+  ajv.addFormat("password", true);
+  ajv.addFormat("date", DATE_PATTERN);
+  ajv.addFormat("date-time", DATE_TIME_PATTERN);
+  ajv.addFormat("uuid", UUID_PATTERN);
+  ajv.addFormat("ipv4", IPV4_PATTERN);
+  ajv.addFormat("ipv6", true);
+  ajv.addFormat("hostname", true);
+  ajv.addFormat("email", true);
+  ajv.addFormat("uri", true);
+  ajv.addFormat("uri-reference", true);
+  return ajv;
+}
+
+function normalizeSchemaForAjv(
+  schema: unknown,
+  seen: WeakSet<object> = new WeakSet(),
+  depth: number = 0,
+): Record<string, unknown> {
+  if (depth > 32 || typeof schema !== "object" || schema === null || Array.isArray(schema)) {
+    return {};
+  }
+  if (seen.has(schema)) {
+    return {};
+  }
+  seen.add(schema);
+
+  const source = schema as Record<string, unknown>;
+  const result: Record<string, unknown> = {};
+  const isNullable = source["nullable"] === true;
+
+  for (const [key, value] of Object.entries(source)) {
+    if (key === "nullable" || key.startsWith("x-") || OPENAPI_ANNOTATION_KEYS.has(key)) {
+      continue;
+    }
+    if (key === "enum" && Array.isArray(value)) {
+      result["enum"] = deduplicateEnum(isNullable ? [...value, null] : value);
+      continue;
+    }
+    if (key === "properties" && isPlainSchemaObject(value)) {
+      const normalizedProps: Record<string, unknown> = {};
+      for (const [propName, propSchema] of Object.entries(value)) {
+        normalizedProps[propName] = normalizeSchemaForAjv(propSchema, seen, depth + 1);
+      }
+      result["properties"] = normalizedProps;
+      continue;
+    }
+    if (key === "items") {
+      result["items"] = Array.isArray(value)
+        ? value.map((item) => normalizeSchemaForAjv(item, seen, depth + 1))
+        : normalizeSchemaForAjv(value, seen, depth + 1);
+      continue;
+    }
+    if (key === "additionalProperties" && isPlainSchemaObject(value)) {
+      result["additionalProperties"] = normalizeSchemaForAjv(value, seen, depth + 1);
+      continue;
+    }
+    if ((key === "allOf" || key === "anyOf" || key === "oneOf") && Array.isArray(value)) {
+      result[key] = value.map((branch) => normalizeSchemaForAjv(branch, seen, depth + 1));
+      continue;
+    }
+    if (key === "not" && isPlainSchemaObject(value)) {
+      result["not"] = normalizeSchemaForAjv(value, seen, depth + 1);
+      continue;
+    }
+    result[key] = value;
+  }
+
+  if (isNullable) {
+    const rawType = result["type"];
+    if (typeof rawType === "string" && rawType !== "null") {
+      result["type"] = [rawType, "null"];
+    } else if (Array.isArray(rawType) && !rawType.includes("null")) {
+      result["type"] = [...rawType, "null"];
+    } else if (rawType === undefined && result["enum"] === undefined) {
+      return { anyOf: [result, { type: "null" }] };
+    }
+  }
+
+  return result;
+}
+
+function deduplicateEnum(values: readonly unknown[]): unknown[] {
+  const unique: unknown[] = [];
+  const seenKeys = new Set<string>();
+  for (const item of values) {
+    const key =
+      typeof item === "object" && item !== null
+        ? JSON.stringify(item)
+        : `${typeof item}:${String(item)}`;
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      unique.push(item);
+    }
+  }
+  return unique;
+}
+
+function isPlainSchemaObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function formatErrors(validate: ValidateFunction): string {

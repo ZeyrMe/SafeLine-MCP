@@ -420,4 +420,74 @@ describe("buildOpenApiIndex", () => {
     expect(sanitizedOperation?.summary).toBe("Get site");
     expect(sanitizedOperation?.description).toBe("First line\nSecond line");
   });
+
+  it("rejects exponential local $ref DAG expansion bombs within bounded memory", async () => {
+    const schemas: Record<string, unknown> = {
+      Leaf: { type: "string" },
+    };
+    let prev = "Leaf";
+    for (let layer = 1; layer <= 8; layer += 1) {
+      const name = `Node${layer}`;
+      const properties: Record<string, unknown> = {};
+      for (let branch = 0; branch < 8; branch += 1) {
+        properties[`b${branch}`] = { $ref: `#/components/schemas/${prev}` };
+      }
+      schemas[name] = { type: "object", properties };
+      prev = name;
+    }
+
+    const bombDoc = {
+      openapi: "3.0.3",
+      info: { title: "Bomb", version: "1.0.0" },
+      paths: {
+        "/bomb": {
+          get: {
+            responses: {
+              "200": {
+                description: "ok",
+                content: {
+                  "application/json": {
+                    schema: { $ref: `#/components/schemas/${prev}` },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      components: { schemas },
+    };
+
+    const started = Date.now();
+    await expect(buildOpenApiIndex(bombDoc, allowAll)).rejects.toThrow(/node limit/i);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it("caps deeply nested plain object schemas without blowing the stack", async () => {
+    let nested: Record<string, unknown> = { type: "string" };
+    for (let i = 0; i < 45; i += 1) {
+      nested = { type: "object", properties: { child: nested } };
+    }
+    const deepDoc = {
+      openapi: "3.0.3",
+      info: { title: "DeepPlain", version: "1.0.0" },
+      paths: {
+        "/deep-plain": {
+          get: {
+            responses: {
+              "200": {
+                description: "ok",
+                content: {
+                  "application/json": { schema: nested },
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+    const index = await buildOpenApiIndex(deepDoc, allowAll);
+    const op = requireOperation(index, "GET", "/deep-plain");
+    expect(JSON.stringify(op.responseSchema)).toContain("[Max schema nesting depth exceeded]");
+  });
 });

@@ -1,3 +1,5 @@
+import { redactSecretsInValue } from "../security/redact.js";
+
 export const DEFAULT_OUTPUT_MAX_CHARS = 24_000;
 export const HARD_OUTPUT_MAX_CHARS = 120_000;
 
@@ -52,7 +54,10 @@ export function formatAndTruncateOutput(input: FormatAndTruncateOutputInput): Fo
   };
 
   if (input.value !== undefined) {
-    envelope["value"] = input.value;
+    envelope["value"] =
+      input.secrets !== undefined && input.secrets.length > 0
+        ? redactSecretsInValue(input.value, input.secrets)
+        : input.value;
   }
   if (input.error !== undefined) {
     envelope["error"] = {

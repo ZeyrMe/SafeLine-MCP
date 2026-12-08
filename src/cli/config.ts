@@ -144,7 +144,7 @@ function parseHttpUrl(rawUrl: string, field: string): URL {
   try {
     url = new URL(rawUrl);
   } catch {
-    throw new CliConfigError(`${field}: expected an absolute URL, got "${rawUrl}"`);
+    throw new CliConfigError(`${field}: expected a valid absolute http or https URL`);
   }
 
   if (url.protocol !== "http:" && url.protocol !== "https:") {
@@ -158,15 +158,15 @@ export function validateInstanceUrl(
   hasSsh: boolean,
 ): { url: string; origin: string } {
   if (rawUrl.includes("?")) {
-    throw new CliConfigError(`url: query strings are not allowed in "${rawUrl}"`);
+    throw new CliConfigError("url: query strings are not allowed");
   }
   if (rawUrl.includes("#")) {
-    throw new CliConfigError(`url: fragments are not allowed in "${rawUrl}"`);
+    throw new CliConfigError("url: fragments are not allowed");
   }
 
   const url = parseHttpUrl(rawUrl, "url");
   if (url.username.length > 0 || url.password.length > 0) {
-    throw new CliConfigError(`url: userinfo is not allowed in "${rawUrl}"`);
+    throw new CliConfigError("url: userinfo is not allowed");
   }
 
   if (url.protocol === "http:" && !hasSsh && !isLoopbackHost(url.hostname)) {
@@ -186,19 +186,17 @@ export function validateSwaggerUrl(rawSwaggerUrl: string, instanceOrigin: string
     try {
       swaggerUrl = new URL(rawSwaggerUrl, instanceUrl);
     } catch {
-      throw new CliConfigError(
-        `swaggerUrl: expected a path or absolute URL, got "${rawSwaggerUrl}"`,
-      );
+      throw new CliConfigError("swaggerUrl: expected a valid path or absolute URL");
     }
   } else {
     swaggerUrl = parseHttpUrl(rawSwaggerUrl, "swaggerUrl");
   }
 
   if (swaggerUrl.username.length > 0 || swaggerUrl.password.length > 0) {
-    throw new CliConfigError(`swaggerUrl: userinfo is not allowed in "${rawSwaggerUrl}"`);
+    throw new CliConfigError("swaggerUrl: userinfo is not allowed");
   }
   if (rawSwaggerUrl.includes("#")) {
-    throw new CliConfigError(`swaggerUrl: fragments are not allowed in "${rawSwaggerUrl}"`);
+    throw new CliConfigError("swaggerUrl: fragments are not allowed");
   }
   if (swaggerUrl.origin !== instanceUrl.origin) {
     throw new CliConfigError(
@@ -262,7 +260,7 @@ function parseInstanceJson(raw: string): z.output<typeof instanceJsonSchema> {
   try {
     value = JSON.parse(raw);
   } catch {
-    throw new CliConfigError(`instance: expected JSON, got "${raw}"`);
+    throw new CliConfigError("instance: expected JSON object");
   }
   return parseZod(instanceJsonSchema, value);
 }

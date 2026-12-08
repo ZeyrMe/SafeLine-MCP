@@ -285,4 +285,37 @@ describe("InstanceManager", () => {
     await manager.close();
     await expect(manager.getSchemaDocument("alpha")).rejects.toThrow(/closed/);
   });
+
+  it("scrubs configured instance secrets echoed inside upstream response data before returning", async () => {
+    const token = "echoed-live-api-token-999";
+    const manager = new InstanceManager([makeConfig({ name: "prod", token })], {
+      clientFactory: () => ({
+        async fetchText() {
+          return { status: 200, contentType: "application/json", text: SAMPLE_SWAGGER };
+        },
+        async request() {
+          return {
+            status: 200,
+            headers: {},
+            data: {
+              data: [
+                { id: 1, debug: `upstream echoed ${token} here` },
+                { id: 2, nested: { list: [token, "safe"] } },
+              ],
+            },
+            rawBytes: 120,
+            contentType: "application/json",
+          };
+        },
+        async close() {},
+      }),
+    });
+    await manager.initializeAll();
+
+    const res = await manager.executeRequest("prod", { method: "GET", path: "/api/open/events" });
+    const serialized = JSON.stringify(res.data);
+    expect(serialized).not.toContain(token);
+    expect(serialized).toContain("[REDACTED]");
+    await manager.close();
+  });
 });

@@ -168,9 +168,22 @@ export class SshTunnelManager {
         verificationError = reason;
       }).then(
         (config) => {
-          client.connect(config);
+          if (this.#closed || settled) {
+            fail(new Error("SSH tunnel is closed."));
+            client.destroy();
+            return;
+          }
+          try {
+            client.connect(config);
+          } catch (error: unknown) {
+            fail(toError(error));
+            client.destroy();
+          }
         },
-        (error: unknown) => fail(toError(error)),
+        (error: unknown) => {
+          fail(toError(error));
+          client.destroy();
+        },
       );
     });
   }

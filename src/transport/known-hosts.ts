@@ -29,6 +29,8 @@ export function computeSshFingerprint(hostKey: Buffer): string {
 }
 
 export async function verifyKnownHost(input: VerifyKnownHostInput): Promise<KnownHostVerification> {
+  // Explicit per-instance SHA-256 fingerprint pin (--ssh-fingerprint) takes
+  // precedence over known_hosts files so operators can pin a specific host key.
   const actualFingerprint = computeSshFingerprint(input.hostKey);
   if (input.expectedFingerprint !== undefined) {
     if (!sameFingerprint(input.expectedFingerprint, actualFingerprint)) {
@@ -42,7 +44,10 @@ export async function verifyKnownHost(input: VerifyKnownHostInput): Promise<Know
   const paths = input.knownHostsPaths ?? DEFAULT_KNOWN_HOSTS_PATHS;
 
   let sawHostMatch = false;
+  let matchedTrusted = false;
 
+  // Scan every configured file and entry so a later @revoked entry (including
+  // one in /etc/ssh/ssh_known_hosts) always overrides an earlier trusted key.
   for (const filePath of paths) {
     const entries = await readKnownHostEntries(filePath);
     for (const entry of entries) {
@@ -59,11 +64,14 @@ export async function verifyKnownHost(input: VerifyKnownHostInput): Promise<Know
 
       sawHostMatch = true;
       if (entry.key.equals(input.hostKey)) {
-        return { ok: true, matchedBy: "known_hosts" };
+        matchedTrusted = true;
       }
     }
   }
 
+  if (matchedTrusted) {
+    return { ok: true, matchedBy: "known_hosts" };
+  }
   if (sawHostMatch) {
     return { ok: false, reason: "Host key does not match known_hosts." };
   }

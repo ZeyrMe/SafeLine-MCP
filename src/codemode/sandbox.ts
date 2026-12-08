@@ -98,6 +98,7 @@ interface RequestState {
   count: number;
   inFlight: number;
   cumulativeBytes: number;
+  budgetExceeded: boolean;
   finished: boolean;
 }
 
@@ -137,8 +138,14 @@ export async function runExecuteSandbox(
     count: 0,
     inFlight: 0,
     cumulativeBytes: 0,
+    budgetExceeded: false,
     finished: false,
   };
+  const budgetController = new AbortController();
+  const effectiveSignal =
+    options.signal === undefined
+      ? budgetController.signal
+      : AbortSignal.any([options.signal, budgetController.signal]);
 
   let sandbox: CodemodeSandbox | undefined;
 
@@ -150,10 +157,11 @@ export async function runExecuteSandbox(
         maxRequests,
         maxConcurrency,
         maxCumulativeBytes,
+        budgetController,
       ),
     ]);
 
-    const result = await sandbox.execute(options.code, executeOptions(options.signal));
+    const result = await sandbox.execute(options.code, executeOptions(effectiveSignal));
     state.finished = true;
 
     return formatResult("execute", options.instanceName, result, {
@@ -228,13 +236,19 @@ function createExecuteGlobal(
   maxRequests: number,
   maxConcurrency: number,
   maxCumulativeBytes: number,
+  budgetController: AbortController,
 ): CodemodeTool {
   return {
     name: EXECUTE_GLOBAL_NAME,
     description: "Send one SafeLine API request through the host client and return its data.",
     signature: EXECUTE_SIGNATURE,
     execute: async (request, context) => {
-      if (state.finished || context.signal.aborted) {
+      if (state.budgetExceeded) {
+        throw new Error(
+          `Cumulative response size limit exceeded: maximum ${maxCumulativeBytes} bytes`,
+        );
+      }
+      if (state.finished || context.signal.aborted || budgetController.signal.aborted) {
         throw new Error("Execution has already finished; request rejected");
       }
       if (state.count >= maxRequests) {
@@ -249,17 +263,22 @@ function createExecuteGlobal(
       state.count += 1;
       state.inFlight += 1;
 
+      const requestSignal = AbortSignal.any([context.signal, budgetController.signal]);
+
       try {
-        const response = await executeRequest(request, context.signal);
+        const response = await executeRequest(request, requestSignal);
         const bytes = responseBytes(response);
         state.cumulativeBytes += bytes;
 
         if (state.cumulativeBytes > maxCumulativeBytes) {
-          throw new Error(
+          state.budgetExceeded = true;
+          const budgetError = new Error(
             `Cumulative response size limit exceeded: maximum ${maxCumulativeBytes} bytes`,
           );
+          budgetController.abort(budgetError);
+          throw budgetError;
         }
-        if (context.signal.aborted) {
+        if (requestSignal.aborted) {
           throw new Error("Execution aborted; request rejected");
         }
 

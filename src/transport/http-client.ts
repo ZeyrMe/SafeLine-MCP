@@ -47,11 +47,15 @@ export interface SafeLineClientOptions {
   readonly knownHostsPaths?: readonly string[];
   readonly defaultKeyPaths?: readonly string[];
   readonly agentSocket?: string;
+  readonly ca?: string | Buffer | readonly (string | Buffer)[];
 }
 
 interface ParsedOrigin {
   readonly protocol: "http:" | "https:";
+  /** Unbracketed network host (e.g. `::1`, `127.0.0.1`, `waf.example.com`). */
   readonly host: string;
+  /** URL-safe authority host (IPv6 literals bracketed, e.g. `[::1]`). */
+  readonly authorityHost: string;
   readonly port: number;
 }
 
@@ -108,7 +112,12 @@ class SafeLineClientImplementation implements SafeLineClient {
               : { defaultKeyPaths: options.defaultKeyPaths }),
             agentSocket: options.agentSocket ?? process.env["SSH_AUTH_SOCK"],
           });
-    this.#agent = createTransportAgent(this.#origin, this.#config.insecure, this.#tunnel);
+    this.#agent = createTransportAgent(
+      this.#origin,
+      this.#config.insecure,
+      this.#tunnel,
+      options.ca,
+    );
   }
 
   public async request(input: {
@@ -337,30 +346,43 @@ class TunneledHttpsAgent extends HttpsAgent {
   readonly #targetHost: string;
   readonly #targetPort: number;
   readonly #rejectUnauthorized: boolean;
+  readonly #ca: string | Buffer | (string | Buffer)[] | undefined;
 
   public constructor(
     tunnel: SshTunnelManager,
     targetHost: string,
     targetPort: number,
     rejectUnauthorized: boolean,
+    ca?: string | Buffer | readonly (string | Buffer)[],
   ) {
-    super({ keepAlive: false, rejectUnauthorized });
+    const normalizedCa = toMutableCa(ca);
+    super({
+      keepAlive: false,
+      rejectUnauthorized,
+      ...(normalizedCa === undefined ? {} : { ca: normalizedCa }),
+    });
     this.#tunnel = tunnel;
     this.#targetHost = targetHost;
     this.#targetPort = targetPort;
     this.#rejectUnauthorized = rejectUnauthorized;
+    this.#ca = normalizedCa;
   }
 
   public override createConnection(
     _options: ClientRequestArgs,
     callback: (error: Error | null, stream?: Duplex) => void,
   ): Duplex | undefined {
+    // Always pass `host` so Node verifies certificate identity against literal
+    // IP SANs as well as hostnames; omit SNI `servername` for literal IPs per RFC 6066.
     const servernameOption = isIP(this.#targetHost) === 0 ? { servername: this.#targetHost } : {};
+    const caOption = this.#ca === undefined ? {} : { ca: this.#ca };
     void this.#tunnel.openChannel(this.#targetHost, this.#targetPort).then(
       (channel) => {
         const socket = tlsConnect({
           socket: channel,
+          host: this.#targetHost,
           ...servernameOption,
+          ...caOption,
           rejectUnauthorized: this.#rejectUnauthorized,
         });
         callback(null, socket);
@@ -371,23 +393,41 @@ class TunneledHttpsAgent extends HttpsAgent {
   }
 }
 
+function toMutableCa(
+  ca: string | Buffer | readonly (string | Buffer)[] | undefined,
+): string | Buffer | (string | Buffer)[] | undefined {
+  if (ca === undefined) {
+    return undefined;
+  }
+  if (typeof ca === "string" || Buffer.isBuffer(ca)) {
+    return ca;
+  }
+  return [...ca];
+}
+
 function createTransportAgent(
   origin: ParsedOrigin,
   insecure: boolean,
   tunnel: SshTunnelManager | undefined,
+  ca?: string | Buffer | readonly (string | Buffer)[],
 ): HttpAgent | HttpsAgent | undefined {
   if (tunnel === undefined) {
     if (origin.protocol !== "https:") {
       return undefined;
     }
-    return new HttpsAgent({ rejectUnauthorized: !insecure, keepAlive: false });
+    const normalizedCa = toMutableCa(ca);
+    return new HttpsAgent({
+      rejectUnauthorized: !insecure,
+      keepAlive: false,
+      ...(normalizedCa === undefined ? {} : { ca: normalizedCa }),
+    });
   }
 
   if (origin.protocol === "http:") {
     return new TunneledHttpAgent(tunnel, origin.host, origin.port);
   }
 
-  return new TunneledHttpsAgent(tunnel, origin.host, origin.port, !insecure);
+  return new TunneledHttpsAgent(tunnel, origin.host, origin.port, !insecure, ca);
 }
 
 function parseOrigin(origin: string): ParsedOrigin {
@@ -401,7 +441,12 @@ function parseOrigin(origin: string): ParsedOrigin {
     throw new Error("SafeLine origin must use HTTP or HTTPS.");
   }
   const port = url.port.length > 0 ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
-  return { protocol: url.protocol, host: url.hostname, port };
+  const authorityHost = url.hostname;
+  const host =
+    authorityHost.startsWith("[") && authorityHost.endsWith("]")
+      ? authorityHost.slice(1, -1)
+      : authorityHost;
+  return { protocol: url.protocol, host, authorityHost, port };
 }
 
 function buildUrl(
@@ -409,8 +454,18 @@ function buildUrl(
   path: string,
   query: Parameters<SafeLineClient["request"]>[0]["query"],
 ): URL {
-  const url = new URL(`${origin.protocol}//${origin.host}:${origin.port}`);
-  url.pathname = path.startsWith("/") ? path : `/${path}`;
+  const url = new URL(`${origin.protocol}//${origin.authorityHost}:${origin.port}`);
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  const queryIndex = normalizedPath.indexOf("?");
+  if (queryIndex === -1) {
+    url.pathname = normalizedPath;
+  } else {
+    url.pathname = normalizedPath.slice(0, queryIndex);
+    const existingParams = new URLSearchParams(normalizedPath.slice(queryIndex + 1));
+    for (const [key, value] of existingParams.entries()) {
+      url.searchParams.append(key, value);
+    }
+  }
   if (query !== undefined) {
     for (const [key, value] of Object.entries(query)) {
       if (Array.isArray(value)) {

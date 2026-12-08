@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { formatSafeError, redactObjectFields, redactSecrets } from "../../src/security/redact.js";
+import {
+  formatSafeError,
+  redactObjectFields,
+  redactSecrets,
+  redactSecretsInValue,
+} from "../../src/security/redact.js";
 
 describe("redactSecrets", () => {
   it("masks explicitly supplied secrets", () => {
@@ -180,5 +185,54 @@ describe("formatSafeError", () => {
     const result = formatSafeError("401 with Authorization: Bearer abc123");
     expect(result).not.toContain("abc123");
     expect(result).toContain("Authorization: Bearer [REDACTED]");
+  });
+});
+
+describe("redactSecretsInValue", () => {
+  it("returns original value when secrets list is empty or contains only empty strings", () => {
+    const input = { token: "abc", list: ["def"] };
+    expect(redactSecretsInValue(input, [])).toBe(input);
+    expect(redactSecretsInValue(input, [""])).toBe(input);
+  });
+
+  it("recursively scrubs secrets from strings, arrays, and nested plain objects", () => {
+    const date = new Date("2026-01-01T00:00:00Z");
+    const input = {
+      msg: "leaked secret-long and secret",
+      items: ["secret-long", 123, null, { deep: "prefix secret suffix" }],
+      createdAt: date,
+    };
+    const result = redactSecretsInValue(input, ["secret", "secret-long"]) as Record<
+      string,
+      unknown
+    >;
+    expect(result["msg"]).toBe("leaked [REDACTED] and [REDACTED]");
+    expect(result["items"]).toEqual([
+      "[REDACTED]",
+      123,
+      null,
+      { deep: "prefix [REDACTED] suffix" },
+    ]);
+    expect(result["createdAt"]).toBe(date);
+  });
+
+  it("handles circular arrays, circular objects, and excessive nesting depth safely", () => {
+    const circObj: Record<string, unknown> = { text: "tok123" };
+    circObj["self"] = circObj;
+    const redactedObj = redactSecretsInValue(circObj, ["tok123"]) as Record<string, unknown>;
+    expect(redactedObj["text"]).toBe("[REDACTED]");
+    expect(redactedObj["self"]).toBe("[REDACTED]");
+
+    const circArr: unknown[] = ["tok123"];
+    circArr.push(circArr);
+    const redactedArr = redactSecretsInValue(circArr, ["tok123"]) as unknown[];
+    expect(redactedArr[0]).toBe("[REDACTED]");
+    expect(redactedArr[1]).toBe("[REDACTED]");
+
+    let deep: Record<string, unknown> = { leaf: "tok123" };
+    for (let i = 0; i < 70; i += 1) {
+      deep = { child: deep };
+    }
+    expect(() => redactSecretsInValue(deep, ["tok123"])).not.toThrow();
   });
 });
