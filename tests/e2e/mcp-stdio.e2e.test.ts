@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { describe, expect, it } from "vitest";
@@ -72,8 +73,15 @@ function startMockSafeLineHttp() {
     }
     seenTokens.push(String(req.headers["x-slce-api-token"] ?? ""));
     if (req.url?.startsWith("/api/open/events")) {
+      const payload = JSON.stringify({ data: { nodes: [{ id: 101 }], total: 1 }, err: null });
+      const acceptsGzip = String(req.headers["accept-encoding"] ?? "").includes("gzip");
+      if (acceptsGzip) {
+        res.writeHead(200, { "content-type": "application/json", "content-encoding": "gzip" });
+        res.end(gzipSync(payload));
+        return;
+      }
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ data: { nodes: [{ id: 101 }], total: 1 }, err: null }));
+      res.end(payload);
       return;
     }
     res.writeHead(404, { "content-type": "application/json" });
@@ -245,12 +253,25 @@ describe("MCP STDIO end-to-end", () => {
         name: "search",
         arguments: {
           instance: "local",
-          code: "const s = await safeline.schema(); return s.operations.map(o => o.method + ' ' + o.path);",
+          code: `
+            const cat = await safeline.catalog();
+            const op = await safeline.operation("GET", "/api/open/events");
+            const s = await safeline.schema();
+            return {
+              catalogPaths: cat.operations.map(o => o.method + ' ' + o.path),
+              hasEventOp: op !== null && op.parameters.length === 1,
+              schemaPaths: s.operations.map(o => o.method + ' ' + o.path),
+            };
+          `,
         },
       });
       expect(localSearch.structuredContent).toMatchObject({
         ok: true,
-        value: ["GET /api/open/events", "GET /api/open/site"],
+        value: {
+          catalogPaths: ["GET /api/open/events", "GET /api/open/site"],
+          hasEventOp: true,
+          schemaPaths: ["GET /api/open/events", "GET /api/open/site"],
+        },
       });
 
       // Spoofing X-SLCE-API-TOKEN inside execute is rejected by RequestGuard

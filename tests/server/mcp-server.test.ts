@@ -247,4 +247,61 @@ describe("SafeLine MCP server", () => {
       await ctx.cleanup();
     }
   });
+
+  it("supports lightweight catalog and single-operation lookup with permission isolation", async () => {
+    const ctx = await connectTestPair([
+      makeInstance({ name: "ro", permission: "readonly" }),
+      makeInstance({ name: "rw", permission: "full" }),
+    ]);
+    try {
+      const roSearch = await ctx.client.callTool({
+        name: "search",
+        arguments: {
+          instance: "ro",
+          code: `
+            const cat = await safeline.catalog();
+            const ev = await safeline.operation("get", "/api/open/events");
+            const blocked = await safeline.operation("POST", "/api/open/site");
+            return { cat, ev, blocked };
+          `,
+        },
+      });
+      expect(roSearch.isError).not.toBe(true);
+      const roValue = (roSearch.structuredContent as { value: Record<string, unknown> }).value;
+      const roCat = roValue["cat"] as {
+        totalOperations: number;
+        operations: { method: string; path: string }[];
+      };
+      expect(roCat.totalOperations).toBe(1);
+      expect(roCat.operations.map((o) => `${o.method} ${o.path}`)).toEqual([
+        "GET /api/open/events",
+      ]);
+      expect((roValue["ev"] as { path: string }).path).toBe("/api/open/events");
+      expect(roValue["blocked"]).toBeNull();
+
+      // text and structuredContent match parsed JSON
+      const textContent = roSearch.content as { type: string; text: string }[];
+      expect(textContent[0]?.type).toBe("text");
+      expect(JSON.parse(textContent[0]?.text ?? "{}")).toEqual(roSearch.structuredContent);
+
+      const rwSearch = await ctx.client.callTool({
+        name: "search",
+        arguments: {
+          instance: "rw",
+          code: `
+            const cat = await safeline.catalog({ query: "site" });
+            const op = await safeline.operation("POST", "/api/open/site");
+            return { total: cat.totalOperations, matched: cat.matchedOperations, hasBody: Boolean(op?.requestBodySchema) };
+          `,
+        },
+      });
+      expect(rwSearch.isError).not.toBe(true);
+      expect(rwSearch.structuredContent).toMatchObject({
+        ok: true,
+        value: { total: 2, matched: 1, hasBody: true },
+      });
+    } finally {
+      await ctx.cleanup();
+    }
+  });
 });

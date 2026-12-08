@@ -1,10 +1,19 @@
-import { buildOpenApiIndex, toSanitizedSchemaDocument } from "../openapi/converter.js";
+import {
+  buildOpenApiIndex,
+  getApiOperation,
+  getVisibleOperations,
+  toApiCatalog,
+  toSanitizedSchemaDocument,
+} from "../openapi/converter.js";
 import { discoverSwaggerDocument } from "../openapi/discovery.js";
 import { formatSafeError, redactObjectFields, redactSecretsInValue } from "../security/redact.js";
 import { validateAndPrepareRequest } from "../security/request-guard.js";
 import { resolveWhitelistTier } from "../security/whitelist.js";
 import { createSafeLineClient } from "../transport/http-client.js";
 import type {
+  ApiCatalog,
+  ApiCatalogFilter,
+  ApiOperation,
   InstanceConfig,
   InstanceConnectionState,
   InstanceStatusSummary,
@@ -22,6 +31,14 @@ export interface InstanceManagerOptions {
 export interface ExecutedApiResult {
   readonly data: unknown;
   readonly rawBytes: number;
+  readonly wireBytes: number;
+}
+
+export interface SearchContext {
+  readonly instanceName: string;
+  readonly schemaDocument: SanitizedSchemaDocument;
+  readonly catalog: (filter?: ApiCatalogFilter) => ApiCatalog;
+  readonly operation: (method: string, path: string) => ApiOperation | null;
 }
 
 interface ManagedInstance {
@@ -160,13 +177,28 @@ export class InstanceManager {
     requestedInstance?: string,
     signal?: AbortSignal,
   ): Promise<{ readonly instanceName: string; readonly schemaDocument: SanitizedSchemaDocument }> {
+    const context = await this.getSearchContext(requestedInstance, signal);
+    return {
+      instanceName: context.instanceName,
+      schemaDocument: context.schemaDocument,
+    };
+  }
+
+  public async getSearchContext(
+    requestedInstance?: string,
+    signal?: AbortSignal,
+  ): Promise<SearchContext> {
     const instance = await this.#getReadyInstance(requestedInstance, signal);
-    if (instance.schemaDocument === undefined) {
+    if (instance.index === undefined || instance.schemaDocument === undefined) {
       throw new Error(`Instance "${instance.config.name}" schema is unavailable`);
     }
+    const index = instance.index;
+    const { name, permission } = instance.config;
     return {
-      instanceName: instance.config.name,
+      instanceName: name,
       schemaDocument: instance.schemaDocument,
+      catalog: (filter) => toApiCatalog(name, permission, index, filter),
+      operation: (method, path) => getApiOperation(permission, index, method, path),
     };
   }
 
@@ -174,6 +206,7 @@ export class InstanceManager {
     requestedInstance: string | undefined,
     rawRequest: unknown,
     signal?: AbortSignal,
+    onResponseBytes?: (deltaBytes: number) => void,
   ): Promise<ExecutedApiResult> {
     const instance = await this.#getReadyInstance(requestedInstance, signal);
     if (instance.index === undefined) {
@@ -201,6 +234,7 @@ export class InstanceManager {
         headers: prepared.headers,
         signal: combinedSignal,
         allowRetry: prepared.method === "GET",
+        ...(onResponseBytes === undefined ? {} : { onResponseBytes }),
       });
 
       const fieldRedacted =
@@ -212,6 +246,7 @@ export class InstanceManager {
       return {
         data,
         rawBytes: response.rawBytes,
+        wireBytes: response.wireBytes ?? response.rawBytes,
       };
     } catch (error) {
       const safeDetail = formatSafeError(error, this.#secrets);
@@ -289,6 +324,23 @@ export class InstanceManager {
         const index = await buildOpenApiIndex(discovered.document, {
           resolveTier: resolveWhitelistTier,
         });
+        if (index.warnings !== undefined && index.warnings.length > 0) {
+          const maxWarnings = 20;
+          const emitted = index.warnings.slice(0, maxWarnings);
+          for (const warning of emitted) {
+            const safeWarning = formatSafeError(warning, this.#secrets);
+            const clipped =
+              safeWarning.length > 300 ? `${safeWarning.slice(0, 299)}…` : safeWarning;
+            process.stderr.write(
+              `[safeline-mcp] instance="${instance.config.name}" warning: ${clipped}\n`,
+            );
+          }
+          if (index.warnings.length > maxWarnings) {
+            process.stderr.write(
+              `[safeline-mcp] instance="${instance.config.name}" warning: ${index.warnings.length - maxWarnings} additional warnings omitted\n`,
+            );
+          }
+        }
         const schemaDocument = toSanitizedSchemaDocument(
           instance.config.name,
           instance.config.permission,
@@ -297,7 +349,10 @@ export class InstanceManager {
 
         instance.index = index;
         instance.schemaDocument = schemaDocument;
-        instance.availableOperations = schemaDocument.totalOperations;
+        instance.availableOperations = getVisibleOperations(
+          index,
+          instance.config.permission,
+        ).length;
         instance.status = "ready";
         instance.docsStatus = "loaded";
         instance.error = undefined;
