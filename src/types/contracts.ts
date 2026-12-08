@@ -2,7 +2,7 @@ export type PermissionLevel = "readonly" | "full";
 
 export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE" | "PATCH";
 
-export type WhitelistTier = "readonly" | "full" | "denied";
+type WhitelistTier = "readonly" | "full" | "denied";
 
 export interface SshConfig {
   readonly username: string;
@@ -91,14 +91,6 @@ export interface SanitizedSchemaDocument {
     readonly contentType?: string;
     readonly responseSchema?: Record<string, unknown>;
   }[];
-}
-
-export interface SafeLineRequestInput {
-  readonly method: HttpMethod;
-  readonly path: string;
-  readonly query?: Record<string, unknown>;
-  readonly body?: unknown;
-  readonly headers?: Record<string, string>;
 }
 
 export interface SafeLineHttpResponse {

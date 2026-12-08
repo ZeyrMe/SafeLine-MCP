@@ -234,4 +234,55 @@ describe("InstanceManager", () => {
 
     await fullManager.close();
   });
+
+  it("handles constructor validation, aborted/failed requests, and post-close calls cleanly", async () => {
+    expect(() => new InstanceManager([])).toThrow(/At least one/);
+    expect(
+      () => new InstanceManager([makeConfig({ name: "dup" }), makeConfig({ name: "dup" })]),
+    ).toThrow(/Duplicate/);
+
+    const manager = new InstanceManager(
+      [
+        makeConfig({
+          name: "alpha",
+          token: "alpha-secret-token",
+          ssh: { username: "u", host: "h", port: 22, keyPath: "/tmp/secret-key" },
+        }),
+      ],
+      {
+        clientFactory: () => ({
+          async fetchText() {
+            return { status: 200, contentType: "application/json", text: SAMPLE_SWAGGER };
+          },
+          async request() {
+            throw new Error("boom with alpha-secret-token and /tmp/secret-key");
+          },
+          async close() {},
+        }),
+      },
+    );
+
+    await manager.initializeAll();
+    expect(manager.getSecretsForInstance("alpha")).toContain("alpha-secret-token");
+    expect(manager.getSecretsForInstance("missing")).toContain("alpha-secret-token");
+    expect(() => manager.resolveInstanceName("   ")).toThrow(/must not be empty/);
+    expect(() => manager.resolveInstanceName("nope")).toThrow(/Unknown instance/);
+
+    const ac = new AbortController();
+    ac.abort();
+    await expect(
+      manager.executeRequest("alpha", { method: "GET", path: "/api/open/events" }, ac.signal),
+    ).rejects.toThrow(/aborted/i);
+
+    const err = await manager
+      .executeRequest("alpha", { method: "GET", path: "/api/open/events" })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).not.toContain("alpha-secret-token");
+    expect((err as Error).message).not.toContain("/tmp/secret-key");
+
+    await manager.close();
+    await manager.close();
+    await expect(manager.getSchemaDocument("alpha")).rejects.toThrow(/closed/);
+  });
 });

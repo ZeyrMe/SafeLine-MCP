@@ -10,13 +10,13 @@ import {
 import type { SanitizedSchemaDocument } from "../types/contracts.js";
 import { type FormattedOutput, formatAndTruncateOutput } from "./output.js";
 
-export const SANDBOX_TIMEOUT_MS = 60_000;
-export const SANDBOX_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
+const SANDBOX_TIMEOUT_MS = 60_000;
+const SANDBOX_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
 export const MAX_CODE_BYTES = 64 * 1024;
-export const MAX_EXECUTE_REQUESTS = 50;
-export const MAX_EXECUTE_CONCURRENCY = 4;
-export const MAX_GLOBAL_WORKERS = 4;
-export const MAX_CUMULATIVE_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_EXECUTE_REQUESTS = 50;
+const MAX_EXECUTE_CONCURRENCY = 4;
+const MAX_GLOBAL_WORKERS = 4;
+const MAX_CUMULATIVE_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 const SEARCH_GLOBAL_NAME = "safeline.schema";
 const EXECUTE_GLOBAL_NAME = "safeline.request";
@@ -59,9 +59,9 @@ export class WorkerPool {
   }
 }
 
-export const globalWorkerPool = new WorkerPool(MAX_GLOBAL_WORKERS);
+const globalWorkerPool = new WorkerPool(MAX_GLOBAL_WORKERS);
 
-export interface ExecuteRequestResponse {
+interface ExecuteRequestResponse {
   readonly data: unknown;
   readonly rawBytes?: number;
 }

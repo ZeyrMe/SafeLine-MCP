@@ -208,6 +208,7 @@ describe("SafeLine MCP server", () => {
         arguments: {
           instance: "us",
           code: "const r = await safeline.request({ method: 'POST', path: '/api/open/site', body: { name: 'demo' } }); return r.data;",
+          truncate: false,
         },
       });
       expect(usExec.isError).not.toBe(true);
@@ -220,6 +221,28 @@ describe("SafeLine MCP server", () => {
           path: "/api/open/site",
         },
       });
+
+      const searchTruncateFalse = await ctx.client.callTool({
+        name: "search",
+        arguments: {
+          instance: "hk",
+          code: "return await safeline.schema();",
+          truncate: false,
+        },
+      });
+      expect(searchTruncateFalse.isError).not.toBe(true);
+
+      const unknownSearch = await ctx.client.callTool({
+        name: "search",
+        arguments: { instance: "unknown", code: "return 1;" },
+      });
+      expect(unknownSearch.isError).toBe(true);
+
+      const oversizedCode = await ctx.client.callTool({
+        name: "execute",
+        arguments: { instance: "us", code: "a".repeat(70_000) },
+      });
+      expect(oversizedCode.isError).toBe(true);
     } finally {
       await ctx.cleanup();
     }

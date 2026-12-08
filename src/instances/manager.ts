@@ -3,6 +3,7 @@ import { discoverSwaggerDocument } from "../openapi/discovery.js";
 import { formatSafeError, redactObjectFields } from "../security/redact.js";
 import { validateAndPrepareRequest } from "../security/request-guard.js";
 import { resolveWhitelistTier } from "../security/whitelist.js";
+import { createSafeLineClient } from "../transport/http-client.js";
 import type {
   InstanceConfig,
   InstanceConnectionState,
@@ -12,10 +13,10 @@ import type {
   SanitizedSchemaDocument,
 } from "../types/contracts.js";
 
-export type ClientFactory = (config: InstanceConfig) => SafeLineClient;
+type ClientFactory = (config: InstanceConfig) => SafeLineClient;
 
 export interface InstanceManagerOptions {
-  readonly clientFactory: ClientFactory;
+  readonly clientFactory?: ClientFactory;
 }
 
 export interface ExecutedApiResult {
@@ -42,10 +43,11 @@ export class InstanceManager {
   readonly #shutdownController = new AbortController();
   #closed = false;
 
-  public constructor(configs: readonly InstanceConfig[], options: InstanceManagerOptions) {
+  public constructor(configs: readonly InstanceConfig[], options: InstanceManagerOptions = {}) {
     if (configs.length === 0) {
       throw new Error("At least one instance configuration is required");
     }
+    const clientFactory = options.clientFactory ?? ((config) => createSafeLineClient(config));
 
     for (const config of configs) {
       if (this.#instances.has(config.name)) {
@@ -59,7 +61,7 @@ export class InstanceManager {
 
       this.#instances.set(config.name, {
         config,
-        client: options.clientFactory(config),
+        client: clientFactory(config),
         status: "initializing",
         docsStatus: "pending",
         index: undefined,

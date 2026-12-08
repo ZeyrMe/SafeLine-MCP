@@ -185,4 +185,48 @@ describe("formatAndTruncateOutput", () => {
     expect(error.message).toContain("[redacted]");
     expect(Object.hasOwn(error, "stack")).toBe(false);
   });
+
+  it("truncates nested objects with long strings, drops unshrinkable values, and caps error length", () => {
+    const nested = {
+      meta: { total: 5 },
+      blobs: Array.from({ length: 15 }, (_, i) => ({
+        id: i,
+        payload: "x".repeat(3_000),
+      })),
+    };
+    const nestedResult = formatAndTruncateOutput({
+      instance: "prod",
+      mode: "execute",
+      ok: true,
+      value: nested,
+      logs: [],
+    });
+    expect(nestedResult.text.length).toBeLessThanOrEqual(DEFAULT_OUTPUT_MAX_CHARS);
+    expect(nestedResult.structuredContent["truncated"]).toBe(true);
+
+    // Massive object map without trimmable array keys triggers string trim + dropValue fallback
+    const wideObject: Record<string, string> = {};
+    for (let i = 0; i < 400; i += 1) {
+      wideObject[`k_${i}`] = "v".repeat(120);
+    }
+    const wideResult = formatAndTruncateOutput({
+      instance: "prod",
+      mode: "execute",
+      ok: true,
+      value: wideObject,
+      logs: Array.from({ length: 60 }, (_, i) => `entry-${i}-${"m".repeat(100)}`),
+    });
+    expect(wideResult.text.length).toBeLessThanOrEqual(DEFAULT_OUTPUT_MAX_CHARS);
+    expect(wideResult.structuredContent["truncated"]).toBe(true);
+
+    const longErr = formatAndTruncateOutput({
+      instance: "prod",
+      mode: "execute",
+      ok: false,
+      logs: [],
+      error: { kind: "script", message: "e".repeat(8_000) },
+    });
+    const errObj = longErr.structuredContent["error"] as { message: string };
+    expect(errObj.message.length).toBeLessThanOrEqual(4_000);
+  });
 });

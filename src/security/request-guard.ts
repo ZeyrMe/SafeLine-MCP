@@ -26,9 +26,9 @@ export class RequestGuardError extends Error {
   }
 }
 
-export type QueryValue = string | number | boolean | readonly (string | number | boolean)[];
+type QueryValue = string | number | boolean | readonly (string | number | boolean)[];
 
-export interface ValidatedQuery {
+interface ValidatedQuery {
   readonly [key: string]: QueryValue;
 }
 
@@ -49,7 +49,7 @@ export interface TierCheckResult {
   readonly redactResponseFields?: readonly string[];
 }
 
-export interface TierCheckRejection {
+interface TierCheckRejection {
   readonly allowed: false;
   readonly reason: string;
 }
