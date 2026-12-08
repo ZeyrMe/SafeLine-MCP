@@ -21,6 +21,8 @@
   - `corepack pnpm audit signatures --registry=https://registry.npmjs.org` — 313 packages with verified registry signatures.
   - `corepack pnpm licenses list --prod --json` — 142 production package entries (`117 MIT`, `10 BSD-3-Clause`, `12 ISC`, `2 BSD-2-Clause`, `1 Unlicense`); zero copyleft dependencies.
 - **SBOM**: Generated in `.github/workflows/release.yml` via `anchore/sbom-action` (`spdx-json`) alongside SHA-256 manifests (`syft`/`cdxgen` are not pre-installed in the local dev container).
+- **CI secret scanning**: Gitleaks `8.24.3` is downloaded with a pinned SHA-256 checksum and scans the complete history reachable from the checked-out commit, including the root commit, on both pushes and pull requests. `.gitleaksignore` identifies reviewed synthetic redaction-test findings by commit, file, rule, and line. Redacted SARIF reports are retained as workflow artifacts for 7 days; detected secrets or scanner errors fail the job.
+- **CodeQL**: The CI workflow uses workflow-based (advanced) setup and uploads analysis results to GitHub Code scanning with `security-events: write`. Code scanning is available for this public repository; private repositories require an eligible GitHub Code Security plan.
 
 ## Measured Benchmarks (Local Baseline)
 

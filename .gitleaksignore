@@ -1,0 +1,5 @@
+# Synthetic API-key text asserted by the output redaction test.
+5681dbf0bac944a2870bfe04b9d1a318c69bae86:tests/codemode/output.test.ts:generic-api-key:167
+
+# Intentionally invalid PEM fixture asserted by the private-key redaction test.
+3f420f00bfee10eb3422cc53ae4d5bcc5f04a307:tests/security/redact.test.ts:private-key:49

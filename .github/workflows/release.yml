@@ -56,7 +56,7 @@ jobs:
           node-version-file: .node-version
 
       - name: Setup pnpm 12.26.0
-        uses: pnpm/action-setup@73e4699205b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 12.26.0
 
