@@ -60,7 +60,7 @@
     "@types/swagger2openapi": "7.0.4",
     "@vitest/coverage-v8": "5.1.2",
     "knip": "6.49.0",
-    "typescript": "5.9.3",
+    "typescript": "7.0.2",
     "vitest": "5.1.2"
   }
 }
