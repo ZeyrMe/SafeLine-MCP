@@ -10,7 +10,7 @@ import {
   type PublicKeyAuthMethod,
   type VerifyCallback,
 } from "ssh2";
-import { verifyKnownHost, type VerifyKnownHostInput } from "./known-hosts.js";
+import { type VerifyKnownHostInput, verifyKnownHost } from "./known-hosts.js";
 
 export interface SshTunnelConfig {
   readonly username: string;
@@ -247,6 +247,10 @@ export class SshTunnelManager {
 
   #handleClientClose(client: Client): void {
     if (this.#client === client) this.#client = undefined;
+    // A disconnected client tears down its forwarded channels too; drop them
+    // here so reconnects never carry stale listeners or sockets.
+    for (const channel of this.#pendingChannels) channel.destroy();
+    this.#pendingChannels.clear();
   }
 
   #openForwardedChannel(

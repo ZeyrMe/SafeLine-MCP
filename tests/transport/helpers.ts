@@ -83,10 +83,12 @@ export function createEphemeralSelfSignedCert(
   const sanExt = derTag(0x30, derOid([0x55, 0x1d, 0x11]), derTag(0x04, sanSeq));
   const exts = derTag(0xa3, derTag(0x30, sanExt));
 
+  const serial = randomBytes(8);
+  serial[0] = (serial[0] ?? 1) & 0x7f || 1;
   const tbs = derTag(
     0x30,
     derTag(0xa0, derInt(2)),
-    derInt(randomBytes(8)),
+    derInt(serial),
     sha256RsaAlg,
     name,
     validity,
