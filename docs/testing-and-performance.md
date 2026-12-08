@@ -2,6 +2,8 @@
 
 ## Test Suites & Quality Gates
 
+The `test`, `test:coverage`, and `test:e2e` scripts build the CLI before running Vitest, so the STDIO E2E tests work from a fresh checkout and exercise current build output.
+
 | Command                           | Scope                                                | Pass Criteria                                                                                                                                                             |
 | --------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `corepack pnpm run format:check`  | Biome 2.6.9 formatting                               | Zero diffs (`LF`, 2 spaces, width 100)                                                                                                                                    |
