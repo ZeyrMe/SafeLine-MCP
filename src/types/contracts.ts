@@ -4,6 +4,8 @@ export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE" | "PATCH";
 
 type WhitelistTier = "readonly" | "full" | "denied";
 
+export type JsonSchema = Record<string, unknown> | boolean;
+
 export interface SshConfig {
   readonly username: string;
   readonly host: string;
@@ -44,21 +46,23 @@ export interface NormalizedParameter {
   readonly in: "path" | "query" | "header";
   readonly required: boolean;
   readonly description?: string;
-  readonly schema: Record<string, unknown>;
+  readonly schema: JsonSchema;
 }
 
 export interface NormalizedOperation {
   readonly method: HttpMethod;
   readonly path: string;
   readonly operationKey: string;
+  readonly operationId?: string;
+  readonly deprecated?: boolean;
   readonly summary?: string;
   readonly description?: string;
   readonly tags: readonly string[];
   readonly parameters: readonly NormalizedParameter[];
-  readonly requestBodySchema?: Record<string, unknown>;
+  readonly requestBodySchema?: JsonSchema;
   readonly requestBodyRequired: boolean;
   readonly contentType?: string;
-  readonly responseSchema?: Record<string, unknown>;
+  readonly responseSchema?: JsonSchema;
   readonly tier: "readonly" | "full";
   readonly category: string;
   readonly redactResponseFields?: readonly string[];
@@ -69,34 +73,104 @@ export interface OpenApiIndex {
   readonly version?: string;
   readonly basePath: string;
   readonly totalDiscovered: number;
+  readonly skippedOperations?: number;
+  readonly warnings?: readonly string[];
   readonly operations: readonly NormalizedOperation[];
   readonly byKey: ReadonlyMap<string, NormalizedOperation>;
+}
+
+export interface ApiCatalogEntry {
+  readonly method: HttpMethod;
+  readonly path: string;
+  readonly summary?: string;
+  readonly category: string;
+  readonly tags: readonly string[];
+  readonly tier: "readonly" | "full";
+  readonly deprecated?: boolean;
+}
+
+export interface ApiCatalogFilter {
+  readonly query?: string;
+  readonly path?: string;
+  readonly category?: string;
+  readonly tag?: string;
+  readonly method?: string;
+  readonly tier?: "readonly" | "full";
+  readonly offset?: number;
+  readonly limit?: number;
+}
+
+export interface ApiCatalog {
+  readonly instance: string;
+  readonly permission: PermissionLevel;
+  readonly totalOperations: number;
+  readonly matchedOperations: number;
+  readonly offset: number;
+  readonly limit: number;
+  readonly hasMore: boolean;
+  readonly operations: readonly ApiCatalogEntry[];
+}
+
+export interface ApiOperation {
+  readonly method: HttpMethod;
+  readonly path: string;
+  readonly operationId?: string;
+  readonly deprecated?: boolean;
+  readonly summary?: string;
+  readonly description?: string;
+  readonly tags: readonly string[];
+  readonly category: string;
+  readonly tier: "readonly" | "full";
+  readonly parameters: readonly NormalizedParameter[];
+  readonly requestBodySchema?: JsonSchema;
+  readonly requestBodyRequired: boolean;
+  readonly contentType?: string;
+  readonly responseSchema?: JsonSchema;
 }
 
 export interface SanitizedSchemaDocument {
   readonly instance: string;
   readonly permission: PermissionLevel;
   readonly totalOperations: number;
-  readonly operations: readonly {
-    readonly method: HttpMethod;
-    readonly path: string;
-    readonly summary?: string;
-    readonly description?: string;
-    readonly tags: readonly string[];
-    readonly category: string;
-    readonly tier: "readonly" | "full";
-    readonly parameters: readonly NormalizedParameter[];
-    readonly requestBodySchema?: Record<string, unknown>;
-    readonly requestBodyRequired: boolean;
-    readonly contentType?: string;
-    readonly responseSchema?: Record<string, unknown>;
-  }[];
+  readonly operations: readonly ApiOperation[];
+}
+
+export type TruncationCut =
+  | {
+      readonly path: string;
+      readonly kind: "array";
+      readonly originalCount: number;
+      readonly retainedCount: number;
+    }
+  | {
+      readonly path: string;
+      readonly kind: "string";
+      readonly originalChars: number;
+      readonly retainedChars: number;
+    }
+  | {
+      readonly path: string;
+      readonly kind: "object";
+      readonly originalKeys: number;
+      readonly retainedKeys: number;
+      readonly omittedKeys?: readonly string[];
+    };
+
+export interface TruncationInfo {
+  readonly originalChars: number;
+  readonly finalChars: number;
+  readonly originalBytes: number;
+  readonly finalBytes: number;
+  readonly reason: string;
+  readonly cuts: readonly TruncationCut[];
+  readonly cutsTruncated?: boolean;
 }
 
 export interface SafeLineHttpResponse {
   readonly status: number;
   readonly headers: Record<string, string>;
   readonly data: unknown;
+  readonly wireBytes?: number;
   readonly rawBytes: number;
   readonly contentType: string;
 }
@@ -113,6 +187,7 @@ export interface SafeLineClient {
     readonly headers?: Record<string, string>;
     readonly signal?: AbortSignal;
     readonly allowRetry?: boolean;
+    readonly onResponseBytes?: (deltaBytes: number) => void;
   }): Promise<SafeLineHttpResponse>;
   fetchText(
     path: string,

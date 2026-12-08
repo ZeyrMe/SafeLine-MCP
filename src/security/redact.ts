@@ -27,6 +27,21 @@ const HEADER_REDACTIONS: readonly HeaderRedaction[] = [
 
 const PEM_BLOCK_PATTERN =
   /-----BEGIN[^\r\n]*PRIVATE KEY-----[\s\S]*?-----END[^\r\n]*PRIVATE KEY-----/g;
+const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const JWT_TOKEN_PATTERN = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g;
+const CREDENTIAL_KV_PATTERN =
+  /\b(access[_-]?token|refresh[_-]?token|api[_-]?key|token|secret|password|authorization)\b(\s*[:=]\s*)(?!Bearer\s+(?:\[REDACTED\]|\[redacted\]))(?:"[^"]*"|'[^']*'|[^\s,;&"']+)/gi;
+
+/**
+ * Redact common credential patterns (`Bearer`, JWTs, `token=`, `password=`,
+ * `api_key=`, etc.) using the specified placeholder marker.
+ */
+export function redactCredentialPatterns(text: string, marker: string): string {
+  return text
+    .replace(BEARER_TOKEN_PATTERN, `Bearer ${marker}`)
+    .replace(JWT_TOKEN_PATTERN, marker)
+    .replace(CREDENTIAL_KV_PATTERN, `$1$2${marker}`);
+}
 
 /**
  * Replace explicitly supplied secret values and common secret-shaped patterns
@@ -49,11 +64,7 @@ export function redactSecrets(text: string, secrets?: readonly string[]): string
     result = result.replace(pattern, replace);
   }
 
-  result = result.replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, `Bearer ${REDACTED}`);
-  result = result.replace(/\btoken=[^\s;&"']+/gi, `token=${REDACTED}`);
-  result = result.replace(/\bsecret=[^\s;&"']+/gi, `secret=${REDACTED}`);
-
-  return result;
+  return redactCredentialPatterns(result, REDACTED);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

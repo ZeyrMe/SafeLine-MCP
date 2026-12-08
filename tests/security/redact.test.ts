@@ -74,6 +74,9 @@ describe("redactSecrets", () => {
   it("redacts token= and secret= patterns", () => {
     expect(redactSecrets("token=abc123&next=page")).toBe("token=[REDACTED]&next=page");
     expect(redactSecrets("url?secret=hunter2;x")).toBe("url?secret=[REDACTED];x");
+    expect(redactSecrets("password=s3cr3t api_key=key_999")).toBe(
+      "password=[REDACTED] api_key=[REDACTED]",
+    );
   });
 
   it("applies secret masking before pattern redaction", () => {
