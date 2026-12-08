@@ -10,7 +10,7 @@ The `test`, `test:coverage`, and `test:e2e` scripts build the CLI before running
 | `corepack pnpm run lint`          | Biome 2.6.9 lint                                     | Zero errors/warnings                                                                                                                                                      |
 | `corepack pnpm run typecheck`     | `tsc -p tsconfig.json --noEmit`                      | Zero errors under strict TS (`skipLibCheck: false`, `exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`)                                                 |
 | `corepack pnpm run knip`          | Unused files, deps, exports                          | Zero unused exports/dependencies                                                                                                                                          |
-| `corepack pnpm run test:coverage` | All 15 unit/integration/E2E suites (`212` tests)     | Global `lines >= 85%` (`87.88%`), `stmts >= 85%` (`87.22%`), `funcs >= 85%` (`89.45%`), `branches >= 80%` (`81.54%`); `src/security/**/*.ts` `branches >= 95%` (`96.89%`) |
+| `corepack pnpm run test:coverage` | All 15 unit/integration/E2E suites (`272` tests)     | Global `lines >= 85%` (`90.06%`), `stmts >= 85%` (`89.54%`), `funcs >= 85%` (`91.81%`), `branches >= 80%` (`83.22%`); `src/security/**/*.ts` `branches >= 95%` (`95.32%`) |
 | `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2             | Full `instances` / `search` / `execute` protocol flow                                                                                                                     |
 | `corepack pnpm run verify:pack`   | `pnpm pack` -> clean temp `npm install` -> STDIO MCP | Valid tarball whitelist (`52` files, `zeyrme-safeline-mcp-1.0.0.tgz`), LF shebang, `0755` bin, `tools/list` = `["execute", "instances", "search"]`                        |
 
@@ -62,3 +62,19 @@ Measured on **macOS `darwin/arm64`**, **Node.js `v24.13.0`**, using the complete
 | MCP `execute` 4-request `Promise.all` batch (STDIO + WASM)       | 3       |                 avg `37.0 ms` (`36.9`, `38.4`, `35.7 ms`) |
 | QuickJS WASM sandbox init + `search` (in-process)                | 5       | avg `15.2 ms` (`30.2`, `11.8`, `11.2`, `11.0`, `11.6 ms`) |
 | Spawned CLI server RSS after Swagger init + `search` + `execute` | 1       |                                               `161.9 MiB` |
+
+### Enhancement Benchmarks (Synthetic Local Mock Fixtures, Node.js `v24.13.0`)
+
+Measured on **macOS `darwin/arm64`** (`40` runs after `10` warmups for truncation; `30` hot requests after warmup for transport; synthetic `162`-op SafeLine-derived Swagger fixture for catalog & gzip):
+
+| Benchmark                                                      |   Baseline / Identity |   Enhanced / Pooled |       Measured Delta |
+| -------------------------------------------------------------- | --------------------: | ------------------: | -------------------: |
+| IP groups truncation (`1,000 × 5` IPs)                         |   `2,413 ms` (legacy) |      P95 `2.501 ms` |   **< 20 ms target** |
+| Resources truncation (`500 × 400` chars)                       |   `1,420 ms` (legacy) |      P95 `1.257 ms` |   **< 20 ms target** |
+| Skynet rules truncation (`1,000` rules)                        |   `4,765 ms` (legacy) |      P95 `2.764 ms` |   **< 20 ms target** |
+| Sites truncation (`200 × 1,200` chars)                         | `0.95 ms` (under cap) |      P95 `1.047 ms` |   **< 20 ms target** |
+| SSH+HTTPS hot request P50 (`30` reqs)                          |  `1.788 ms` (`30` ch) | `0.365 ms` (`0` ch) | **79.58% reduction** |
+| Swagger gzip wire bytes                                        |           `267,261 B` |          `12,241 B` | **95.42% reduction** |
+| Sites payload gzip wire bytes                                  |           `259,716 B` |           `2,742 B` | **98.94% reduction** |
+| Readonly `catalog()` vs full `schema()` (`approx_chars_div_4`) |       `34,564` tokens |      `3,654` tokens | **89.43% reduction** |
+| Full `catalog()` vs full `schema()` (`approx_chars_div_4`)     |       `86,043` tokens |      `7,318` tokens | **91.50% reduction** |

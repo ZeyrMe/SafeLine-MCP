@@ -207,11 +207,11 @@ return {
 
 ## Tools
 
-| Tool        | Inputs                           | Behavior                                                                                                                                        |
-| ----------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `instances` | _(none)_                         | Returns `[{ name, status, permission, docsStatus, availableOperations, error? }]`. Never exposes tokens or internal host addresses.             |
-| `search`    | `{ instance?, code, truncate? }` | Runs async JS in a networkless QuickJS WASM worker with `await safeline.schema()` to inspect permitted endpoints and typed schemas.             |
-| `execute`   | `{ instance?, code, truncate? }` | Runs async JS in QuickJS WASM with `await safeline.request({ method, path, query?, body?, headers? })` validated against the whitelist and AJV. |
+| Tool        | Inputs                           | Behavior                                                                                                                                                                           |
+| ----------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `instances` | _(none)_                         | Returns `[{ name, status, permission, docsStatus, availableOperations, error? }]`. Never exposes tokens or internal host addresses.                                                |
+| `search`    | `{ instance?, code, truncate? }` | Runs async JS in a networkless QuickJS WASM worker with `safeline.catalog()`, `safeline.operation()`, and `safeline.schema()` to discover endpoints and inspect permitted schemas. |
+| `execute`   | `{ instance?, code, truncate? }` | Runs async JS in QuickJS WASM with `await safeline.request({ method, path, query?, body?, headers? })` validated against the whitelist and `Ajv2020`.                              |
 
 ---
 

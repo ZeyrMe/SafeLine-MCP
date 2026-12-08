@@ -207,11 +207,11 @@ return {
 
 ## 工具一览
 
-| 工具        | 入参                             | 说明                                                                                                                            |
-| ----------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `instances` | _(无)_                           | 返回 `[{ name, status, permission, docsStatus, availableOperations, error? }]`，绝不泄露 Token 或内网拓扑。                     |
-| `search`    | `{ instance?, code, truncate? }` | 在无网络 QuickJS WASM 中执行异步 JS，通过 `await safeline.schema()` 搜索并阅读当前权限可见的 API Schema。                       |
-| `execute`   | `{ instance?, code, truncate? }` | 在 QuickJS WASM 中通过 `await safeline.request({ method, path, query?, body?, headers? })` 发起经白名单与 AJV 校验的 API 调用。 |
+| 工具        | 入参                             | 说明                                                                                                                                                |
+| ----------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `instances` | _(无)_                           | 返回 `[{ name, status, permission, docsStatus, availableOperations, error? }]`，绝不泄露 Token 或内网拓扑。                                         |
+| `search`    | `{ instance?, code, truncate? }` | 在无网络 QuickJS WASM 中执行异步 JS，通过 `safeline.catalog()`、`safeline.operation()` 与 `safeline.schema()` 发现接口并按需阅读权限可见的 Schema。 |
+| `execute`   | `{ instance?, code, truncate? }` | 在 QuickJS WASM 中通过 `await safeline.request({ method, path, query?, body?, headers? })` 发起经白名单与 `Ajv2020` 校验的 API 调用。               |
 
 ---
 
