@@ -14,6 +14,18 @@ The `test`, `test:coverage`, and `test:e2e` scripts build the CLI before running
 | `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2             | Full `instances` / `search` / `execute` protocol flow                                                                                                                     |
 | `corepack pnpm run verify:pack`   | `pnpm pack` -> clean temp `npm install` -> STDIO MCP | Valid tarball whitelist (`52` files, `zeyrme-safeline-mcp-1.0.0.tgz`), LF shebang, `0755` bin, `tools/list` = `["execute", "instances", "search"]`                        |
 
+## Release Procedure
+
+Release builds use Node.js 24 and `corepack pnpm`. Run **Release** manually with `publish=false` and no tag to verify the current `main` commit and download the `release-artifacts` artifact without publishing. The selected commit must belong to `main` and have a successful push CI run. The workflow packs once, then installs and verifies that exact tarball with `corepack pnpm run verify:pack path/to/package.tgz`; it also produces an SPDX SBOM and SHA-256 manifests.
+
+For the first npm publication, verify the downloaded checksums and use an npm account authorized for the `@zeyrme` scope with 2FA to publish the verified tarball: `npm publish path/to/zeyrme-safeline-mcp-1.0.0.tgz --access public`. A local bootstrap publication does not carry GitHub Actions provenance. Do not rebuild the tarball between verification and publication. Enable Private Vulnerability Reporting before publishing, as required by `SECURITY.md`.
+
+After the package exists, configure its npm Trusted Publisher for GitHub owner `ZeyrMe`, repository `SafeLine-MCP`, workflow filename `release.yml`, and environment `npm-release`, allowing direct `npm publish`. Configure it when ready for the next release: npm requires the first successful publish from a new trusted publisher within two days. The GitHub environment should require maintainer approval and permit only release tags. No long-lived npm token is needed; npm >= 11.5.1 is required for OIDC.
+
+For subsequent releases, update the package version and changelog, commit with Conventional Commits, push to `main`, and wait for CI to pass for that commit. Create and push the matching `vX.Y.Z` tag, then approve the `npm-release` deployment. Manual publishing runs must also be dispatched **from that release tag**, with `tag=vX.Y.Z` and `publish=true`, to satisfy the environment's tag policy. Stable versions only are supported.
+
+The publish job checks SHA-256 manifests and refuses to reuse an existing npm version unless its SHA-512 integrity matches the verified tarball. A retry can finish GitHub Release attachment upload after npm already succeeded. Use the original workflow artifacts when retrying the initial local bootstrap; a rebuilt archive is not assumed to be identical. After publication, install the exact registry version in a clean directory and verify CLI startup and the three-tool STDIO handshake. A failed published version cannot be overwritten: stop promotion and release a corrected new version; never move a release tag or silently replace package contents.
+
 ## Supply-Chain & License Verification
 
 - **Package manager**: `pnpm@12.26.0` pinned via `packageManager` and `.node-version` (`24`).

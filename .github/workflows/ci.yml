@@ -40,7 +40,7 @@ jobs:
           version: 12.26.0
 
       - name: Install frozen dependencies
-        run: pnpm install --frozen-lockfile
+        run: corepack pnpm install --frozen-lockfile
 
       - name: Verify LF line endings on tracked text files
         shell: bash
@@ -53,20 +53,20 @@ jobs:
           fi
 
       - name: Run quality & coverage checks
-        run: pnpm run check
+        run: corepack pnpm run check
 
       - name: Run E2E tests
-        run: pnpm run test:e2e
+        run: corepack pnpm run test:e2e
 
       - name: Build distribution
-        run: pnpm run build
+        run: corepack pnpm run build
 
       - name: Verify packed npm tarball in clean temp directory
-        run: pnpm run verify:pack
+        run: corepack pnpm run verify:pack
 
       - name: Security audit (production dependencies)
         if: matrix.os == 'ubuntu-latest'
-        run: pnpm audit --prod --audit-level=high
+        run: corepack pnpm audit --prod --audit-level=high
 
   gitleaks:
     name: Secret Scan (Gitleaks)

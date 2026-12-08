@@ -7,23 +7,34 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (vX.Y.Z) matching package.json version"
-        required: true
+        description: "Existing vX.Y.Z tag; omit to verify main without publishing"
+        required: false
         type: string
+      publish:
+        description: "Publish to npm and GitHub (requires a release tag)"
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   prepare-and-verify:
     name: Verify, Pack & Generate Provenance Artifacts
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
     outputs:
       tarball: ${{ steps.pack.outputs.tarball }}
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.resolve-tag.outputs.publish }}
     steps:
       - name: Validate release tag input
         id: resolve-tag
@@ -32,23 +43,50 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
         run: |
+          PUBLISH=true
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             TAG="$INPUT_TAG"
+            PUBLISH="$INPUT_PUBLISH"
           else
             TAG="$REF_NAME"
           fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [ -z "$TAG" ] && [ "$PUBLISH" != "true" ]; then
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          elif [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
+          else
             echo "Invalid release tag format (expected vX.Y.Z)."
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository at exact release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ steps.resolve-tag.outputs.tag }}
+          ref: ${{ steps.resolve-tag.outputs.ref }}
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Require a main commit with successful CI
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          SHA=$(git rev-parse HEAD)
+          gh run list --workflow ci.yml --branch main --commit "$SHA" --event push \
+            --json status,conclusion --limit 100 > "$RUNNER_TEMP/release-ci.json"
+          node --input-type=module - "$RUNNER_TEMP/release-ci.json" <<'NODE'
+          import { readFileSync } from 'node:fs';
+          const runs = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+          if (!runs.some(run => run.status === 'completed' && run.conclusion === 'success')) {
+            throw new Error('The release commit must pass CI on main before releasing.');
+          }
+          NODE
 
       - name: Setup Node.js 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -67,40 +105,46 @@ jobs:
           TAG: ${{ steps.resolve-tag.outputs.tag }}
         run: |
           PKG_VERSION=$(node -p "require('./package.json').version")
-          if [ "$TAG" != "v${PKG_VERSION}" ]; then
+          if [ -n "$TAG" ] && [ "$TAG" != "v${PKG_VERSION}" ]; then
             echo "Tag '$TAG' does not match package.json version 'v${PKG_VERSION}'"
             exit 1
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "tag=v${PKG_VERSION}" >> "$GITHUB_OUTPUT"
           echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Install frozen dependencies
-        run: pnpm install --frozen-lockfile
+        run: corepack pnpm install --frozen-lockfile
 
       - name: Run full verification suite
         run: |
-          pnpm run check
-          pnpm run test:e2e
-          pnpm run build
-          pnpm run verify:pack
-          pnpm audit --prod --audit-level=high
+          corepack pnpm run check
+          corepack pnpm run test:e2e
+          corepack pnpm run build
+          corepack pnpm audit --prod --audit-level=high
 
-      - name: Pack deterministic release tarball & SHA-256 manifest
+      - name: Pack release tarball & SHA-256 manifest
         id: pack
         shell: bash
         run: |
           mkdir -p release-artifacts
-          TARBALL=$(pnpm pack --pack-destination release-artifacts | tail -n 1)
+          TARBALL=$(corepack pnpm pack --pack-destination release-artifacts | tail -n 1)
           TARBALL_NAME=$(basename "$TARBALL")
           (cd release-artifacts && sha256sum "$TARBALL_NAME" > "${TARBALL_NAME}.sha256")
           echo "tarball=$TARBALL_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Generate CycloneDX / SPDX SBOM
-        uses: anchore/sbom-action@f6c3d0fe42c3cf876e3462574e4c9416b5e0f07a # v0.9.0
+      - name: Install and verify the exact release tarball
+        env:
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+        run: corepack pnpm run verify:pack "release-artifacts/$TARBALL"
+
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: .
           format: spdx-json
           output-file: release-artifacts/sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
 
       - name: Checksum SBOM
         shell: bash
@@ -116,6 +160,7 @@ jobs:
   publish-npm:
     name: Publish to npm (OIDC Provenance)
     needs: prepare-and-verify
+    if: needs.prepare-and-verify.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment: npm-release
     permissions:
@@ -144,7 +189,33 @@ jobs:
         shell: bash
         env:
           TARBALL: ${{ needs.prepare-and-verify.outputs.tarball }}
-        run: npm publish "release-artifacts/${TARBALL}" --provenance --access public
+          VERSION: ${{ needs.prepare-and-verify.outputs.version }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          const npmVersion = execFileSync('npm', ['--version'], { encoding: 'utf8' }).trim();
+          const [major, minor, patch] = npmVersion.split('.').map(Number);
+          if (major < 11 || (major === 11 && (minor < 5 || (minor === 5 && patch < 1)))) {
+            throw new Error(`npm >= 11.5.1 is required for OIDC (found ${npmVersion}).`);
+          }
+          const tarball = `release-artifacts/${process.env.TARBALL}`;
+          const name = '@zeyrme/safeline-mcp';
+          const version = process.env.VERSION;
+          const integrity = 'sha512-' + createHash('sha512').update(readFileSync(tarball)).digest('base64');
+          const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}/${version}`);
+          if (response.status === 404) {
+            execFileSync('npm', ['publish', tarball, '--provenance', '--access', 'public'], { stdio: 'inherit' });
+          } else {
+            if (!response.ok) throw new Error(`npm registry lookup failed: HTTP ${response.status}`);
+            const published = await response.json();
+            if (published.name !== name || published.version !== version || published.dist?.integrity !== integrity) {
+              throw new Error('Existing npm version differs from the verified tarball; refusing to continue.');
+            }
+            console.log('The identical npm tarball is already published; continuing the release.');
+          }
+          NODE
 
       - name: Create GitHub Release
         shell: bash
@@ -154,6 +225,14 @@ jobs:
           TAG: ${{ needs.prepare-and-verify.outputs.tag }}
           TARBALL: ${{ needs.prepare-and-verify.outputs.tarball }}
         run: |
+          if gh release view "$TAG" --repo "$GH_REPO" > /dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GH_REPO" --clobber \
+              "release-artifacts/${TARBALL}" \
+              "release-artifacts/${TARBALL}.sha256" \
+              "release-artifacts/sbom.spdx.json" \
+              "release-artifacts/sbom.spdx.json.sha256"
+            exit 0
+          fi
           gh release create "$TAG" \
             --repo "$GH_REPO" \
             "release-artifacts/${TARBALL}" \

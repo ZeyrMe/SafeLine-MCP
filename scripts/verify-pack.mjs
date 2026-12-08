@@ -8,6 +8,10 @@ import path from "node:path";
 const rootDir = process.cwd();
 const packageJson = JSON.parse(readFileSync(path.join(rootDir, "package.json"), "utf8"));
 const packageNameParts = String(packageJson.name).split("/").filter(Boolean);
+if (process.argv.length > 3) {
+  throw new Error("Usage: corepack pnpm run verify:pack [tarball.tgz]");
+}
+const suppliedTarball = process.argv[2];
 const pnpmEntry = process.env.npm_execpath;
 if (!pnpmEntry) {
   throw new Error("Run the pack verifier through corepack pnpm run verify:pack");
@@ -176,10 +180,9 @@ try {
   mkdirSync(packDir, { recursive: true });
   mkdirSync(installDir, { recursive: true });
 
-  const packOutput = run("pnpm", ["pack", "--pack-destination", packDir], rootDir)
-    .trim()
-    .split(/\r?\n/)
-    .at(-1);
+  const packOutput =
+    suppliedTarball ??
+    run("pnpm", ["pack", "--pack-destination", packDir], rootDir).trim().split(/\r?\n/).at(-1);
   if (!packOutput) {
     throw new Error("pnpm pack did not output tarball path");
   }
@@ -214,6 +217,13 @@ try {
     }
   }
 
+  const packedPackage = JSON.parse(
+    run("tar", ["-xOf", tarballPath, "package/package.json"], rootDir),
+  );
+  if (packedPackage.name !== packageJson.name || packedPackage.version !== packageJson.version) {
+    throw new Error("Tarball package name/version does not match package.json");
+  }
+
   run("npm", ["init", "-y"], installDir);
   run(
     "npm",
@@ -241,7 +251,7 @@ try {
   }
 
   const versionOut = run(process.execPath, [installedBin, "--version"], installDir).trim();
-  if (!/^\d+\.\d+\.\d+$/.test(versionOut)) {
+  if (versionOut !== packageJson.version) {
     throw new Error(`Unexpected --version output: ${versionOut}`);
   }
 
