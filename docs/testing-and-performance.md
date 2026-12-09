@@ -53,6 +53,8 @@ Verified non-destructively (`--permission readonly` and read-only `GET` queries 
 
 Measured on **macOS `darwin/arm64`**, **Node.js `v24.13.0`**, using the complete SafeLine `v9.4.7` Swagger 2.0 specification (`156` paths, `236` operations, `270` definitions -> `83 readonly` / `79 full` / `74 denied`, `162` exposed in `full` mode). Token counts are estimated via `UTF-8 JSON bytes / 4` (`approx_chars_div_4`).
 
+The static whitelist now audits `256` operations across versions (`236` from `v9.4.7` plus `20` historical entries, see [API Audit](api-audit.md)). These baselines stay unchanged because they measure one `v9.4.7` document: an instance exposes only the intersection of its own live Swagger document and the whitelist, so the 20 historical operations are absent from this fixture and `162` remains the exposed count.
+
 | Metric                                                           | Samples |                                           Measured Result |
 | ---------------------------------------------------------------- | ------- | --------------------------------------------------------: |
 | Naive per-API `tools/list` (`162` whitelisted ops)               | 1       |                         `54,320` bytes (~`13,580` tokens) |

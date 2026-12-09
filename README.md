@@ -5,9 +5,9 @@
 [![Node.js >=24](https://img.shields.io/badge/Node.js-%3E%3D24_LTS-339933?logo=node.js&logoColor=white)](.node-version)
 [![CI](https://github.com/ZeyrMe/SafeLine-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/ZeyrMe/SafeLine-MCP/actions/workflows/ci.yml)
 [![MCP: 3 Tools (Code Mode)](https://img.shields.io/badge/MCP-3_Tools_(Code_Mode)-6e56cf)](docs/architecture.md)
-[![Default: readonly](https://img.shields.io/badge/Default-readonly_(236_ops_audited)-0e8a16)](docs/api-audit.md)
+[![Default: readonly](https://img.shields.io/badge/Default-readonly_(256_ops_audited)-0e8a16)](docs/api-audit.md)
 
-[简体中文 (README.zh-CN.md)](README.zh-CN.md) · [Architecture](docs/architecture.md) · [API Audit (236 ops)](docs/api-audit.md) · [Benchmarks](docs/testing-and-performance.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+[简体中文 (README.zh-CN.md)](README.zh-CN.md) · [Architecture](docs/architecture.md) · [API Audit (256 ops)](docs/api-audit.md) · [Benchmarks](docs/testing-and-performance.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 > **Unofficial Notice**: Independent, third-party Model Context Protocol (MCP) server for SafeLine WAF (雷池). **Not** affiliated with, endorsed by, or maintained by Chaitin Tech (长亭科技). Do not use official Chaitin/SafeLine trademarks or logos.
 
@@ -21,7 +21,7 @@ Registering all `162` allowed SafeLine WAF APIs as individual MCP tools balloons
 MCP Client (STDIO JSON-RPC)
   └─▶ instances / search / execute
         ├─ QuickJS WASM Worker (no network, no Node APIs, stateless)
-        └─ Host RequestGuard + Secret Redaction + 236-Op Whitelist
+        └─ Host RequestGuard + Secret Redaction + 256-Op Whitelist
              └─ Host HTTP(S) / ssh2.forwardOut + X-SLCE-API-TOKEN ─▶ SafeLine WAF
 ```
 
@@ -29,7 +29,8 @@ MCP Client (STDIO JSON-RPC)
 
 - **Three Tools Only**: `instances`, `search`, and `execute` over STDIO (`stdout` strictly JSON-RPC).
 - **Read-Only by Default**: Every instance defaults to `readonly`; mutating operations require explicit `--permission full`.
-- **236-Operation Audited Whitelist**: `83 readonly`, `79 full`, `74 denied` ([docs/api-audit.md](docs/api-audit.md)). Auth, tokens, users, TOTP, licenses, private-key certificates, SSRF, and raw binary downloads are blocked in all modes.
+- **256-Operation Audited Whitelist**: `93 readonly`, `83 full`, `80 denied` ([docs/api-audit.md](docs/api-audit.md)). Auth, tokens, users, TOTP, licenses, private-key certificates, SSRF, and raw binary downloads are blocked in all modes.
+- **Cross-Version Compatibility**: `256` is the cumulative audit total across SafeLine versions (`236` from `v9.4.7` plus `20` historical operations). An instance only exposes the intersection of its own live Swagger document and the whitelist, so a `v9.4.7` instance still exposes at most `162` operations. No version detection, path aliases, or method translation is involved.
 - **Multi-Instance & In-Process SSH Tunneling**: Mix direct and SSH-tunneled instances via `--instance`, using `ssh2.forwardOut` without local port listeners, external `ssh` binaries, or remote shells.
 - **Defense-in-Depth Isolation**: QuickJS WASM resource caps, host-only `X-SLCE-API-TOKEN` injection, redirect rejection, AJV schema validation, `known_hosts` / SHA-256 host pinning, and automatic secret/log redaction.
 
@@ -251,7 +252,7 @@ Pass `--instance <json>` repeatedly (mutually exclusive with single-instance fla
 | Document                                                           | Purpose                                                                            |
 | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
 | [docs/architecture.md](docs/architecture.md)                       | Trust boundaries, SSH tunneling, SafeLine envelope quirks, and Code Mode isolation |
-| [docs/api-audit.md](docs/api-audit.md)                             | Complete 236-operation SafeLine WAF security classification                        |
+| [docs/api-audit.md](docs/api-audit.md)                             | Complete 256-operation SafeLine WAF security classification (incl. 20 historical)  |
 | [docs/testing-and-performance.md](docs/testing-and-performance.md) | Verification gates, supply-chain audits, and local benchmarks                      |
 | [SECURITY.md](SECURITY.md)                                         | Vulnerability disclosure policy and security model summary                         |
 | [CONTRIBUTING.md](CONTRIBUTING.md)                                 | Setup, conventions, and coverage requirements                                      |

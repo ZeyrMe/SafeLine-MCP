@@ -22,7 +22,7 @@ src/server/mcp-server.ts
                           ▼
                src/security/request-guard.ts + whitelist.ts
                  │  Canonical path check, traversal/header block,
-                 │  236-op static whitelist + readonly/full check,
+                 │  256-op static whitelist + readonly/full check,
                  │  Ajv2020 (OAS 2.0/3.0/3.1) parameter/body validation
                  ▼
                src/transport/http-client.ts (+ ssh-tunnel.ts / known-hosts.ts)
@@ -47,7 +47,8 @@ src/server/mcp-server.ts
    - Holds one authoritative `OpenApiIndex` per instance in memory only (no disk cache across restarts), deriving `catalog()`, `operation()`, `schema()`, `availableOperations`, and `RequestGuard` validation from that single index.
 
 3. **Static Whitelist & Request Guard (`src/security/`)**
-   - All 236 SafeLine `v9.4.7` operations are explicitly classified as `readonly`, `full`, or `denied` in `src/security/whitelist.ts` (see [API Audit](api-audit.md)).
+   - 256 SafeLine operations are explicitly classified as `readonly`, `full`, or `denied` in `src/security/whitelist.ts`: the 236 `v9.4.7` operations plus 20 historical operations audited for cross-version compatibility (see [API Audit](api-audit.md)).
+   - The count is a cross-version audit total. An instance exposes only the intersection of its own live Swagger document and the whitelist, so each instance surfaces only the operations its own version declares; no version number, path alias, or method translation is used at runtime.
    - Unknown paths/methods are denied by default; auth, token, user, TOTP, license, private-key certificate, SSRF, and raw binary download endpoints are denied in all modes.
    - `validateAndPrepareRequest()` rejects full URLs, query/fragment injection in `path`, backslashes, `%2f`, `%5c`, `%00`, `%25` double encoding, raw and decoded dot-segments unconditionally, control characters, and forbidden headers (`X-SLCE-API-TOKEN`, `Authorization`, `Cookie`, `Host`, `X-HTTP-Method-Override`, etc.) before `Ajv2020` validates typed path/query/body schemas (supporting OpenAPI 2.0/3.0/3.1 dialects: boolean schemas, Draft-04 boolean exclusive bounds, Draft-07 tuple/dependencies translation, OAS 3.1 `prefixItems`, `$defs`, `dependentSchemas`, `dependentRequired`, `unevaluatedProperties`, `nullable`, union `type` arrays, formats, and canonical enum deduplication).
 
