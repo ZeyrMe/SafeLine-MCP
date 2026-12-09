@@ -299,7 +299,7 @@ describe("header security", () => {
     }
   });
 
-  it("rejects CRLF, NUL, and non-string header values", () => {
+  it("rejects CRLF, NUL, and unknown non-string header values", () => {
     const badValues = ["a\r\nb", "a\rb", "a\nb", "a\0b", 42];
     for (const value of badValues) {
       expect(() =>
@@ -335,6 +335,14 @@ describe("header security", () => {
   });
 
   it("keeps allowed headers and tolerates missing headers", () => {
+    const headerIndex = makeIndex([
+      makeOperation("GET", "/api/open/events", {
+        parameters: [
+          { name: "Accept", in: "header", required: false, schema: { type: "string" } },
+          { name: "X-Request-Id", in: "header", required: false, schema: { type: "string" } },
+        ],
+      }),
+    ]);
     const withHeaders = validateAndPrepareRequest({
       request: {
         method: "GET",
@@ -342,7 +350,7 @@ describe("header security", () => {
         headers: { Accept: "application/json", "X-Request-Id": "abc-123" },
       },
       permission: "full",
-      index,
+      index: headerIndex,
       allowedTierCheck: check,
     });
     expect(withHeaders.headers).toEqual({
@@ -352,7 +360,7 @@ describe("header security", () => {
     const withoutHeaders = validateAndPrepareRequest({
       request: { method: "GET", path: "/api/open/events", headers: "ignored" },
       permission: "full",
-      index,
+      index: headerIndex,
       allowedTierCheck: check,
     });
     expect(withoutHeaders.headers).toEqual({});
@@ -472,6 +480,7 @@ describe("AJV validation", () => {
       ],
     }),
     makeOperation("POST", "/api/open/site", {
+      parameters: [{ name: "X-Trace", in: "header", required: false, schema: { type: "string" } }],
       requestBodyRequired: true,
       requestBodySchema: {
         type: "object",
@@ -484,6 +493,198 @@ describe("AJV validation", () => {
       },
     }),
   ]);
+
+  it("reports canonical request context without accepting malformed methods", () => {
+    try {
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/site/example", query: { page: "001" } },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      });
+      throw new Error("expected query rejection");
+    } catch (error) {
+      expect(error).toMatchObject({
+        code: "SCHEMA_VALIDATION_FAILED",
+        method: "GET",
+        path: "/api/open/site/{id}",
+      });
+    }
+    try {
+      validateAndPrepareRequest({
+        request: { method: true, path: "/api/open/site/example" },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      });
+      throw new Error("expected method rejection");
+    } catch (error) {
+      expect(error).toMatchObject({ code: "INVALID_METHOD" });
+      expect((error as RequestGuardError).method).toBeUndefined();
+      expect((error as RequestGuardError).path).toBeUndefined();
+    }
+
+    try {
+      validateAndPrepareRequest({
+        request: { method: "POST", path: "/api/open/site" },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      });
+      throw new Error("expected body rejection");
+    } catch (error) {
+      expect(error).toMatchObject({
+        code: "SCHEMA_VALIDATION_FAILED",
+        method: "POST",
+        path: "/api/open/site",
+      });
+    }
+
+    try {
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/site/example?query=1" },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      });
+      throw new Error("expected path rejection");
+    } catch (error) {
+      expect(error).toMatchObject({
+        code: "INVALID_PATH",
+        method: "GET",
+        path: "/api/open/site/{id}",
+      });
+    }
+
+    try {
+      validateAndPrepareRequest({
+        request: { method: "POST" },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      });
+      throw new Error("expected path rejection");
+    } catch (error) {
+      expect(error).toMatchObject({ code: "INVALID_PATH", method: "POST", path: "/" });
+    }
+  });
+
+  it("validates required declared headers and caches the compiled validator", () => {
+    const headerIndex = makeIndex([
+      makeOperation("GET", "/api/open/protected", {
+        parameters: [
+          {
+            name: "X-Token",
+            in: "header",
+            required: true,
+            schema: { type: "integer", minimum: 1 },
+          },
+          { name: "X-Count", in: "header", required: false, schema: { type: "integer" } },
+        ],
+      }),
+    ]);
+    const request = (headers: Record<string, unknown>) =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/protected", headers },
+        permission: "full",
+        index: headerIndex,
+        allowedTierCheck: allowAllTier(),
+      });
+
+    expect(() => request({})).toThrow(/Header validation failed.*X-Token/);
+    expect(() => request({ "X-Token": "1", "X-Count": "not-a-number" })).toThrow(
+      /Header validation failed.*X-Count/,
+    );
+    expect(request({ "x-token": "2" }).headers).toEqual({ "x-token": "2" });
+  });
+
+  it("rejects a declared header when serialized validation reveals control characters", () => {
+    const headerIndex = makeIndex([
+      makeOperation("GET", "/api/open/events", {
+        parameters: [
+          {
+            name: "X-Count",
+            in: "header",
+            required: false,
+            explode: true,
+            schema: {
+              type: "object",
+              properties: { bad: { type: "integer" } },
+              additionalProperties: false,
+            },
+          },
+        ],
+      }),
+    ]);
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/events", headers: { "X-Count": { bad: "x" } } },
+        permission: "full",
+        index: headerIndex,
+        allowedTierCheck: allowAllTier(),
+      }),
+    ).toThrow(/Header validation failed.*X-Count/);
+  });
+
+  it("accepts a missing optional request body after compiling its validator", () => {
+    const optionalBodyIndex = makeIndex([
+      makeOperation("POST", "/api/open/task", {
+        requestBodySchema: { type: "object" },
+        requestBodyRequired: false,
+      }),
+    ]);
+    const result = validateAndPrepareRequest({
+      request: { method: "POST", path: "/api/open/task" },
+      permission: "full",
+      index: optionalBodyIndex,
+      allowedTierCheck: allowAllTier(),
+    });
+    expect(result.body).toBeUndefined();
+  });
+
+  it("normalizes Draft-07 dependencies with schemas and non-string array entries", () => {
+    const index = makeIndex([
+      makeOperation("POST", "/api/open/dependencies", {
+        requestBodySchema: {
+          type: "object",
+          properties: {
+            kind: { type: "string" },
+            value: { type: "integer" },
+            schemaDependency: { type: "boolean" },
+            filteredDependency: { type: "boolean" },
+          },
+          dependencies: {
+            kind: {
+              type: "object",
+              properties: { schemaDependency: { type: "boolean" } },
+              required: ["schemaDependency"],
+            },
+            value: [42, false, "required"],
+            unused: [],
+            both: [42, false, false],
+          },
+        },
+        requestBodyRequired: true,
+      }),
+    ]);
+    const body = {
+      kind: "site",
+      value: 1,
+      required: "ok",
+      schemaDependency: true,
+      filteredDependency: true,
+      both: "present",
+      unused: "ok",
+    };
+    expect(
+      validateAndPrepareRequest({
+        request: { method: "POST", path: "/api/open/dependencies", body },
+        permission: "full",
+        index,
+        allowedTierCheck: allowAllTier(),
+      }).body,
+    ).toEqual(body);
+  });
   const check = allowAllTier();
 
   it("rejects a missing required body", () => {
@@ -580,22 +781,23 @@ describe("AJV validation", () => {
       index,
       allowedTierCheck: check,
     });
-    expect(result.query["page"]).toBe(2);
-    expect(result.query["verbose"]).toBe(true);
+    expect(result.query["page"]).toEqual(["2"]);
+    expect(result.query["verbose"]).toEqual(["true"]);
   });
 
-  it("accepts array query values", () => {
-    const result = validateAndPrepareRequest({
-      request: {
-        method: "GET",
-        path: "/api/open/site/42",
-        query: { "required-q": ["a", "b"], page: [1, 2] },
-      },
-      permission: "full",
-      index,
-      allowedTierCheck: check,
-    });
-    expect(result.query["required-q"]).toEqual(["a", "b"]);
+  it("rejects array query values for scalar declarations", () => {
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "GET",
+          path: "/api/open/site/42",
+          query: { "required-q": ["a", "b"], page: [1, 2] },
+        },
+        permission: "full",
+        index,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(/Query validation failed/);
   });
 
   it("accepts a valid complex body and path param extraction", () => {
@@ -708,7 +910,7 @@ describe("AJV validation", () => {
       index: coerceIndex,
       allowedTierCheck: coerceCheck,
     });
-    expect(boolResult.query["flag"]).toBe(false);
+    expect(boolResult.query["flag"]).toEqual(["false"]);
 
     // "false" string coerces to boolean false.
     const falseString = validateAndPrepareRequest({
@@ -721,7 +923,7 @@ describe("AJV validation", () => {
       index: coerceIndex,
       allowedTierCheck: coerceCheck,
     });
-    expect(falseString.query["flag"]).toBe(false);
+    expect(falseString.query["flag"]).toEqual(["false"]);
 
     // Empty string fails numeric coercion (trimmed length guard).
     expect(() =>
@@ -875,7 +1077,7 @@ describe("AJV validation", () => {
     ).toThrow(/Path parameter validation failed/);
   });
 
-  it("stringifies object query values and unknown keys", () => {
+  it("rejects object query values that do not match their declared schema and unknown keys", () => {
     const looseIndex = makeIndex([
       makeOperation("GET", "/api/open/loose", {
         parameters: [
@@ -891,44 +1093,46 @@ describe("AJV validation", () => {
     ]);
     const check = allowAllTier();
 
-    // Object value against a declared string schema stringifies.
-    const declaredObject = validateAndPrepareRequest({
-      request: {
-        method: "GET",
-        path: "/api/open/loose",
-        query: { declared: { deep: true } },
-      },
-      permission: "full",
-      index: looseIndex,
-      allowedTierCheck: check,
-    });
-    expect(declaredObject.query["declared"]).toBe("[object Object]");
+    // Object value against a declared scalar schema is rejected by Ajv.
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "GET",
+          path: "/api/open/loose",
+          query: { declared: { deep: true } },
+        },
+        permission: "full",
+        index: looseIndex,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(/Query validation failed/);
 
-    // Array value against a declared string schema stringifies to its items.
-    const declaredArray = validateAndPrepareRequest({
-      request: {
-        method: "GET",
-        path: "/api/open/loose",
-        query: { declared: ["a", "b"] },
-      },
-      permission: "full",
-      index: looseIndex,
-      allowedTierCheck: check,
-    });
-    expect(declaredArray.query["declared"]).toEqual(["a", "b"]);
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "GET",
+          path: "/api/open/loose",
+          query: { declared: ["a", "b"] },
+        },
+        permission: "full",
+        index: looseIndex,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(/Query validation failed/);
 
-    // Object value with no declared query params stringifies.
-    const result = validateAndPrepareRequest({
-      request: {
-        method: "GET",
-        path: "/api/open/anything",
-        query: { extra: { deep: true } },
-      },
-      permission: "full",
-      index: looseIndex,
-      allowedTierCheck: check,
-    });
-    expect(result.query["extra"]).toBe("[object Object]");
+    // Operations without any query declaration still reject unknown keys.
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "GET",
+          path: "/api/open/anything",
+          query: { extra: { deep: true } },
+        },
+        permission: "full",
+        index: looseIndex,
+        allowedTierCheck: check,
+      }),
+    ).toThrow(/Unknown query parameter/);
   });
 });
 
@@ -1536,7 +1740,7 @@ describe("OpenAPI schema mutation compatibility", () => {
       index,
       allowedTierCheck: allowFull,
     });
-    expect(ok.query["ceiling"]).toBe(9);
+    expect(ok.query["ceiling"]).toEqual(["9"]);
 
     expect(() =>
       validateAndPrepareRequest({
@@ -1727,8 +1931,8 @@ describe("OpenAPI schema mutation compatibility", () => {
       index,
       allowedTierCheck: allowFull,
     });
-    expect(ok.query["mode"]).toBe(7);
-    expect(ok.query["strict"]).toBe(1.5);
+    expect(ok.query["mode"]).toEqual(["7"]);
+    expect(ok.query["strict"]).toEqual(["1.5"]);
 
     // Booleans must not pass for numeric union types.
     expect(() =>
@@ -1754,7 +1958,7 @@ describe("OpenAPI schema mutation compatibility", () => {
       index,
       allowedTierCheck: allowFull,
     });
-    expect(stringMode.query["mode"]).toBe("auto");
+    expect(stringMode.query["mode"]).toEqual(["auto"]);
   });
 
   it("supports const and OAS 3.1 type unions including null", () => {

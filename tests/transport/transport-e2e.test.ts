@@ -907,10 +907,19 @@ describe("transport HTTP/HTTPS/SSH integration", () => {
       expect(xgz.data).toEqual(JSON.parse(gzipBody));
       expect(xgz.wireBytes).toBeLessThan(xgz.rawBytes);
 
-      // Multi-member gzip streams transparently.
-      const multi = await client.request({ method: "GET", path: "/multi" });
-      // gunzip concatenates both members; JSON.parse sees the first object.
-      expect(String(multi.data)).toBe('{"data":{"member":1}}{"data":{"member":2}}');
+      // Multi-member gzip streams transparently, but the concatenated members
+      // are not one valid JSON document: declared JSON must fail parsing.
+      const multi = await client
+        .request({ method: "GET", path: "/multi" })
+        .catch((error: unknown) => error);
+      expect(multi).toBeInstanceOf(SafeLineHttpError);
+      expect((multi as SafeLineHttpError).code).toBe("PARSE");
+      expect((multi as SafeLineHttpError).retryable).toBe(false);
+      expect((multi as SafeLineHttpError).detail).toMatchObject({
+        dispatch: "dispatched",
+        outcome: "unknown",
+        stage: "parse",
+      });
 
       // Gzipped SafeLine business error raises BUSINESS.
       const bizErr = await client.request({ method: "GET", path: "/biz-gzip" }).catch((e) => e);

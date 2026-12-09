@@ -1,11 +1,17 @@
 import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
 import type {
   HttpMethod,
-  JsonSchema,
   NormalizedOperation,
   OpenApiIndex,
   PermissionLevel,
 } from "../types/contracts.js";
+import {
+  ParameterSerializationError,
+  type PreparedQuery,
+  prepareHeaderParameter,
+  preparePathParameterValidation,
+  prepareQueryParameters,
+} from "./parameter-serialization.js";
 
 export type RequestGuardErrorCode =
   | "INVALID_METHOD"
@@ -15,29 +21,34 @@ export type RequestGuardErrorCode =
   | "FORBIDDEN_HEADER"
   | "OPERATION_NOT_ALLOWED"
   | "PERMISSION_DENIED"
-  | "SCHEMA_VALIDATION_FAILED";
+  | "SCHEMA_VALIDATION_FAILED"
+  | "UNSUPPORTED_SERIALIZATION";
 
 export class RequestGuardError extends Error {
   override readonly name = "RequestGuardError";
   readonly code: RequestGuardErrorCode;
+  readonly method?: HttpMethod;
+  readonly path?: string;
 
-  constructor(code: RequestGuardErrorCode, message: string) {
+  constructor(
+    code: RequestGuardErrorCode,
+    message: string,
+    context?: { readonly method: HttpMethod; readonly path: string },
+  ) {
     super(message);
     this.code = code;
+    if (context !== undefined) {
+      this.method = context.method;
+      this.path = context.path;
+    }
   }
-}
-
-type QueryValue = string | number | boolean | readonly (string | number | boolean)[];
-
-interface ValidatedQuery {
-  readonly [key: string]: QueryValue;
 }
 
 export interface ValidatedRequest {
   readonly method: HttpMethod;
   readonly templatePath: string;
   readonly resolvedPath: string;
-  readonly query: ValidatedQuery;
+  readonly query: PreparedQuery;
   readonly headers: Record<string, string>;
   readonly body: unknown;
   readonly operation: NormalizedOperation;
@@ -59,7 +70,6 @@ export interface ValidateAndPrepareRequestInput {
   readonly request: unknown;
   readonly permission: PermissionLevel;
   readonly index: OpenApiIndex;
-  readonly enforceDeclaredHeaders?: boolean;
   readonly allowedTierCheck: (
     method: HttpMethod,
     templatePath: string,
@@ -124,7 +134,6 @@ interface PathParamValidator {
 
 interface QueryValidator {
   readonly validate: ValidateFunction;
-  readonly known: ReadonlySet<string>;
 }
 
 interface HeaderValidator {
@@ -142,55 +151,80 @@ interface BodyValidator {
  * to dispatch the upstream request.
  */
 export function validateAndPrepareRequest(input: ValidateAndPrepareRequestInput): ValidatedRequest {
-  const raw = parseRawRequest(input.request);
-  const method = parseMethod(raw.method);
-  const concretePath = parsePath(raw.path);
-  const templates = getTemplates(input.index);
-  const match = matchPath(method, concretePath, templates);
-  if (match === undefined) {
-    throw new RequestGuardError(
-      "OPERATION_NOT_ALLOWED",
-      `No operation matches ${method} ${concretePath}`,
-    );
-  }
-  const { operation, params } = match;
+  try {
+    const raw = parseRawRequest(input.request);
+    const method = parseMethod(raw.method);
+    const concretePath = parsePath(raw.path);
+    const templates = getTemplates(input.index);
+    const match = matchPath(method, concretePath, templates);
+    if (match === undefined) {
+      throw new RequestGuardError(
+        "OPERATION_NOT_ALLOWED",
+        `No operation matches ${method} ${concretePath}`,
+      );
+    }
+    const { operation, params } = match;
 
-  const tierResult = input.allowedTierCheck(method, operation.path);
-  if (!tierResult.allowed) {
-    throw new RequestGuardError(
-      "OPERATION_NOT_ALLOWED",
-      `Operation ${operation.operationKey} is not allowed: ${tierResult.reason}`,
-    );
-  }
-  if (tierResult.tier === "full" && input.permission !== "full") {
-    throw new RequestGuardError(
-      "PERMISSION_DENIED",
-      `Operation ${operation.operationKey} requires full permission (readonly instance)`,
-    );
-  }
+    const tierResult = input.allowedTierCheck(method, operation.path);
+    if (!tierResult.allowed) {
+      throw new RequestGuardError(
+        "OPERATION_NOT_ALLOWED",
+        `Operation ${operation.operationKey} is not allowed: ${tierResult.reason}`,
+      );
+    }
+    if (tierResult.tier === "full" && input.permission === "readonly") {
+      throw new RequestGuardError(
+        "PERMISSION_DENIED",
+        `Operation ${operation.operationKey} requires full permission (readonly instance)`,
+      );
+    }
 
-  const headers = parseHeaders(raw.headers);
-  if (input.enforceDeclaredHeaders === true) {
-    validateDeclaredHeaders(headers, operation);
-  }
-  const query = validateQuery(raw.query, operation);
-  const pathParams = validatePathParams(params, operation);
-  const body = validateBody(raw.body, operation);
-  const resolvedPath = interpolatePath(operation.path, pathParams);
+    const headers = parseHeaders(raw.headers);
+    const serializedHeaders = validateDeclaredHeaders(headers, operation);
+    const query = validateQuery(raw.query, operation);
+    const pathParams = validatePathParams(params, operation);
+    const body = validateBody(raw.body, operation);
+    const resolvedPath = interpolatePath(operation.path, pathParams);
 
-  const result: ValidatedRequest = {
-    method,
-    templatePath: operation.path,
-    resolvedPath,
-    query,
-    headers,
-    body,
-    operation,
-  };
-  if (tierResult.redactResponseFields !== undefined) {
-    return { ...result, redactResponseFields: tierResult.redactResponseFields };
+    const result: ValidatedRequest = {
+      method,
+      templatePath: operation.path,
+      resolvedPath,
+      query,
+      headers: serializedHeaders,
+      body,
+      operation,
+    };
+    if (tierResult.redactResponseFields !== undefined) {
+      return { ...result, redactResponseFields: tierResult.redactResponseFields };
+    }
+    return result;
+  } catch (error) {
+    if (!(error instanceof RequestGuardError) || error.path !== undefined) throw error;
+    const context = requestContext(input.request, input.index);
+    throw new RequestGuardError(error.code, error.message, context);
   }
-  return result;
+}
+
+function requestContext(
+  request: unknown,
+  index: OpenApiIndex,
+): { readonly method: HttpMethod; readonly path: string } | undefined {
+  if (typeof request !== "object" || request === null || !("method" in request)) {
+    return undefined;
+  }
+  const method = (request as { readonly method: unknown }).method;
+  if (typeof method !== "string" || !HTTP_METHODS.includes(method)) return undefined;
+  const rawPath = "path" in request ? (request as { readonly path: unknown }).path : undefined;
+  if (typeof rawPath === "string") {
+    const literal = index.byKey.get(`${method} ${rawPath}`);
+    if (literal !== undefined) return { method: literal.method, path: literal.path };
+    const templates = getTemplates(index);
+    const match = matchPath(method as HttpMethod, rawPath, templates);
+    if (match !== undefined) return { method: method as HttpMethod, path: match.operation.path };
+    return { method: method as HttpMethod, path: rawPath.split(/[?#]/, 1)[0] ?? "/" };
+  }
+  return { method: method as HttpMethod, path: "/" };
 }
 
 function parseRawRequest(request: unknown): RawRequest {
@@ -373,11 +407,11 @@ function interpolatePath(templatePath: string, params: ReadonlyMap<string, strin
   });
 }
 
-function parseHeaders(headers: unknown): Record<string, string> {
+function parseHeaders(headers: unknown): Record<string, unknown> {
   if (typeof headers !== "object" || headers === null || Array.isArray(headers)) {
     return {};
   }
-  const result: Record<string, string> = {};
+  const result: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(headers)) {
     if (FORBIDDEN_HEADERS.has(name.toLowerCase())) {
       throw new RequestGuardError("FORBIDDEN_HEADER", `Header "${name}" is forbidden`);
@@ -385,10 +419,7 @@ function parseHeaders(headers: unknown): Record<string, string> {
     if (!HEADER_NAME_PATTERN.test(name)) {
       throw new RequestGuardError("INVALID_HEADER", `Invalid header name "${name}"`);
     }
-    if (typeof value !== "string") {
-      throw new RequestGuardError("INVALID_HEADER", `Header "${name}" must be a string value`);
-    }
-    if (hasControlChar(value)) {
+    if (typeof value === "string" && hasControlChar(value)) {
       throw new RequestGuardError("INVALID_HEADER", `Header "${name}" contains CR, LF, or NUL`);
     }
     result[name] = value;
@@ -396,40 +427,25 @@ function parseHeaders(headers: unknown): Record<string, string> {
   return result;
 }
 
-function validateQuery(rawQuery: unknown, operation: NormalizedOperation): ValidatedQuery {
-  const entries: [string, QueryValue][] = [];
-  if (typeof rawQuery === "object" && rawQuery !== null && !Array.isArray(rawQuery)) {
-    for (const [key, value] of Object.entries(rawQuery)) {
-      entries.push([key, coerceQueryValue(key, value, operation)]);
-    }
-  }
-  const { validate, known } = getQueryValidator(operation);
-  const object: Record<string, QueryValue> = Object.fromEntries(entries);
-  if (known.size > 0) {
-    for (const key of Object.keys(object)) {
-      if (!known.has(key)) {
-        throw new RequestGuardError(
-          "SCHEMA_VALIDATION_FAILED",
-          `Unknown query parameter "${key}" for ${operation.operationKey}`,
-        );
-      }
-    }
-  }
-  if (!validate(object)) {
+function validateQuery(rawQuery: unknown, operation: NormalizedOperation): PreparedQuery {
+  const prepared = guardSerialization(() => prepareQueryParameters(rawQuery, operation), operation);
+  const { validate } = getQueryValidator(operation);
+  if (!validate(prepared.validation)) {
     throw new RequestGuardError(
       "SCHEMA_VALIDATION_FAILED",
       `Query validation failed for ${operation.operationKey}: ${formatErrors(validate)}`,
     );
   }
-  return object;
+  return prepared.wire;
 }
 
 function validateDeclaredHeaders(
-  headers: Record<string, string>,
+  headers: Record<string, unknown>,
   operation: NormalizedOperation,
-): void {
+): Record<string, string> {
   const { validate, known } = getHeaderValidator(operation);
-  const values: Record<string, QueryValue> = {};
+  const values: Record<string, unknown> = {};
+  const serialized: Record<string, string> = {};
   for (const [providedName, value] of Object.entries(headers)) {
     const parameter = known.get(providedName.toLowerCase());
     if (parameter === undefined) {
@@ -438,8 +454,15 @@ function validateDeclaredHeaders(
         `Header "${providedName}" is not declared for ${operation.operationKey}`,
       );
     }
-    const coerced = coerceToSchema(parameter.schema, value);
-    values[parameter.name] = coerced ?? value;
+    const prepared = guardSerialization(() => prepareHeaderParameter(parameter, value), operation);
+    values[parameter.name] = prepared.validation;
+    serialized[providedName] = prepared.value;
+    if (hasControlChar(prepared.value)) {
+      throw new RequestGuardError(
+        "INVALID_HEADER",
+        `Header "${providedName}" contains CR, LF, or NUL`,
+      );
+    }
   }
   if (!validate(values)) {
     throw new RequestGuardError(
@@ -447,6 +470,7 @@ function validateDeclaredHeaders(
       `Header validation failed for ${operation.operationKey}: ${formatErrors(validate)}`,
     );
   }
+  return serialized;
 }
 
 function getHeaderValidator(operation: NormalizedOperation): HeaderValidator {
@@ -468,7 +492,7 @@ function getHeaderValidator(operation: NormalizedOperation): HeaderValidator {
     }
     properties[parameter.name] = normalizeSchemaForAjv(parameter.schema);
   }
-  const validate = ajv.compile<Record<string, QueryValue>>({
+  const validate = ajv.compile<Record<string, unknown>>({
     type: "object",
     properties,
     required,
@@ -479,100 +503,32 @@ function getHeaderValidator(operation: NormalizedOperation): HeaderValidator {
   return validator;
 }
 
-function coerceQueryValue(key: string, value: unknown, operation: NormalizedOperation): QueryValue {
-  if (isQueryScalar(value)) {
-    const schema = findParameterSchema(operation, key);
-    const coerced = schema === undefined ? undefined : coerceToSchema(schema, value);
-    if (coerced !== undefined) {
-      return coerced;
-    }
-    return value;
-  }
-  if (Array.isArray(value) && value.every((item) => isQueryScalar(item))) {
-    return value as readonly (string | number | boolean)[];
-  }
-  return String(value);
-}
-
-function isQueryScalar(value: unknown): value is string | number | boolean {
-  return typeof value === "string" || typeof value === "number" || typeof value === "boolean";
-}
-
-function findParameterSchema(operation: NormalizedOperation, name: string): JsonSchema | undefined {
-  for (const parameter of operation.parameters) {
-    if (parameter.name === name && parameter.in === "query") {
-      return parameter.schema;
-    }
-  }
-  return undefined;
-}
-
-function coerceToSchema(schema: JsonSchema, value: unknown): QueryValue | undefined {
-  const type = isPlainSchemaObject(schema) ? schema["type"] : undefined;
-  const types = Array.isArray(type) ? (type as readonly unknown[]) : [type];
-  if (types.includes("number") || types.includes("integer")) {
-    if (typeof value === "number") {
-      return matchesNumericType(type, value) ? value : undefined;
-    }
-    if (typeof value === "string" && value.trim().length > 0) {
-      const numeric = Number(value);
-      return Number.isFinite(numeric) && matchesNumericType(type, numeric) ? numeric : undefined;
-    }
-    return undefined;
-  }
-  if (types.includes("boolean")) {
-    if (typeof value === "boolean") {
-      return value;
-    }
-    if (value === "true") {
-      return true;
-    }
-    if (value === "false") {
-      return false;
-    }
-  }
-  return undefined;
-}
-
-function matchesNumericType(type: unknown, numeric: number): boolean {
-  if (type === "integer") {
-    return Number.isInteger(numeric);
-  }
-  return Number.isFinite(numeric);
-}
-
 function getQueryValidator(operation: NormalizedOperation): QueryValidator {
   const cached = queryValidatorCache.get(operation);
   if (cached !== undefined) {
     return cached;
   }
   const ajv = createOpenApiAjv();
-  const known = new Set<string>();
   const properties: Record<string, unknown> = {};
   const required: string[] = [];
   for (const parameter of operation.parameters) {
     if (parameter.in !== "query") {
       continue;
     }
-    known.add(parameter.name);
     if (parameter.required) {
       required.push(parameter.name);
     }
     const normalizedParamSchema = normalizeSchemaForAjv(parameter.schema);
-    // Accept either a scalar matching the declared schema or an array of
-    // scalars matching it (repeated query parameters).
-    properties[parameter.name] = {
-      anyOf: [normalizedParamSchema, { type: "array", items: normalizedParamSchema }],
-    };
+    properties[parameter.name] = normalizedParamSchema;
   }
   const schema = {
     type: "object",
     properties,
     required,
-    ...(known.size > 0 ? { additionalProperties: false } : {}),
+    additionalProperties: false,
   };
-  const validate = ajv.compile<ValidatedQuery>(schema);
-  const validator: QueryValidator = { validate, known };
+  const validate = ajv.compile<Record<string, unknown>>(schema);
+  const validator: QueryValidator = { validate };
   queryValidatorCache.set(operation, validator);
   return validator;
 }
@@ -582,10 +538,13 @@ function validatePathParams(
   operation: NormalizedOperation,
 ): ReadonlyMap<string, string> {
   const validator = getPathParamValidator(operation);
-  const object: Record<string, string | number | boolean> = {};
+  const object: Record<string, unknown> = {};
   for (const [key, rawValue] of params.entries()) {
-    const schema = findPathParameterSchema(operation, key);
-    object[key] = schema === undefined ? rawValue : coercePathParam(schema, rawValue);
+    const parameter = findPathParameter(operation, key);
+    object[key] =
+      parameter === undefined
+        ? rawValue
+        : guardSerialization(() => preparePathParameterValidation(parameter, rawValue), operation);
   }
   if (!validator.validate(object)) {
     throw new RequestGuardError(
@@ -596,47 +555,16 @@ function validatePathParams(
   return params;
 }
 
-function findPathParameterSchema(
+function findPathParameter(
   operation: NormalizedOperation,
   name: string,
-): JsonSchema | undefined {
+): NormalizedOperation["parameters"][number] | undefined {
   for (const parameter of operation.parameters) {
     if (parameter.name === name && parameter.in === "path") {
-      return parameter.schema;
+      return parameter;
     }
   }
   return undefined;
-}
-
-function coercePathParam(schema: JsonSchema, rawValue: string): string | number | boolean {
-  const type = isPlainSchemaObject(schema) ? schema["type"] : undefined;
-  const types = Array.isArray(type) ? (type as readonly unknown[]) : [type];
-  if (types.includes("integer") && /^-?\d+$/.test(rawValue)) {
-    const parsed = Number(rawValue);
-    return Number.isSafeInteger(parsed) ? parsed : rawValue;
-  }
-  if (types.includes("number") && rawValue.trim().length > 0) {
-    const parsed = Number(rawValue);
-    return Number.isFinite(parsed) ? parsed : rawValue;
-  }
-  if (types.includes("boolean")) {
-    if (rawValue === "true") {
-      return true;
-    }
-    if (rawValue === "false") {
-      return false;
-    }
-  }
-  // Reference validation siblings are expanded as conjunctions. Use their
-  // types only as coercion hints; Ajv still checks the complete schema.
-  const allOf = isPlainSchemaObject(schema) ? schema["allOf"] : undefined;
-  if (Array.isArray(allOf)) {
-    for (const branch of allOf) {
-      const coerced = coercePathParam(branch as JsonSchema, rawValue);
-      if (typeof coerced !== "string") return coerced;
-    }
-  }
-  return rawValue;
 }
 
 function getPathParamValidator(operation: NormalizedOperation): PathParamValidator {
@@ -999,4 +927,20 @@ function formatErrors(validate: ValidateFunction): string {
     .slice(0, 5)
     .map((error) => `${error.instancePath || "/"} ${error.message ?? "failed"}`)
     .join("; ");
+}
+
+function guardSerialization<T>(action: () => T, operation: NormalizedOperation): T {
+  try {
+    return action();
+  } catch (error) {
+    if (error instanceof ParameterSerializationError) {
+      throw new RequestGuardError(
+        error.kind === "UNSUPPORTED_SERIALIZATION"
+          ? "UNSUPPORTED_SERIALIZATION"
+          : "SCHEMA_VALIDATION_FAILED",
+        `${error.message} (${operation.operationKey})`,
+      );
+    }
+    throw error;
+  }
 }

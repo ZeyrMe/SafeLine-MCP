@@ -47,7 +47,28 @@ export interface NormalizedParameter {
   readonly in: "path" | "query" | "header";
   readonly required: boolean;
   readonly description?: string;
+  readonly deprecated?: boolean;
+  readonly example?: unknown;
+  readonly examples?: Readonly<Record<string, unknown>>;
+  readonly style?: string;
+  readonly explode?: boolean;
+  readonly allowReserved?: boolean;
+  readonly parameterMediaType?: string;
   readonly schema: JsonSchema;
+}
+
+export interface NormalizedMediaType {
+  readonly contentType: string;
+  readonly schema?: JsonSchema;
+  readonly example?: unknown;
+  readonly examples?: Readonly<Record<string, unknown>>;
+}
+
+export interface NormalizedResponse {
+  readonly status: string;
+  readonly description?: string;
+  readonly content: readonly NormalizedMediaType[];
+  readonly headers: Readonly<Record<string, JsonSchema>>;
 }
 
 export interface NormalizedOperation {
@@ -63,7 +84,10 @@ export interface NormalizedOperation {
   readonly requestBodySchema?: JsonSchema;
   readonly requestBodyRequired: boolean;
   readonly contentType?: string;
+  readonly contentTypes?: readonly string[];
   readonly responseSchema?: JsonSchema;
+  readonly requestContent?: readonly NormalizedMediaType[];
+  readonly responses?: readonly NormalizedResponse[];
   readonly tier: "readonly" | "full";
   readonly category: string;
   readonly redactResponseFields?: readonly string[];
@@ -126,7 +150,10 @@ export interface ApiOperation {
   readonly requestBodySchema?: JsonSchema;
   readonly requestBodyRequired: boolean;
   readonly contentType?: string;
+  readonly contentTypes?: readonly string[];
   readonly responseSchema?: JsonSchema;
+  readonly requestContent?: readonly NormalizedMediaType[];
+  readonly responses?: readonly NormalizedResponse[];
 }
 
 export interface SanitizedSchemaDocument {
@@ -188,15 +215,13 @@ export interface SafeLineClient {
   request(input: {
     readonly method: HttpMethod;
     readonly path: string;
-    readonly query?: Record<
-      string,
-      string | number | boolean | readonly (string | number | boolean)[]
-    >;
+    readonly query?: Record<string, readonly string[]>;
     readonly body?: unknown;
     readonly headers?: Record<string, string>;
     readonly signal?: AbortSignal;
     readonly allowRetry?: boolean;
     readonly onResponseBytes?: (deltaBytes: number) => void;
+    readonly onAttempt?: (attempt: number) => void;
   }): Promise<SafeLineHttpResponse>;
   fetchText(
     path: string,

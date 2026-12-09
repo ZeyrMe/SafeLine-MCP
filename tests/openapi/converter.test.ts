@@ -158,18 +158,25 @@ describe("buildOpenApiIndex", () => {
         in: "path",
         required: true,
         description: "Site identifier",
+        style: "simple",
+        explode: false,
         schema: { type: "string" },
       },
       {
         name: "page",
         in: "query",
         required: false,
+        style: "form",
+        explode: false,
+        allowReserved: false,
         schema: { type: "integer" },
       },
       {
         name: "X-Trace",
         in: "header",
         required: false,
+        style: "simple",
+        explode: false,
         schema: { type: "string" },
       },
     ]);
@@ -732,7 +739,16 @@ describe("OpenAPI compatibility features", () => {
       paths: {
         "/weird": {
           get: {
-            parameters: [{ name: "tags", in: "header", type: "array", collectionFormat: "ssv" }],
+            parameters: [
+              { name: "tags", in: "header", type: "array", collectionFormat: "ssv" },
+              {
+                name: "separated",
+                in: "query",
+                type: "array",
+                items: { type: "string" },
+                collectionFormat: "tsv",
+              },
+            ],
             responses: { "200": { description: "ok" } },
           },
         },
@@ -740,8 +756,554 @@ describe("OpenAPI compatibility features", () => {
     };
 
     const index = await buildOpenApiIndex(document, allowAll);
+    const normalized = requireOperation(index, "GET", "/weird");
+    expect(normalized.parameters.find((entry) => entry.name === "separated")).toMatchObject({
+      style: "tabDelimited",
+      explode: false,
+    });
+    expect(normalized.parameters.find((entry) => entry.name === "tags")).toMatchObject({
+      style: "unsupported-collection-ssv",
+    });
     expect(index.operations).toHaveLength(1);
     expect(index.warnings?.some((warning) => warning.includes("collectionFormat:ssv"))).toBe(true);
+  });
+});
+
+describe("OpenAPI parameter and response fidelity", () => {
+  it("maps Swagger 2 collectionFormat from the declaring path or operation only", async () => {
+    const document = {
+      swagger: "2.0",
+      info: { title: "Swagger parameters", version: "1.0.0" },
+      basePath: "/api",
+      parameters: {
+        PageCsv: {
+          name: "page",
+          in: "query",
+          type: "array",
+          items: { type: "string" },
+          collectionFormat: "csv",
+        },
+        PagePipes: {
+          name: "page",
+          in: "query",
+          type: "array",
+          items: { type: "string" },
+          collectionFormat: "pipes",
+        },
+      },
+      paths: {
+        "/items": {
+          parameters: [
+            {
+              name: "shared",
+              in: "query",
+              type: "array",
+              items: { type: "string" },
+              collectionFormat: "ssv",
+            },
+          ],
+          get: {
+            parameters: [
+              { $ref: "#/parameters/PageCsv" },
+              {
+                name: "tags",
+                in: "query",
+                type: "array",
+                items: { type: "string" },
+                collectionFormat: "multi",
+                deprecated: true,
+              },
+              {
+                name: "status",
+                in: "query",
+                type: "string",
+                format: "uuid",
+                default: "open",
+                enum: ["open", "closed"],
+                "x-example": "open",
+              },
+            ],
+            responses: { "200": { description: "ok" } },
+          },
+          post: {
+            parameters: [{ $ref: "#/parameters/PagePipes" }],
+            responses: { "200": { description: "ok" } },
+          },
+        },
+        "/override": {
+          parameters: [
+            {
+              name: "page",
+              in: "query",
+              type: "array",
+              items: { type: "string" },
+              collectionFormat: "csv",
+            },
+          ],
+          get: {
+            parameters: [
+              {
+                name: "page",
+                in: "query",
+                type: "array",
+                items: { type: "string" },
+                collectionFormat: "multi",
+              },
+            ],
+            responses: { "200": { description: "ok" } },
+          },
+          post: {
+            responses: { "200": { description: "ok" } },
+          },
+        },
+      },
+    };
+
+    const index = await buildOpenApiIndex(document, allowAll);
+    const getOperation = requireOperation(index, "GET", "/api/items");
+    const postOperation = requireOperation(index, "POST", "/api/items");
+    const getParameters = new Map(getOperation.parameters.map((entry) => [entry.name, entry]));
+    const postPage = postOperation.parameters.find((entry) => entry.name === "page");
+    const overriddenGet = requireOperation(index, "GET", "/api/override");
+    const inheritedPost = requireOperation(index, "POST", "/api/override");
+
+    expect(getParameters.get("shared")).toMatchObject({
+      style: "spaceDelimited",
+      explode: false,
+      allowReserved: false,
+    });
+    expect(getParameters.get("page")).toMatchObject({ style: "form", explode: false });
+    expect(getParameters.get("tags")).toMatchObject({
+      style: "form",
+      explode: true,
+      deprecated: true,
+    });
+    expect(getParameters.get("status")).toMatchObject({
+      style: "form",
+      explode: false,
+      example: "open",
+      schema: {
+        type: "string",
+        format: "uuid",
+        default: "open",
+        enum: ["open", "closed"],
+      },
+    });
+    expect(postPage).toMatchObject({ style: "pipeDelimited", explode: false });
+    expect(overriddenGet.parameters[0]).toMatchObject({ style: "form", explode: true });
+    expect(inheritedPost.parameters[0]).toMatchObject({ style: "form", explode: false });
+  });
+
+  it("preserves OAS 3 parameter content, metadata, and location defaults", async () => {
+    const document = {
+      openapi: "3.0.3",
+      info: { title: "OAS3 parameters", version: "1.0.0" },
+      paths: {
+        "/search/{id}": {
+          parameters: [
+            {
+              name: "id",
+              in: "path",
+              required: true,
+              schema: {
+                type: "string",
+                format: "uuid",
+                default: "default-id",
+                enum: ["default-id"],
+              },
+            },
+          ],
+          get: {
+            parameters: [
+              {
+                name: "filter",
+                in: "query",
+                required: true,
+                deprecated: true,
+                style: "deepObject",
+                explode: true,
+                allowReserved: true,
+                description: "Filter\u0000Name",
+                example: { name: "demo" },
+                examples: {
+                  sample: {
+                    value: { name: "demo" },
+                    summary: "Demo\u0000filter",
+                  },
+                },
+                schema: { type: "object", default: {} },
+              },
+              {
+                name: "payload",
+                in: "query",
+                content: {
+                  "application/json": {
+                    schema: {
+                      type: "object",
+                      required: ["name"],
+                      properties: { name: { type: "string" } },
+                    },
+                    example: { name: "content-demo" },
+                  },
+                },
+              },
+              {
+                name: "X-Mode",
+                in: "header",
+                schema: { type: "string", enum: ["a", "b"] },
+              },
+              {
+                name: "session",
+                in: "cookie",
+                schema: { type: "string" },
+              },
+              {
+                name: "blocked",
+                in: "query",
+                schema: false,
+              },
+            ],
+            responses: { "200": { description: "ok" } },
+          },
+        },
+      },
+    };
+
+    const index = await buildOpenApiIndex(document, allowAll);
+    const operation = requireOperation(index, "GET", "/search/{id}");
+    const parameters = new Map(operation.parameters.map((entry) => [entry.name, entry]));
+    const payload = parameters.get("payload") as
+      | ((typeof operation.parameters)[number] & {
+          parameterMediaType?: string;
+          contentType?: string;
+        })
+      | undefined;
+
+    expect(parameters.get("id")).toMatchObject({
+      required: true,
+      style: "simple",
+      explode: false,
+      schema: {
+        type: "string",
+        format: "uuid",
+        default: "default-id",
+        enum: ["default-id"],
+      },
+    });
+    expect(parameters.get("filter")).toMatchObject({
+      required: true,
+      deprecated: true,
+      style: "deepObject",
+      explode: true,
+      allowReserved: true,
+      example: { name: "demo" },
+      examples: {
+        sample: {
+          value: { name: "demo" },
+          summary: "Demo\u0000filter",
+        },
+      },
+      schema: { type: "object", default: {} },
+    });
+    expect(payload).toMatchObject({
+      parameterMediaType: "application/json",
+      example: { name: "content-demo" },
+      schema: {
+        type: "object",
+        required: ["name"],
+        properties: { name: { type: "string" } },
+      },
+    });
+    expect(parameters.get("X-Mode")).toMatchObject({
+      style: "simple",
+      explode: false,
+      schema: { type: "string", enum: ["a", "b"] },
+    });
+    expect(parameters.get("blocked")).toMatchObject({ schema: false });
+    expect(parameters.has("session")).toBe(false);
+    expect(
+      index.warnings?.some(
+        (warning) =>
+          warning.includes('Unsupported parameter location "cookie"') &&
+          warning.includes("session"),
+      ),
+    ).toBe(true);
+
+    const sanitized = toSanitizedSchemaDocument("inst", "full", index);
+    const sanitizedParameters = new Map(
+      sanitized.operations[0]?.parameters.map((entry) => [entry.name, entry]),
+    );
+    expect(sanitizedParameters.get("filter")?.description).toBe("FilterName");
+    expect(sanitizedParameters.get("filter")?.examples).toEqual({
+      sample: {
+        value: { name: "demo" },
+        summary: "Demo\u0000filter",
+      },
+    });
+  });
+
+  it("resolves path item refs and lets operation parameters override path parameters", async () => {
+    const document = {
+      openapi: "3.1.0",
+      info: { title: "Refs", version: "1.0.0" },
+      components: {
+        parameters: {
+          IdString: {
+            name: "id",
+            in: "path",
+            required: false,
+            schema: { type: "string" },
+          },
+          IdInteger: {
+            name: "id",
+            in: "path",
+            required: true,
+            description: "Integer id",
+            schema: { type: "integer" },
+          },
+        },
+        headers: {
+          RequestId: { schema: { type: "string", format: "uuid" } },
+        },
+      },
+      paths: {
+        "/template/{id}": {
+          parameters: [{ $ref: "#/components/parameters/IdString" }],
+          get: {
+            responses: {
+              "200": {
+                description: "ok",
+                headers: {
+                  "X-Request-Id": { $ref: "#/components/headers/RequestId" },
+                },
+              },
+            },
+          },
+        },
+        "/copy/{id}": {
+          $ref: "#/paths/~1template~1{id}",
+          get: {
+            summary: "Copied operation",
+            responses: {
+              "200": {
+                description: "copied",
+                headers: {
+                  "X-Request-Id": { $ref: "#/components/headers/RequestId" },
+                },
+              },
+            },
+          },
+        },
+        "/override/{id}": {
+          parameters: [{ $ref: "#/components/parameters/IdString" }],
+          get: {
+            parameters: [{ $ref: "#/components/parameters/IdInteger" }],
+            responses: {
+              "200": {
+                description: "ok",
+                headers: {
+                  "X-Request-Id": { $ref: "#/components/headers/RequestId" },
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+
+    const index = await buildOpenApiIndex(document, allowAll);
+    const copied = requireOperation(index, "GET", "/copy/{id}");
+    const overridden = requireOperation(index, "GET", "/override/{id}");
+
+    expect(copied.summary).toBe("Copied operation");
+    expect(copied.parameters).toHaveLength(1);
+    expect(copied.parameters[0]).toMatchObject({
+      name: "id",
+      in: "path",
+      required: true,
+      style: "simple",
+      explode: false,
+      schema: { type: "string" },
+    });
+    expect(overridden.parameters).toHaveLength(1);
+    expect(overridden.parameters[0]).toMatchObject({
+      name: "id",
+      in: "path",
+      required: true,
+      description: "Integer id",
+      schema: { type: "integer" },
+    });
+    expect(copied.responses?.[0]?.headers["X-Request-Id"]).toEqual({
+      type: "string",
+      format: "uuid",
+    });
+  });
+
+  it("keeps multi-content bodies, response variants, headers, and examples", async () => {
+    const document = {
+      openapi: "3.1.0",
+      info: { title: "Responses", version: "1.0.0" },
+      components: {
+        schemas: {
+          Job: {
+            type: "object",
+            properties: { id: { type: "string" } },
+          },
+        },
+        headers: {
+          RequestId: { schema: { type: "string", format: "uuid" } },
+        },
+      },
+      paths: {
+        "/jobs": {
+          post: {
+            requestBody: {
+              required: true,
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    properties: { name: { type: "string" } },
+                  },
+                  example: { name: "demo" },
+                },
+                "text/plain": { schema: false },
+              },
+            },
+            responses: {
+              "200": {
+                description: "ok\u0000",
+                headers: {
+                  "X-Rate": {
+                    schema: { type: "integer", format: "int32", default: 1 },
+                  },
+                  "X-Blocked": { schema: false },
+                  "X-Request-Id": { $ref: "#/components/headers/RequestId" },
+                },
+                content: {
+                  "application/json": {
+                    schema: {
+                      type: "object",
+                      properties: { id: { type: "string" } },
+                    },
+                    examples: {
+                      sample: {
+                        value: { id: "1" },
+                        summary: "One job",
+                      },
+                    },
+                  },
+                },
+              },
+              "201": {
+                description: "created",
+                content: {
+                  "application/json": {
+                    schema: { $ref: "#/components/schemas/Job" },
+                  },
+                },
+              },
+              "204": {
+                description: "no content",
+                headers: { "X-Empty": { schema: { type: "string" } } },
+              },
+              "206": {
+                description: "partial",
+                content: {
+                  "application/json": {
+                    schema: { type: "array", items: { type: "string" } },
+                  },
+                },
+              },
+              "2XX": {
+                description: "range",
+                content: {
+                  "application/json": { schema: { type: "object" } },
+                },
+              },
+              default: {
+                description: "error",
+                content: {
+                  "application/problem+json": {
+                    schema: {
+                      type: "object",
+                      properties: { message: { type: "string" } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        "/blocked": {
+          post: {
+            requestBody: {
+              required: true,
+              content: { "text/plain": { schema: false } },
+            },
+            responses: { "200": { description: "ok" } },
+          },
+        },
+      },
+    };
+
+    const index = await buildOpenApiIndex(document, allowAll);
+    const operation = requireOperation(index, "POST", "/jobs");
+    const blocked = requireOperation(index, "POST", "/blocked");
+    const responses = new Map(operation.responses?.map((entry) => [entry.status, entry]));
+    const okResponse = responses.get("200");
+    const noContent = responses.get("204");
+    const created = responses.get("201");
+
+    expect(operation.responseSchema).toMatchObject({
+      properties: { id: { type: "string" } },
+    });
+    expect(operation.contentType).toBe("application/json");
+    expect(operation.requestBodySchema).toMatchObject({
+      properties: { name: { type: "string" } },
+    });
+    expect(operation.requestContent).toEqual([
+      {
+        contentType: "application/json",
+        schema: {
+          type: "object",
+          properties: { name: { type: "string" } },
+        },
+        example: { name: "demo" },
+      },
+      { contentType: "text/plain", schema: false },
+    ]);
+    expect(blocked.requestBodySchema).toBe(false);
+    expect(blocked.requestContent).toEqual([{ contentType: "text/plain", schema: false }]);
+
+    expect([...responses.keys()]).toEqual(["200", "201", "204", "206", "2XX", "default"]);
+    expect(okResponse?.headers).toMatchObject({
+      "X-Rate": { type: "integer", format: "int32", default: 1 },
+      "X-Blocked": false,
+      "X-Request-Id": { type: "string", format: "uuid" },
+    });
+    expect(okResponse?.content[0]).toMatchObject({
+      contentType: "application/json",
+      examples: {
+        sample: { value: { id: "1" }, summary: "One job" },
+      },
+    });
+    expect(created?.content[0]?.schema).toMatchObject({
+      properties: { id: { type: "string" } },
+    });
+    expect(noContent?.content).toEqual([]);
+    expect(noContent?.headers).toMatchObject({ "X-Empty": { type: "string" } });
+
+    const sanitized = toSanitizedSchemaDocument("inst", "full", index);
+    const sanitizedOperation = sanitized.operations.find((entry) => entry.path === "/jobs");
+    expect(sanitizedOperation?.responses?.[0]?.description).toBe("ok");
+
+    const catalog = toApiCatalog("inst", "full", index);
+    const catalogEntry = catalog.operations.find((entry) => entry.path === "/jobs");
+    expect(catalogEntry).not.toHaveProperty("responses");
+    expect(catalogEntry).not.toHaveProperty("requestContent");
+    expect(catalogEntry).not.toHaveProperty("requestBodySchema");
+    expect(catalogEntry).not.toHaveProperty("responseSchema");
   });
 });
 
