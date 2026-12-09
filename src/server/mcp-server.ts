@@ -30,8 +30,9 @@ function buildServerInstructions(manager: InstanceManager): string {
     "SafeLine MCP (Unofficial) exposes three tools: instances, search, and execute.",
     instanceRule,
     "1. Call instances() to inspect instance health, permission level (readonly or full), and available operation counts.",
-    "2. Call search({ instance?, code, truncate? }) with an async JS function body calling `await safeline.schema()` (no network access) to locate authorized endpoints and schemas.",
-    "3. Call execute({ instance?, code, truncate? }) with an async JS function body calling `await safeline.request({ method, path, query?, body?, headers? })` to run queries or (when permission is full) audited mutations.",
+    "2. Call search({ instance?, code, truncate? }) with an async JS function body (no network access): start with `await safeline.catalog(filter?)` to locate endpoints, then `await safeline.operation(method, path)` to inspect exact parameter/request/response schemas (or `await safeline.schema()` for full schema).",
+    "3. Call execute({ instance?, code, truncate? }) with an async JS function body calling `await safeline.request({ method, path, query?, body?, headers? })`. Prefer native API query filters/pagination declared in the schema, project/aggregate in JS, and return only needed fields.",
+    "4. If output is truncated (`truncated: true`), inspect `truncationInfo.cuts` and narrow queries or project fewer fields. On validation/API errors, adjust arguments using the sanitized error and `safeline.operation()` schema.",
     "Readonly instances allow only audited non-mutating operations; auth/token/user/TOTP/license/private-key endpoints are denied in all modes.",
   ].join("\n");
 }
@@ -44,7 +45,7 @@ function buildToolErrorResult(instanceName: string | undefined, message: string)
   };
   return {
     isError: true,
-    content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
+    content: [{ type: "text" as const, text: JSON.stringify(payload) }],
     structuredContent: payload,
   };
 }
@@ -85,7 +86,7 @@ export function createSafeLineMcpServer(
       const statuses = manager.getStatuses();
       const structured = { instances: statuses };
       return {
-        content: [{ type: "text", text: JSON.stringify(structured, null, 2) }],
+        content: [{ type: "text", text: JSON.stringify(structured) }],
         structuredContent: structured,
       };
     },
@@ -97,9 +98,10 @@ export function createSafeLineMcpServer(
     {
       title: "Search SafeLine API Schema",
       description: [
-        "Run JavaScript (async function body with top-level await and return) inside an isolated QuickJS WASM sandbox with NO network access to inspect and filter the authorized SafeLine OpenAPI schema via `await safeline.schema()`.",
-        "Example: `const s = await safeline.schema(); return s.operations.filter(o => o.path.includes('/site')).map(o => ({ method: o.method, path: o.path, summary: o.summary }));`",
-        "Limits: 64 KiB code, 60s timeout, 64 MiB heap, structured truncation at ~24,000 chars (set truncate: false for up to 120,000 chars).",
+        "Run JavaScript (async function body with top-level await and return) inside an isolated QuickJS WASM sandbox with NO network access to discover endpoints and inspect authorized SafeLine OpenAPI schemas.",
+        "Prefer `await safeline.catalog(filter?)` for lightweight discovery, then `await safeline.operation(method, path)` for exact parameters/body/response schemas (or `await safeline.schema()` for the full schema document).",
+        "Example: `const cat = await safeline.catalog({ query: 'site' }); const op = await safeline.operation('GET', '/api/open/site'); return { matches: cat.operations, parameters: op?.parameters };`",
+        "Limits: 64 KiB code, 60s timeout, 64 MiB heap, structured truncation at 24,000 chars / 65,536 bytes (set truncate: false for up to 120,000 chars / 262,144 bytes).",
         "",
         searchDeclarations,
       ].join("\n"),
@@ -117,7 +119,7 @@ export function createSafeLineMcpServer(
         truncate: z
           .boolean()
           .optional()
-          .describe("Whether to apply structured ~24k-char output truncation (default true)."),
+          .describe("Whether to apply default structured output limits (default true)."),
       },
       annotations: {
         readOnlyHint: true,
@@ -128,13 +130,12 @@ export function createSafeLineMcpServer(
     },
     async (args, extra) => {
       try {
-        const { instanceName, schemaDocument } = await manager.getSchemaDocument(
-          args.instance,
-          extra.signal,
-        );
+        const searchContext = await manager.getSearchContext(args.instance, extra.signal);
         const result = await runSearchSandbox({
-          instanceName,
-          schemaDocument,
+          instanceName: searchContext.instanceName,
+          schemaDocument: searchContext.schemaDocument,
+          catalog: searchContext.catalog,
+          operation: searchContext.operation,
           code: args.code,
           ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
           ...(extra.signal === undefined ? {} : { signal: extra.signal }),
@@ -159,9 +160,10 @@ export function createSafeLineMcpServer(
       title: "Execute SafeLine API Script",
       description: [
         "Run JavaScript (async function body with top-level await and return) inside an isolated QuickJS WASM sandbox to query or manage a SafeLine WAF instance via `await safeline.request({ method, path, query?, body?, headers? })`.",
-        "Paths must be canonical SafeLine API paths (e.g. `/api/open/events`), not arbitrary URLs. Readonly instances allow only audited readonly endpoints; full instances also allow audited write endpoints.",
-        "Example: `const res = await safeline.request({ method: 'GET', path: '/api/open/events', query: { page: 1, page_size: 20 } }); return res.data;`",
-        "Limits: 64 KiB code, 60s timeout, 64 MiB heap, max 50 API requests and 4 concurrent requests per call, structured truncation at ~24,000 chars.",
+        "Paths must be canonical SafeLine API paths verified via `search`, not arbitrary URLs. `safeline.request()` returns `{ data }` (HTTP >= 300 and SafeLine `{ err }` business errors throw). Readonly instances allow only audited readonly endpoints; full instances also allow audited write endpoints.",
+        "Best practice: use native API filters/pagination declared in the operation schema, project/aggregate in JS to return only needed fields, and inspect `truncationInfo.cuts` if `truncated: true`.",
+        "Example: `const res = await safeline.request({ method: 'GET', path: '/api/open/events', query: { page: 1, page_size: 20 } }); const items = res.data?.data?.data ?? []; return { total: res.data?.data?.total, count: items.length };`",
+        "Limits: 64 KiB code, 60s timeout, 64 MiB heap, max 50 API requests, 4 concurrent requests, 16 MiB cumulative decompressed response budget, structured truncation at 24,000 chars / 65,536 bytes.",
         "",
         executeDeclarations,
       ].join("\n"),
@@ -200,8 +202,8 @@ export function createSafeLineMcpServer(
         const result = await runExecuteSandbox({
           instanceName: resolvedInstance,
           code: args.code,
-          executeRequest: (request, signal) =>
-            manager.executeRequest(resolvedInstance, request, signal),
+          executeRequest: (request, signal, onResponseBytes) =>
+            manager.executeRequest(resolvedInstance, request, signal, onResponseBytes),
           ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
           ...(extra.signal === undefined ? {} : { signal: extra.signal }),
           ...(options.workerPool === undefined ? {} : { workerPool: options.workerPool }),

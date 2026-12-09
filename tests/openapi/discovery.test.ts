@@ -133,6 +133,71 @@ describe("discoverSwaggerDocument", () => {
     expect(result.sourcePath).toBe("/swagger/v1.json");
   });
 
+  it("skips non-spec url: candidates and tries later ones in order", async () => {
+    const calls: string[] = [];
+    const client = createClient(
+      {
+        "/swagger/index.html": [
+          "<script>",
+          "SwaggerUIBundle({",
+          "  urls: [",
+          '    { url: "./index.html", name: "html" },',
+          '    { url: "./real.json", name: "real" }',
+          "  ]",
+          "});",
+          "</script>",
+        ].join("\n"),
+        "/swagger/index.html.json": "{ nope }",
+        "/swagger/real.json": JSON.stringify(SWAGGER_DOCUMENT),
+      },
+      calls,
+    );
+
+    const result = await discoverSwaggerDocument(client, ORIGIN);
+
+    expect(result.sourcePath).toBe("/swagger/real.json");
+  });
+
+  it("tries /openapi.json when every Swagger UI path fails", async () => {
+    const calls: string[] = [];
+    const client = createClient(
+      {
+        "/swagger/index.html": [
+          "<script>",
+          'SwaggerUIBundle({ url: "./broken.json" });',
+          "</script>",
+        ].join("\n"),
+        "/openapi.json": JSON.stringify(SWAGGER_DOCUMENT),
+      },
+      calls,
+    );
+
+    const result = await discoverSwaggerDocument(client, ORIGIN);
+
+    expect(result.sourcePath).toBe("/openapi.json");
+    expect(calls).toContain("/openapi.json");
+  });
+
+  it("tries /v3/api-docs when /openapi.json is also unusable", async () => {
+    const calls: string[] = [];
+    const client = createClient(
+      {
+        "/v3/api-docs": JSON.stringify(SWAGGER_DOCUMENT),
+      },
+      calls,
+    );
+
+    const result = await discoverSwaggerDocument(client, ORIGIN);
+
+    expect(result.sourcePath).toBe("/v3/api-docs");
+    expect(calls).toEqual([
+      "/swagger/doc.json",
+      "/swagger/index.html",
+      "/openapi.json",
+      "/v3/api-docs",
+    ]);
+  });
+
   it("never fetches cross-origin Swagger UI URLs", async () => {
     const calls: string[] = [];
     const html = [

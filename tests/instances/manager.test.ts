@@ -318,4 +318,116 @@ describe("InstanceManager", () => {
     expect(serialized).toContain("[REDACTED]");
     await manager.close();
   });
+
+  it("derives catalog, operation, schemaDocument, and stderr warnings from one authoritative index", async () => {
+    const partialSwagger = JSON.stringify({
+      swagger: "2.0",
+      info: { title: "SafeLine", version: "9.4.7" },
+      basePath: "/api",
+      paths: {
+        "/open/events": {
+          get: { summary: "List events", responses: { 200: { description: "OK" } } },
+        },
+        "/open/site": {
+          get: {
+            summary: "Broken operation skipped in isolation",
+            responses: { 200: { description: "OK", schema: { $ref: "#/definitions/Missing" } } },
+          },
+          post: {
+            summary: "Create site",
+            responses: { 200: { description: "OK" } },
+          },
+        },
+      },
+    });
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const roManager = new InstanceManager([makeConfig({ name: "ro", permission: "readonly" })], {
+      clientFactory: () => ({
+        async fetchText(path) {
+          if (path === "/swagger/doc.json") {
+            return { status: 200, contentType: "application/json", text: partialSwagger };
+          }
+          return { status: 404, contentType: "text/plain", text: "" };
+        },
+        async request() {
+          return {
+            status: 200,
+            headers: {},
+            data: { ok: true },
+            wireBytes: 24,
+            rawBytes: 64,
+            contentType: "application/json",
+          };
+        },
+        async close() {},
+      }),
+    });
+
+    try {
+      await roManager.initializeAll();
+      expect(roManager.getStatuses()[0]?.availableOperations).toBe(1);
+      expect(stderrSpy).toHaveBeenCalledWith(
+        expect.stringContaining("Skipped operation GET /api/open/site"),
+      );
+
+      const context = await roManager.getSearchContext("ro");
+      expect(context.catalog().totalOperations).toBe(1);
+      expect(context.catalog().operations.map((o) => `${o.method} ${o.path}`)).toEqual([
+        "GET /api/open/events",
+      ]);
+      expect(context.operation("GET", "/api/open/events")?.path).toBe("/api/open/events");
+      expect(context.operation("POST", "/api/open/site")).toBeNull();
+
+      const execRes = await roManager.executeRequest("ro", {
+        method: "GET",
+        path: "/api/open/events",
+      });
+      expect(execRes.wireBytes).toBe(24);
+      expect(execRes.rawBytes).toBe(64);
+    } finally {
+      stderrSpy.mockRestore();
+      await roManager.close();
+    }
+  });
+
+  it("redacts credential patterns in Swagger x-s2o warnings emitted to stderr", async () => {
+    const noisySwagger = JSON.stringify({
+      swagger: "2.0",
+      info: { title: "SafeLine", version: "9.4.7" },
+      basePath: "/api",
+      "x-s2o-warning-test": "failed near password=super_secret_pw api_key=key_live_123",
+      paths: {
+        "/open/events": {
+          get: { summary: "List events", responses: { 200: { description: "OK" } } },
+        },
+      },
+    });
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const manager = new InstanceManager([makeConfig({ name: "ro", permission: "readonly" })], {
+      clientFactory: () => ({
+        async fetchText(path) {
+          if (path === "/swagger/doc.json") {
+            return { status: 200, contentType: "application/json", text: noisySwagger };
+          }
+          return { status: 404, contentType: "text/plain", text: "" };
+        },
+        async request() {
+          throw new Error("unused");
+        },
+        async close() {},
+      }),
+    });
+
+    try {
+      await manager.initializeAll();
+      const stderrText = stderrSpy.mock.calls.map((c) => String(c[0])).join("");
+      expect(stderrText).toContain("password=[REDACTED]");
+      expect(stderrText).toContain("api_key=[REDACTED]");
+      expect(stderrText).not.toContain("super_secret_pw");
+      expect(stderrText).not.toContain("key_live_123");
+    } finally {
+      stderrSpy.mockRestore();
+      await manager.close();
+    }
+  });
 });

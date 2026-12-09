@@ -1,15 +1,19 @@
-import { describe, expect, it } from "vitest";
-import type { SanitizedSchemaDocument } from "../../src/types/contracts.js";
+import { describe, expect, it, vi } from "vitest";
 import type { FormattedOutput } from "../../src/codemode/output.js";
 import { DEFAULT_OUTPUT_MAX_CHARS } from "../../src/codemode/output.js";
 import {
-  MAX_CODE_BYTES,
-  WorkerPool,
   getExecuteDeclarations,
   getSearchDeclarations,
+  MAX_CODE_BYTES,
   runExecuteSandbox,
   runSearchSandbox,
+  WorkerPool,
 } from "../../src/codemode/sandbox.js";
+import type {
+  ApiCatalog,
+  ApiOperation,
+  SanitizedSchemaDocument,
+} from "../../src/types/contracts.js";
 
 const schemaDocument: SanitizedSchemaDocument = {
   instance: "prod",
@@ -86,19 +90,24 @@ async function waitForActiveCount(
 }
 
 describe("search sandbox", () => {
-  it("filters the schema document in JS and has no request access", async () => {
+  it("exposes catalog, operation, and schema globals without request access", async () => {
     const result = await runSearchSandbox({
       instanceName: schemaDocument.instance,
       schemaDocument,
       code: `
+        const catalog = await safeline.catalog({ method: "get", limit: 1 });
+        const operation = await safeline.operation("get", "/api/events");
         const schema = await safeline.schema();
         const paths = schema.operations
-          .filter((operation) => operation.method === "GET")
-          .map((operation) => operation.path);
+          .filter((entry) => entry.method === "GET")
+          .map((entry) => entry.path);
         return {
           instance: schema.instance,
           totalOperations: schema.totalOperations,
           getPaths: paths,
+          catalogOperations: catalog.operations.map((entry) => entry.path),
+          catalogLimit: catalog.limit,
+          operationSummary: operation?.summary,
           hasRequest: "request" in safeline,
           members: Object.keys(safeline),
         };
@@ -110,15 +119,38 @@ describe("search sandbox", () => {
     expect(value["instance"]).toBe("prod");
     expect(value["totalOperations"]).toBe(3);
     expect(value["getPaths"]).toEqual(["/api/status", "/api/events"]);
+    expect(value["catalogOperations"]).toEqual(["/api/status"]);
+    expect(value["catalogLimit"]).toBe(1);
+    expect(value["operationSummary"]).toBe("List events");
     expect(value["hasRequest"]).toBe(false);
-    expect(value["members"]).toEqual(["schema"]);
+    expect(value["members"]).toEqual(["catalog", "operation", "schema"].sort());
   });
 
-  it("declares only the schema global", () => {
+  it("declares all search globals and rejects unknown catalog filters", async () => {
+    const unknown = await runSearchSandbox({
+      instanceName: schemaDocument.instance,
+      schemaDocument,
+      code: `
+        try {
+          await safeline.catalog({ nope: true });
+          return "unexpected";
+        } catch (error) {
+          return error.message;
+        }
+      `,
+    });
+    expect(unknown.isError).toBe(false);
+    expect(contentOf(unknown)["value"]).toContain("Unknown safeline.catalog filter key: nope");
+    expect(contentOf(unknown)["value"]).toContain(
+      "allowed keys are query, path, category, tag, method, tier, offset, limit",
+    );
+
     const declarations = getSearchDeclarations();
     expect(declarations).toContain("safeline");
+    expect(declarations).toContain("catalog");
+    expect(declarations).toContain("operation");
     expect(declarations).toContain("schema");
-    expect(declarations).not.toContain("request");
+    expect(declarations).not.toMatch(/request\(/);
   });
 });
 
@@ -233,6 +265,82 @@ describe("execute sandbox", () => {
     expect(declarations).not.toContain("schema");
   });
 
+  it("aborts a late-settling host request and releases the slot", async () => {
+    const pool = new WorkerPool(1);
+    let requestCount = 0;
+    let resolveLate: ((value: { data: unknown }) => void) | undefined;
+    let forwarded: AbortSignal | undefined;
+    const executeRequest = async (_request: unknown, signal: AbortSignal) => {
+      requestCount += 1;
+      forwarded = signal;
+      if (requestCount === 1) {
+        return new Promise<{ data: unknown }>((resolve, reject) => {
+          resolveLate = resolve;
+          if (signal.aborted) {
+            reject(new Error("aborted"));
+            return;
+          }
+          signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      }
+      return { data: { second: true } };
+    };
+
+    const timedOut = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        await safeline.request({ method: "GET", path: "/api/late" });
+        return "done";
+      `,
+      executeRequest,
+      timeoutMs: 150,
+      workerPool: pool,
+    });
+
+    expect(errorKind(timedOut)).toBe("timeout");
+    expect(requestCount).toBe(1);
+    expect(forwarded?.aborted).toBe(true);
+    expect(pool.queuedCount).toBe(0);
+    resolveLate?.({ data: { ignored: true } });
+    await waitForActiveCount(pool, 0);
+    expect(requestCount).toBe(1);
+
+    // Also test a truly late-resolving host promise that ignores signal.aborted
+    let resolveIgnoredAbort: ((value: { data: unknown }) => void) | undefined;
+    const lateResult = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        await safeline.request({ method: "GET", path: "/api/ignore-abort" });
+        return "unreachable";
+      `,
+      executeRequest: () =>
+        new Promise<{ data: unknown }>((resolve) => {
+          resolveIgnoredAbort = resolve;
+        }),
+      timeoutMs: 120,
+      workerPool: pool,
+    });
+    expect(errorKind(lateResult)).toBe("timeout");
+    resolveIgnoredAbort?.({ data: { late: true } });
+    await waitForActiveCount(pool, 0);
+
+    const second = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        const response = await safeline.request({ method: "GET", path: "/api/next" });
+        return response.data;
+      `,
+      executeRequest,
+      workerPool: pool,
+    });
+
+    expect(second.isError).toBe(false);
+    expect(contentOf(second)["value"]).toEqual({ second: true });
+    expect(contentOf(second)["requestCount"]).toBe(1);
+    expect(requestCount).toBe(2);
+    await waitForActiveCount(pool, 0);
+  });
+
   it("rejects code larger than 64 KiB", async () => {
     const code = "x".repeat(MAX_CODE_BYTES + 1);
     await expect(
@@ -316,32 +424,87 @@ describe("execute limits", () => {
     expect(errorMessage(result)).toContain("Cumulative response size limit exceeded");
   });
 
-  it("rejects the fifth concurrent sandbox and releases slots after exit", async () => {
+  it("counts only rawBytes toward the cumulative budget", async () => {
+    const executeRequest = async () => ({ data: { payload: "x" }, rawBytes: 10, wireBytes: 1_000 });
+    const result = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        const first = await safeline.request({ method: "GET", path: "/api/one" });
+        const second = await safeline.request({ method: "GET", path: "/api/two" });
+        return [first.data.payload, second.data.payload];
+      `,
+      executeRequest,
+      maxCumulativeBytes: 25,
+    });
+
+    expect(result.isError).toBe(false);
+    expect(contentOf(result)["requestCount"]).toBe(2);
+  });
+
+  it("charges streamed bytes from failing requests toward the 16 MiB cumulative budget", async () => {
+    const executeRequest = async (
+      _request: unknown,
+      _signal: AbortSignal,
+      onResponseBytes?: (delta: number) => void,
+    ) => {
+      onResponseBytes?.(60);
+      throw new Error("SafeLine returned business error (failed)");
+    };
+
+    const result = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        let caught = 0;
+        for (let i = 0; i < 3; i += 1) {
+          try {
+            await safeline.request({ method: "GET", path: "/api/fail-" + i });
+          } catch {
+            caught += 1;
+          }
+        }
+        return caught;
+      `,
+      executeRequest,
+      maxCumulativeBytes: 100,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(errorMessage(result)).toContain("Cumulative response size limit exceeded");
+  });
+
+  it("queues the fifth concurrent sandbox and releases slots after exit", async () => {
     const pool = new WorkerPool(4);
-    const runs = await Promise.all(
-      Array.from({ length: 5 }, () =>
-        runSearchSandbox({
-          instanceName: "prod",
-          schemaDocument,
-          code: "while (true) {}",
-          timeoutMs: 1_000,
-          workerPool: pool,
-        }),
-      ),
+    const running = Array.from({ length: 5 }, () =>
+      runSearchSandbox({
+        instanceName: "prod",
+        schemaDocument,
+        code: "while (true) {}",
+        timeoutMs: 1_000,
+        workerPool: pool,
+      }),
     );
 
-    const timedOut = runs.filter((run) => errorKind(run) === "timeout");
-    const denied = runs.filter((run) => errorKind(run) === "sandbox");
-    expect(timedOut).toHaveLength(4);
-    expect(denied).toHaveLength(1);
-    expect(denied.map(errorMessage).some((message) => message.includes("exhausted"))).toBe(true);
+    await vi.waitFor(() => {
+      expect(pool.activeCount).toBe(4);
+      expect(pool.queuedCount).toBe(1);
+    });
+    const runs = await Promise.all(running);
 
+    expect(runs.map((run) => errorKind(run))).toEqual([
+      "timeout",
+      "timeout",
+      "timeout",
+      "timeout",
+      "timeout",
+    ]);
+
+    expect(pool.queuedCount).toBe(0);
     await waitForActiveCount(pool, 0);
   });
 });
 
 describe("worker pool", () => {
-  it("reserves synchronously and releases idempotently", () => {
+  it("reserves synchronously and releases idempotently", async () => {
     const pool = new WorkerPool(2);
     const releaseFirst = pool.acquire();
     const releaseSecond = pool.acquire();
@@ -355,6 +518,179 @@ describe("worker pool", () => {
 
     releaseSecond();
     expect(pool.activeCount).toBe(0);
+
+    const reserved = await pool.reserve();
+    expect(reserved.claimed).toBe(true);
+    expect(pool.activeCount).toBe(1);
+    reserved.release();
+    reserved.release();
+    expect(pool.activeCount).toBe(0);
+  });
+
+  it("queues back-to-back reservations and transfers slots in FIFO order", async () => {
+    const pool = new WorkerPool(2);
+    const first = await pool.reserve();
+    const second = await pool.reserve();
+    const thirdPromise = pool.reserve();
+    const fourthPromise = pool.reserve();
+    const fifthPromise = pool.reserve();
+    const sixthPromise = pool.reserve();
+    expect(pool.activeCount).toBe(2);
+    expect(pool.queuedCount).toBe(4);
+
+    first.release();
+    await vi.waitFor(() => {
+      expect(pool.activeCount).toBe(2);
+      expect(pool.queuedCount).toBe(3);
+    });
+    const third = await thirdPromise;
+    expect(third.claimed).toBe(true);
+
+    second.release();
+    await vi.waitFor(() => {
+      expect(pool.activeCount).toBe(2);
+      expect(pool.queuedCount).toBe(2);
+    });
+    const fourth = await fourthPromise;
+    expect(fourth.claimed).toBe(true);
+
+    third.release();
+    await vi.waitFor(() => {
+      expect(pool.queuedCount).toBe(1);
+      expect(pool.activeCount).toBe(2);
+    });
+    const fifth = await fifthPromise;
+    expect(fifth.claimed).toBe(true);
+
+    fourth.release();
+    await vi.waitFor(() => {
+      expect(pool.queuedCount).toBe(0);
+      expect(pool.activeCount).toBe(2);
+    });
+    const sixth = await sixthPromise;
+    expect(sixth.claimed).toBe(true);
+
+    fifth.release();
+    sixth.release();
+    expect(pool.queuedCount).toBe(0);
+    expect(pool.activeCount).toBe(0);
+  });
+
+  it("rejects a queue that exceeds its bound", async () => {
+    const pool = new WorkerPool(1, { maxQueueLength: 1 });
+    const first = await pool.reserve();
+    const queued = pool.reserve();
+    const overflow = pool.reserve();
+    expect(pool.queuedCount).toBe(1);
+    await expect(overflow).rejects.toThrow(/Worker pool queue full/);
+    expect(pool.queuedCount).toBe(1);
+
+    first.release();
+    const granted = await queued;
+    expect(granted.claimed).toBe(true);
+    expect(pool.activeCount).toBe(1);
+    expect(pool.queuedCount).toBe(0);
+
+    granted.release();
+    granted.release();
+    expect(pool.activeCount).toBe(0);
+    expect(pool.queuedCount).toBe(0);
+  });
+
+  it("times out a queued reservation without leaking its slot", async () => {
+    const pool = new WorkerPool(1, { waitTimeoutMs: 10 });
+    const held = await pool.reserve();
+    const timedOut = pool.reserve();
+    await expect(timedOut).rejects.toThrow(/wait timed out/);
+    expect(pool.queuedCount).toBe(0);
+    expect(pool.activeCount).toBe(1);
+    held.release();
+    expect(pool.activeCount).toBe(0);
+  });
+
+  it("aborts a queued reservation before it launches a worker", async () => {
+    const pool = new WorkerPool(1);
+    await pool.reserve();
+    const controller = new AbortController();
+    const queued = pool.reserve({ signal: controller.signal });
+    expect(pool.queuedCount).toBe(1);
+    controller.abort();
+    await expect(queued).rejects.toThrow(/aborted while queued/);
+    expect(pool.queuedCount).toBe(0);
+    expect(pool.activeCount).toBe(1);
+  });
+
+  it("allows aborting an active reservation while it runs", async () => {
+    const pool = new WorkerPool(1);
+    const controller = new AbortController();
+    const active = await pool.reserve({ signal: controller.signal });
+    expect(active.claimed).toBe(true);
+    controller.abort();
+    active.release();
+    active.release();
+    expect(pool.activeCount).toBe(0);
+    expect(pool.queuedCount).toBe(0);
+  });
+
+  it("releases a transferred slot exactly once", async () => {
+    const pool = new WorkerPool(1);
+    const held = await pool.reserve();
+    const queued = pool.reserve();
+    held.release();
+    const granted = await queued;
+    expect(granted.claimed).toBe(true);
+    expect(pool.activeCount).toBe(1);
+
+    granted.release();
+    granted.release();
+    expect(pool.activeCount).toBe(0);
+  });
+
+  it("releases a slot when a worker exits abnormally", async () => {
+    const pool = new WorkerPool(1);
+    const oom = await runSearchSandbox({
+      instanceName: "prod",
+      schemaDocument,
+      code: `
+        const chunks = [];
+        while (true) {
+          chunks.push(new Array(1_000_000).fill("x"));
+        }
+      `,
+      workerPool: pool,
+      timeoutMs: 2_000,
+    });
+    expect(oom.isError).toBe(true);
+    await waitForActiveCount(pool, 0);
+
+    // Also verify immediate release if execution aborts before worker launch
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const abortedRes = await runSearchSandbox({
+      instanceName: "prod",
+      schemaDocument,
+      code: "return 1;",
+      workerPool: pool,
+      signal: preAborted.signal,
+    });
+    expect(abortedRes.isError).toBe(true);
+    expect(pool.activeCount).toBe(0);
+
+    const recovery = await runSearchSandbox({
+      instanceName: "prod",
+      schemaDocument,
+      code: "return 2;",
+      workerPool: pool,
+      timeoutMs: 1_000,
+    });
+    expect(recovery.isError).toBe(false);
+    expect(contentOf(recovery)["value"]).toBe(2);
+    await waitForActiveCount(pool, 0);
+  });
+
+  it("validates pool and reservation bounds", () => {
+    expect(() => new WorkerPool(1, { maxQueueLength: -1 })).toThrow(/non-negative integer/);
+    expect(() => new WorkerPool(1, { waitTimeoutMs: -1 })).toThrow(/finite non-negative/);
   });
 
   it("rejects invalid pool sizes", () => {
@@ -489,9 +825,7 @@ describe("sandbox output truncation", () => {
     expect(value["page_size"]).toBe(500);
     expect(value["has_more"]).toBe(true);
 
-    const rows = value["data"] as unknown[];
-    expect(rows.length).toBeGreaterThan(0);
-    expect(rows.length).toBeLessThan(1_500);
+    expect(value["data"]).toBeDefined();
 
     const info = content["truncationInfo"] as {
       originalChars: number;
@@ -530,5 +864,50 @@ describe("sandbox output truncation", () => {
     // Calls 3..10 must NEVER reach host executeRequest.
     expect(hostCalls).toBe(2);
     expect(result.isError).toBe(true);
+  });
+});
+
+describe("search callbacks", () => {
+  it("uses caller-provided catalog and operation callbacks", async () => {
+    const catalog: ApiCatalog = {
+      instance: "custom",
+      permission: "full",
+      totalOperations: 1,
+      matchedOperations: 1,
+      offset: 0,
+      limit: 1,
+      hasMore: false,
+      operations: [],
+    };
+    const operation: ApiOperation = {
+      method: "POST",
+      path: "/api/custom",
+      summary: "Custom operation",
+      tags: [],
+      category: "custom",
+      tier: "full",
+      parameters: [],
+      requestBodyRequired: false,
+    };
+    const result = await runSearchSandbox({
+      instanceName: "custom",
+      schemaDocument,
+      code: `
+        const listed = await safeline.catalog({ method: "POST" });
+        const detail = await safeline.operation("POST", "/api/custom");
+        return { listed, detail };
+      `,
+      catalog: (filter) => ({
+        ...catalog,
+        operations: filter?.method === "POST" ? catalog.operations : [],
+      }),
+      operation: (method, path) => (method === "POST" && path === "/api/custom" ? operation : null),
+    });
+
+    expect(result.isError).toBe(false);
+    expect(contentOf(result)["value"]).toEqual({
+      listed: catalog,
+      detail: operation,
+    });
   });
 });

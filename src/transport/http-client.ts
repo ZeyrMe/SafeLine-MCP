@@ -2,7 +2,10 @@ import { type ClientRequestArgs, Agent as HttpAgent, request as httpRequest } fr
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import type { Duplex } from "node:stream";
+import type { TLSSocket } from "node:tls";
 import { connect as tlsConnect } from "node:tls";
+import { createGunzip } from "node:zlib";
+import type { ClientChannel } from "ssh2";
 import { redactSecrets } from "../security/redact.js";
 import type {
   HttpMethod,
@@ -15,7 +18,16 @@ import { SshTunnelManager } from "./ssh-tunnel.js";
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const RETRY_BACKOFF_MS = 50;
-const CONTROLLED_HEADERS = new Set(["x-slce-api-token", "authorization", "cookie", "host"]);
+const KEEP_ALIVE_MSEC = 1_000;
+const MAX_SOCKETS = 8;
+const MAX_FREE_SOCKETS = 4;
+const CONTROLLED_HEADERS = new Set([
+  "x-slce-api-token",
+  "authorization",
+  "cookie",
+  "host",
+  "accept-encoding",
+]);
 
 export class SafeLineHttpError extends Error {
   public readonly status: number | undefined;
@@ -71,6 +83,15 @@ class ResponseTooLargeError extends Error {
   }
 }
 
+/** Wraps gunzip failures so they surface as non-retryable HTTP errors. */
+class GzipCorruptionError extends Error {
+  public constructor(cause: unknown) {
+    super(`Corrupted gzip stream: ${cause instanceof Error ? cause.message : String(cause)}`);
+    this.name = "GzipCorruptionError";
+    this.cause = cause;
+  }
+}
+
 class RequestTimeoutError extends Error {
   public constructor(timeoutMs: number) {
     super(`SafeLine request timed out after ${timeoutMs}ms.`);
@@ -92,6 +113,9 @@ class SafeLineClientImplementation implements SafeLineClient {
   readonly #origin: ParsedOrigin;
   readonly #tunnel: SshTunnelManager | undefined;
   readonly #agent: HttpAgent | HttpsAgent | undefined;
+  readonly #sockets = new Set<TLSSocket | Duplex>();
+  readonly #channels = new Set<ClientChannel>();
+  readonly #shutdownController = new AbortController();
   #closed = false;
 
   public constructor(config: InstanceConfig, options: SafeLineClientOptions) {
@@ -116,8 +140,15 @@ class SafeLineClientImplementation implements SafeLineClient {
       this.#origin,
       this.#config.insecure,
       this.#tunnel,
+      this.#sockets,
+      this.#channels,
       options.ca,
     );
+    // Closing active sockets can make the Agent allocate a replacement for an
+    // already-aborted queued request. Do not retain sockets released after close.
+    this.#agent?.on("free", (socket: Duplex) => {
+      if (this.#closed) socket.destroy();
+    });
   }
 
   public async request(input: {
@@ -131,6 +162,7 @@ class SafeLineClientImplementation implements SafeLineClient {
     readonly headers?: Record<string, string>;
     readonly signal?: AbortSignal;
     readonly allowRetry?: boolean;
+    readonly onResponseBytes?: (deltaBytes: number) => void;
   }): Promise<SafeLineHttpResponse> {
     const { response } = await this.#executeWithRetry(input);
     return response;
@@ -146,6 +178,7 @@ class SafeLineClientImplementation implements SafeLineClient {
   }> {
     const { response, rawBody } = await this.#executeWithRetry(
       signal === undefined ? { method: "GET", path } : { method: "GET", path, signal },
+      true,
     );
     return {
       status: response.status,
@@ -159,6 +192,22 @@ class SafeLineClientImplementation implements SafeLineClient {
       return;
     }
     this.#closed = true;
+    this.#shutdownController.abort(
+      new SafeLineHttpError({
+        code: "CLOSED",
+        instanceName: this.#config.name,
+        retryable: false,
+        safeMessage: `Client for instance "${this.#config.name}" is closed.`,
+      }),
+    );
+    for (const socket of this.#sockets) {
+      socket.destroy();
+    }
+    this.#sockets.clear();
+    for (const channel of this.#channels) {
+      channel.destroy();
+    }
+    this.#channels.clear();
     this.#agent?.destroy();
     if (this.#tunnel !== undefined) {
       await this.#tunnel.close();
@@ -167,6 +216,7 @@ class SafeLineClientImplementation implements SafeLineClient {
 
   async #executeWithRetry(
     input: Parameters<SafeLineClient["request"]>[0],
+    override?: boolean,
   ): Promise<InternalResponse> {
     if (this.#closed) {
       throw new SafeLineHttpError({
@@ -178,14 +228,27 @@ class SafeLineClientImplementation implements SafeLineClient {
     }
 
     const url = buildUrl(this.#origin, input.path, input.query);
-    const maxRetries = input.allowRetry === true && input.method === "GET" ? 1 : 0;
+    const allowRetry = override ?? input.allowRetry === true;
+    const maxRetries = allowRetry && input.method === "GET" ? 1 : 0;
+    const shutdownSignal = this.#shutdownController.signal;
+    const combinedSignal =
+      input.signal === undefined ? shutdownSignal : AbortSignal.any([input.signal, shutdownSignal]);
     let attempt = 0;
 
     while (true) {
+      if (this.#closed) {
+        throw new SafeLineHttpError({
+          code: "CLOSED",
+          instanceName: this.#config.name,
+          retryable: false,
+          safeMessage: `Client for instance "${this.#config.name}" is closed.`,
+        });
+      }
       try {
-        return await this.#requestOnce(url, input);
+        return await this.#requestOnce(url, input, combinedSignal);
       } catch (error: unknown) {
         const shouldRetry =
+          !this.#closed &&
           attempt < maxRetries &&
           error instanceof SafeLineHttpError &&
           error.retryable &&
@@ -194,7 +257,7 @@ class SafeLineClientImplementation implements SafeLineClient {
           throw error;
         }
         attempt += 1;
-        await delay(RETRY_BACKOFF_MS, input.signal);
+        await delay(RETRY_BACKOFF_MS, combinedSignal, () => this.#closed, this.#config.name);
       }
     }
   }
@@ -202,11 +265,12 @@ class SafeLineClientImplementation implements SafeLineClient {
   async #requestOnce(
     url: URL,
     input: Parameters<SafeLineClient["request"]>[0],
+    requestSignal: AbortSignal,
   ): Promise<InternalResponse> {
     const controller = new AbortController();
     let timedOut = false;
     const onExternalAbort = (): void => {
-      controller.abort(input.signal?.reason ?? new Error("SafeLine request was aborted."));
+      controller.abort(requestSignal.reason ?? new Error("SafeLine request was aborted."));
     };
     const timeout = setTimeout(() => {
       timedOut = true;
@@ -214,18 +278,24 @@ class SafeLineClientImplementation implements SafeLineClient {
     }, this.#timeoutMs);
     timeout.unref();
 
-    if (input.signal?.aborted === true) {
+    if (requestSignal.aborted) {
       clearTimeout(timeout);
       onExternalAbort();
     } else {
-      input.signal?.addEventListener("abort", onExternalAbort, { once: true });
+      requestSignal.addEventListener("abort", onExternalAbort, { once: true });
     }
 
     try {
-      return await this.#performRequest(url, input, controller.signal, () => timedOut);
+      return await this.#performRequest(
+        url,
+        input,
+        controller.signal,
+        () => timedOut,
+        () => this.#closed,
+      );
     } finally {
       clearTimeout(timeout);
-      input.signal?.removeEventListener("abort", onExternalAbort);
+      requestSignal.removeEventListener("abort", onExternalAbort);
     }
   }
 
@@ -234,6 +304,7 @@ class SafeLineClientImplementation implements SafeLineClient {
     input: Parameters<SafeLineClient["request"]>[0],
     signal: AbortSignal,
     didTimeout: () => boolean,
+    isClosed: () => boolean,
   ): Promise<InternalResponse> {
     const serialized = serializeBody(input.body);
     const headers = buildHeaders(this.#config, input.headers, serialized?.defaultContentType);
@@ -255,7 +326,6 @@ class SafeLineClientImplementation implements SafeLineClient {
 
     return await new Promise<InternalResponse>((resolvePromise, rejectPromise) => {
       let settled = false;
-      let receivedBytes = 0;
       const chunks: Buffer[] = [];
 
       const rejectOnce = (error: unknown, status?: number): void => {
@@ -263,31 +333,122 @@ class SafeLineClientImplementation implements SafeLineClient {
           return;
         }
         settled = true;
-        rejectPromise(toClientError(this.#config, toError(error), status, didTimeout()));
+        rejectPromise(
+          toClientError(this.#config, toError(error), status, didTimeout(), isClosed()),
+        );
       };
 
       const request = send(requestOptions, (response) => {
         const status = response.statusCode ?? 0;
         const responseHeaders = response.headers;
+        if (status >= 300 && status < 400) {
+          response.destroy();
+          request.destroy();
+          rejectOnce(
+            new SafeLineHttpError({
+              status,
+              code: "REDIRECT",
+              instanceName: this.#config.name,
+              retryable: false,
+              safeMessage: `SafeLine rejected HTTP ${status} redirect (redirects are disabled).`,
+            }),
+            status,
+          );
+          return;
+        }
+
+        let wireBytes = 0;
+        let rawBytes = 0;
+
+        const contentEncoding = (headerValue(responseHeaders, "content-encoding") ?? "")
+          .trim()
+          .toLowerCase();
+
+        if (
+          contentEncoding !== "" &&
+          contentEncoding !== "identity" &&
+          contentEncoding !== "gzip" &&
+          contentEncoding !== "x-gzip"
+        ) {
+          response.destroy();
+          request.destroy();
+          rejectOnce(
+            new SafeLineHttpError({
+              status,
+              code: "UNSUPPORTED_ENCODING",
+              instanceName: this.#config.name,
+              retryable: false,
+              safeMessage: `SafeLine returned unsupported Content-Encoding "${contentEncoding}".`,
+            }),
+            status,
+          );
+          return;
+        }
+
+        const gunzip =
+          contentEncoding === "gzip" || contentEncoding === "x-gzip" ? createGunzip() : undefined;
+        const source = gunzip ?? response;
+        const isGunzip = gunzip !== undefined;
+
+        const abortStreams = (): void => {
+          response.destroy();
+          gunzip?.destroy();
+          request.destroy();
+        };
+
+        if (isGunzip) {
+          gunzip.on("error", (error: Error) => {
+            abortStreams();
+            rejectOnce(new GzipCorruptionError(error), status);
+          });
+          response.pipe(gunzip);
+          response.on("error", (error: Error) => {
+            gunzip.destroy();
+            abortStreams();
+            rejectOnce(error, status);
+          });
+        } else {
+          response.on("error", (error: Error) => {
+            abortStreams();
+            rejectOnce(error, status);
+          });
+        }
 
         response.on("data", (chunk: Buffer | string) => {
-          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          receivedBytes += buffer.length;
-          if (receivedBytes > this.#maxResponseBytes) {
+          wireBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+          if (wireBytes > this.#maxResponseBytes) {
             const limitError = new ResponseTooLargeError(this.#maxResponseBytes);
-            response.destroy(limitError);
-            request.destroy(limitError);
+            abortStreams();
+            rejectOnce(limitError, status);
+          }
+        });
+
+        source.on("data", (chunk: Buffer | string) => {
+          if (settled) {
+            return;
+          }
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          rawBytes += buffer.length;
+          if (input.onResponseBytes !== undefined) {
+            try {
+              input.onResponseBytes(buffer.length);
+            } catch (budgetError: unknown) {
+              abortStreams();
+              rejectOnce(budgetError, status);
+              return;
+            }
+          }
+          if (rawBytes > this.#maxResponseBytes) {
+            const limitError = new ResponseTooLargeError(this.#maxResponseBytes);
+            abortStreams();
             rejectOnce(limitError, status);
             return;
           }
           chunks.push(buffer);
         });
 
-        response.on("error", (error: Error) => {
-          rejectOnce(error, status);
-        });
-
-        response.on("end", () => {
+        const endStream = isGunzip ? gunzip : response;
+        endStream.on("end", () => {
           if (settled) {
             return;
           }
@@ -295,7 +456,13 @@ class SafeLineClientImplementation implements SafeLineClient {
           try {
             const rawBody = Buffer.concat(chunks);
             resolvePromise({
-              response: readResponse(status, responseHeaders, rawBody, this.#config),
+              response: readResponse(
+                status,
+                responseHeaders,
+                rawBody,
+                this.#config,
+                isGunzip ? wireBytes : rawBytes,
+              ),
               rawBody,
             });
           } catch (error: unknown) {
@@ -317,16 +484,53 @@ class SafeLineClientImplementation implements SafeLineClient {
   }
 }
 
+/**
+ * ssh2 channels are plain `Duplex` streams without the socket-shaped helpers
+ * (`setKeepAlive`, `setNoDelay`, `setTimeout`, `ref`, `unref`) Node's agent
+ * calls on pooled sockets. Mirror ssh2's own agent decorations so keep-alive
+ * pooling works on forwarded channels.
+ */
+function decorateChannelForAgent(channel: Duplex): void {
+  const decorated = channel as Duplex & {
+    setKeepAlive?: () => unknown;
+    setNoDelay?: () => unknown;
+    setTimeout?: () => unknown;
+    ref?: () => unknown;
+    unref?: () => unknown;
+  };
+  decorated.setKeepAlive = () => decorated;
+  decorated.setNoDelay = () => decorated;
+  decorated.setTimeout = () => decorated;
+  decorated.ref = () => decorated;
+  decorated.unref = () => decorated;
+}
+
 class TunneledHttpAgent extends HttpAgent {
   readonly #tunnel: SshTunnelManager;
   readonly #targetHost: string;
   readonly #targetPort: number;
+  readonly #sockets: Set<TLSSocket | Duplex>;
+  readonly #channels: Set<ClientChannel>;
 
-  public constructor(tunnel: SshTunnelManager, targetHost: string, targetPort: number) {
-    super({ keepAlive: false });
+  public constructor(
+    tunnel: SshTunnelManager,
+    targetHost: string,
+    targetPort: number,
+    sockets: Set<TLSSocket | Duplex>,
+    channels: Set<ClientChannel>,
+  ) {
+    super({
+      keepAlive: true,
+      keepAliveMsecs: KEEP_ALIVE_MSEC,
+      maxSockets: MAX_SOCKETS,
+      maxFreeSockets: MAX_FREE_SOCKETS,
+      scheduling: "lifo",
+    });
     this.#tunnel = tunnel;
     this.#targetHost = targetHost;
     this.#targetPort = targetPort;
+    this.#sockets = sockets;
+    this.#channels = channels;
   }
 
   public override createConnection(
@@ -334,7 +538,15 @@ class TunneledHttpAgent extends HttpAgent {
     callback: (error: Error | null, stream?: Duplex) => void,
   ): Duplex | undefined {
     void this.#tunnel.openChannel(this.#targetHost, this.#targetPort).then(
-      (channel) => callback(null, channel),
+      (channel) => {
+        this.#channels.add(channel);
+        channel.once("close", () => {
+          this.#channels.delete(channel);
+          this.#sockets.delete(channel);
+        });
+        decorateChannelForAgent(channel);
+        callback(null, channel);
+      },
       (error: unknown) => callback(toError(error)),
     );
     return undefined;
@@ -347,17 +559,25 @@ class TunneledHttpsAgent extends HttpsAgent {
   readonly #targetPort: number;
   readonly #rejectUnauthorized: boolean;
   readonly #ca: string | Buffer | (string | Buffer)[] | undefined;
+  readonly #sockets: Set<TLSSocket | Duplex>;
+  readonly #channels: Set<ClientChannel>;
 
   public constructor(
     tunnel: SshTunnelManager,
     targetHost: string,
     targetPort: number,
     rejectUnauthorized: boolean,
+    sockets: Set<TLSSocket | Duplex>,
+    channels: Set<ClientChannel>,
     ca?: string | Buffer | readonly (string | Buffer)[],
   ) {
     const normalizedCa = toMutableCa(ca);
     super({
-      keepAlive: false,
+      keepAlive: true,
+      keepAliveMsecs: KEEP_ALIVE_MSEC,
+      maxSockets: MAX_SOCKETS,
+      maxFreeSockets: MAX_FREE_SOCKETS,
+      scheduling: "lifo",
       rejectUnauthorized,
       ...(normalizedCa === undefined ? {} : { ca: normalizedCa }),
     });
@@ -366,6 +586,8 @@ class TunneledHttpsAgent extends HttpsAgent {
     this.#targetPort = targetPort;
     this.#rejectUnauthorized = rejectUnauthorized;
     this.#ca = normalizedCa;
+    this.#sockets = sockets;
+    this.#channels = channels;
   }
 
   public override createConnection(
@@ -378,6 +600,11 @@ class TunneledHttpsAgent extends HttpsAgent {
     const caOption = this.#ca === undefined ? {} : { ca: this.#ca };
     void this.#tunnel.openChannel(this.#targetHost, this.#targetPort).then(
       (channel) => {
+        this.#channels.add(channel);
+        channel.once("close", () => {
+          this.#channels.delete(channel);
+          this.#sockets.delete(channel);
+        });
         const socket = tlsConnect({
           socket: channel,
           host: this.#targetHost,
@@ -385,6 +612,8 @@ class TunneledHttpsAgent extends HttpsAgent {
           ...caOption,
           rejectUnauthorized: this.#rejectUnauthorized,
         });
+        this.#sockets.add(socket);
+        socket.once("close", () => this.#sockets.delete(socket));
         callback(null, socket);
       },
       (error: unknown) => callback(toError(error)),
@@ -409,25 +638,37 @@ function createTransportAgent(
   origin: ParsedOrigin,
   insecure: boolean,
   tunnel: SshTunnelManager | undefined,
+  sockets: Set<TLSSocket | Duplex>,
+  channels: Set<ClientChannel>,
   ca?: string | Buffer | readonly (string | Buffer)[],
 ): HttpAgent | HttpsAgent | undefined {
   if (tunnel === undefined) {
     if (origin.protocol !== "https:") {
-      return undefined;
+      return new HttpAgent({
+        keepAlive: true,
+        keepAliveMsecs: KEEP_ALIVE_MSEC,
+        maxSockets: MAX_SOCKETS,
+        maxFreeSockets: MAX_FREE_SOCKETS,
+        scheduling: "lifo",
+      });
     }
     const normalizedCa = toMutableCa(ca);
     return new HttpsAgent({
+      keepAlive: true,
+      keepAliveMsecs: KEEP_ALIVE_MSEC,
+      maxSockets: MAX_SOCKETS,
+      maxFreeSockets: MAX_FREE_SOCKETS,
+      scheduling: "lifo",
       rejectUnauthorized: !insecure,
-      keepAlive: false,
       ...(normalizedCa === undefined ? {} : { ca: normalizedCa }),
     });
   }
 
   if (origin.protocol === "http:") {
-    return new TunneledHttpAgent(tunnel, origin.host, origin.port);
+    return new TunneledHttpAgent(tunnel, origin.host, origin.port, sockets, channels);
   }
 
-  return new TunneledHttpsAgent(tunnel, origin.host, origin.port, !insecure, ca);
+  return new TunneledHttpsAgent(tunnel, origin.host, origin.port, !insecure, sockets, channels, ca);
 }
 
 function parseOrigin(origin: string): ParsedOrigin {
@@ -498,6 +739,7 @@ function buildHeaders(
     }
   }
   headers.set("x-slce-api-token", config.token);
+  headers.set("accept-encoding", "gzip, x-gzip, identity");
   return headers;
 }
 
@@ -524,6 +766,7 @@ function readResponse(
   headers: NodeJS.Dict<string | string[]>,
   rawBody: Buffer,
   config: InstanceConfig,
+  wireBytes: number,
 ): SafeLineHttpResponse {
   const contentType = headerValue(headers, "content-type") ?? "";
   if (status >= 300 && status < 400) {
@@ -568,6 +811,7 @@ function readResponse(
     headers: normalizeHeaders(headers),
     data,
     rawBytes: rawBody.length,
+    wireBytes,
     contentType,
   };
 }
@@ -625,14 +869,33 @@ function toClientError(
   error: Error,
   status: number | undefined,
   timedOut: boolean,
+  closed: boolean,
 ): SafeLineHttpError {
   if (error instanceof SafeLineHttpError) {
     return error;
+  }
+  if (closed) {
+    return new SafeLineHttpError({
+      ...(status === undefined ? {} : { status }),
+      code: "CLOSED",
+      instanceName: config.name,
+      retryable: false,
+      safeMessage: `Client for instance "${config.name}" is closed.`,
+    });
   }
   if (error instanceof ResponseTooLargeError) {
     return new SafeLineHttpError({
       ...(status === undefined ? {} : { status }),
       code: "RESPONSE_TOO_LARGE",
+      instanceName: config.name,
+      retryable: false,
+      safeMessage: error.message,
+    });
+  }
+  if (error instanceof GzipCorruptionError) {
+    return new SafeLineHttpError({
+      ...(status === undefined ? {} : { status }),
+      code: "HTTP",
       instanceName: config.name,
       retryable: false,
       safeMessage: error.message,
@@ -671,9 +934,27 @@ function toError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
-async function delay(milliseconds: number, signal: AbortSignal | undefined): Promise<void> {
+async function delay(
+  milliseconds: number,
+  signal: AbortSignal | undefined,
+  isClosed: () => boolean,
+  instanceName: string,
+): Promise<void> {
+  if (isClosed()) {
+    throw new SafeLineHttpError({
+      code: "CLOSED",
+      instanceName,
+      retryable: false,
+      safeMessage: `Client for instance "${instanceName}" is closed.`,
+    });
+  }
   if (signal?.aborted === true) {
-    throw new Error("SafeLine request was aborted.");
+    throw new SafeLineHttpError({
+      code: "ABORTED",
+      instanceName,
+      retryable: false,
+      safeMessage: "SafeLine request was aborted.",
+    });
   }
   await new Promise<void>((resolvePromise, rejectPromise) => {
     let settled = false;
@@ -687,7 +968,23 @@ async function delay(milliseconds: number, signal: AbortSignal | undefined): Pro
       fn();
     };
     const onAbort = (): void =>
-      finish(() => rejectPromise(new Error("SafeLine request was aborted.")));
+      finish(() =>
+        rejectPromise(
+          isClosed()
+            ? new SafeLineHttpError({
+                code: "CLOSED",
+                instanceName,
+                retryable: false,
+                safeMessage: `Client for instance "${instanceName}" is closed.`,
+              })
+            : new SafeLineHttpError({
+                code: "ABORTED",
+                instanceName,
+                retryable: false,
+                safeMessage: "SafeLine request was aborted.",
+              }),
+        ),
+      );
     const timer = setTimeout(() => finish(resolvePromise), milliseconds);
     timer.unref();
     signal?.addEventListener("abort", onAbort, { once: true });

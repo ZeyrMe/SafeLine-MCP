@@ -32,16 +32,19 @@ export async function discoverSwaggerDocument(
 
   const indexHtml = await fetchTextIfOk(client, DEFAULT_SWAGGER_INDEX_PATH, signal);
   if (indexHtml === null) {
-    throw discoveryError(canonicalError);
+    return await fetchFallbackDocument(client, signal, canonicalError);
   }
 
-  const inlineSpecPath = extractSwaggerSpecPathFromHtml(
+  for (const candidate of extractSwaggerSpecPaths(
     indexHtml,
     DEFAULT_SWAGGER_INDEX_PATH,
     instanceOrigin,
-  );
-  if (inlineSpecPath !== null) {
-    return await fetchValidatedDocument(client, inlineSpecPath, signal);
+  )) {
+    try {
+      return await fetchValidatedDocument(client, candidate, signal);
+    } catch {
+      // Non-spec url: candidates (HTML pages, wrong documents) are skipped.
+    }
   }
 
   for (const initializerPath of extractInitializerPaths(
@@ -53,16 +56,32 @@ export async function discoverSwaggerDocument(
     if (initializer === null) {
       continue;
     }
-    const initializerSpecPath = extractSwaggerSpecPathFromHtml(
-      initializer,
-      initializerPath,
-      instanceOrigin,
-    );
-    if (initializerSpecPath !== null) {
-      return await fetchValidatedDocument(client, initializerSpecPath, signal);
+    for (const candidate of extractSwaggerSpecPaths(initializer, initializerPath, instanceOrigin)) {
+      try {
+        return await fetchValidatedDocument(client, candidate, signal);
+      } catch {
+        // Try the next candidate before falling back further.
+      }
     }
   }
 
+  return await fetchFallbackDocument(client, signal, canonicalError);
+}
+
+const FALLBACK_DOCUMENT_PATHS: readonly string[] = ["/openapi.json", "/v3/api-docs"];
+
+async function fetchFallbackDocument(
+  client: SafeLineClient,
+  signal: AbortSignal | undefined,
+  canonicalError: unknown,
+): Promise<DiscoveredSwaggerDocument> {
+  for (const path of FALLBACK_DOCUMENT_PATHS) {
+    try {
+      return await fetchValidatedDocument(client, path, signal);
+    } catch {
+      // Continue to the next safe same-origin fallback.
+    }
+  }
   throw discoveryError(canonicalError);
 }
 
@@ -71,13 +90,23 @@ export function extractSwaggerSpecPathFromHtml(
   basePath: string,
   instanceOrigin: string,
 ): string | null {
+  const paths = extractSwaggerSpecPaths(html, basePath, instanceOrigin);
+  return paths.length > 0 ? (paths[0] ?? null) : null;
+}
+
+function extractSwaggerSpecPaths(
+  html: string,
+  basePath: string,
+  instanceOrigin: string,
+): readonly string[] {
+  const paths: string[] = [];
   for (const candidate of extractUrlCandidates(html)) {
     const specPath = resolveSameOriginPath(candidate, toDirectoryPath(basePath), instanceOrigin);
-    if (specPath !== null) {
-      return specPath;
+    if (specPath !== null && !paths.includes(specPath)) {
+      paths.push(specPath);
     }
   }
-  return null;
+  return paths;
 }
 
 function extractInitializerPaths(

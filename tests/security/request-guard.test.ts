@@ -1,15 +1,16 @@
 import { describe, expect, it } from "vitest";
+import { buildOpenApiIndex } from "../../src/openapi/converter.js";
+import {
+  RequestGuardError,
+  type TierCheckResult,
+  validateAndPrepareRequest,
+} from "../../src/security/request-guard.js";
 import type {
   HttpMethod,
   NormalizedOperation,
   NormalizedParameter,
   OpenApiIndex,
 } from "../../src/types/contracts.js";
-import {
-  RequestGuardError,
-  validateAndPrepareRequest,
-  type TierCheckResult,
-} from "../../src/security/request-guard.js";
 
 interface OperationOverrides {
   readonly parameters?: readonly NormalizedParameter[];
@@ -1079,6 +1080,87 @@ describe("deterministic seeded fuzz", () => {
 });
 
 describe("validateAndPrepareRequest - method disambiguation and path param types", () => {
+  it.each([
+    {
+      type: "integer",
+      sibling: { minimum: 1 },
+      valid: "42",
+      invalid: ["0", "1.5", "abc", "99999999999999999999"],
+    },
+    { type: "number", sibling: { minimum: 1 }, valid: "1.5", invalid: ["0", "Infinity"] },
+    { type: "boolean", sibling: { enum: [true] }, valid: "true", invalid: ["false", "maybe"] },
+    { type: "boolean", sibling: { enum: [false] }, valid: "false", invalid: ["true"] },
+    { type: "string", sibling: { pattern: "^[a-z]+$" }, valid: "label", invalid: ["42"] },
+  ])(
+    "validates $type path references with validation siblings",
+    async ({ type, sibling, valid, invalid }) => {
+      const index = await buildOpenApiIndex(
+        {
+          openapi: "3.1.0",
+          info: { title: "Path coercion regression", version: "1" },
+          components: {
+            schemas: {
+              Base: { type },
+              Parameter: { $ref: "#/components/schemas/Base", ...sibling },
+            },
+          },
+          paths: {
+            "/api/open/site/{id}": {
+              get: {
+                parameters: [
+                  {
+                    name: "id",
+                    in: "path",
+                    required: true,
+                    schema: { $ref: "#/components/schemas/Parameter", ...sibling },
+                  },
+                ],
+                responses: { "200": { description: "ok" } },
+              },
+            },
+          },
+        },
+        { resolveTier: () => ({ allowed: true, tier: "readonly", category: "test" }) },
+      );
+      expect(index.operations).toHaveLength(1);
+      expect(index.operations[0]?.parameters[0]?.schema).toHaveProperty("allOf");
+      const prepare = (id: string) =>
+        validateAndPrepareRequest({
+          request: { method: "GET", path: `/api/open/site/${id}` },
+          permission: "readonly",
+          index,
+          allowedTierCheck: allowAllTier("readonly"),
+        });
+      expect(prepare(valid).resolvedPath).toBe(`/api/open/site/${valid}`);
+      for (const id of invalid)
+        expect(() => prepare(id)).toThrow(/Path parameter validation failed/);
+    },
+  );
+
+  it("finds path types through annotation and boolean allOf branches without weakening validation", () => {
+    for (const schema of [
+      { allOf: [true, { description: "untyped" }, { type: "integer", minimum: 1 }] },
+      { allOf: [{ type: "integer" }, false] },
+      { type: "string", allOf: [{ type: "integer" }] },
+    ]) {
+      const index = makeIndex([
+        makeOperation("GET", "/api/open/site/{id}", {
+          parameters: [{ name: "id", in: "path", required: true, schema }],
+        }),
+      ]);
+      const prepare = () =>
+        validateAndPrepareRequest({
+          request: { method: "GET", path: "/api/open/site/42" },
+          permission: "readonly",
+          index,
+          allowedTierCheck: allowAllTier("readonly"),
+        });
+      if (schema.allOf.some((branch) => branch === true))
+        expect(prepare().resolvedPath).toBe("/api/open/site/42");
+      else expect(prepare).toThrow(/Path parameter validation failed/);
+    }
+  });
+
   it("matches the operation for the exact HTTP method when GET and POST share a path", () => {
     const sharedPathIndex = makeIndex([
       makeOperation("GET", "/api/open/site"),
@@ -1413,6 +1495,427 @@ describe("validateAndPrepareRequest - method disambiguation and path param types
         },
         permission: "full",
         index: richIndex,
+        allowedTierCheck: allowFull,
+      }),
+    ).toThrow(/Request body validation failed/);
+  });
+});
+
+describe("OpenAPI schema mutation compatibility", () => {
+  const allowFull = () => ({ allowed: true, tier: "full" }) as const;
+
+  it("normalizes Draft-04 boolean exclusive bounds for query and path params", () => {
+    const index = makeIndex([
+      makeOperation("GET", "/api/open/range/{floor}", {
+        parameters: [
+          {
+            name: "floor",
+            in: "path",
+            required: true,
+            schema: { type: "integer", minimum: 1, exclusiveMinimum: true },
+          },
+          {
+            name: "ceiling",
+            in: "query",
+            required: false,
+            schema: { type: "integer", maximum: 10, exclusiveMaximum: true },
+          },
+          {
+            name: "soft",
+            in: "query",
+            required: false,
+            schema: { type: "integer", minimum: 5, exclusiveMinimum: false },
+          },
+        ],
+      }),
+    ]);
+
+    const ok = validateAndPrepareRequest({
+      request: { method: "GET", path: "/api/open/range/2", query: { ceiling: 9, soft: 5 } },
+      permission: "full",
+      index,
+      allowedTierCheck: allowFull,
+    });
+    expect(ok.query["ceiling"]).toBe(9);
+
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/range/2", query: { soft: 4 } },
+        permission: "full",
+        index,
+        allowedTierCheck: allowFull,
+      }),
+    ).toThrow(/Query validation failed/);
+
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "GET", path: "/api/open/range/2", query: { ceiling: 10 } },
+        permission: "full",
+        index,
+        allowedTierCheck: allowFull,
+      }),
+    ).toThrow(/Query validation failed/);
+  });
+
+  it("validates OAS 3.1 prefixItems tuples with boolean additionalItems", () => {
+    const index = makeIndex([
+      makeOperation("POST", "/api/open/tuple", {
+        requestBodySchema: {
+          type: "object",
+          properties: {
+            pair: {
+              type: "array",
+              prefixItems: [{ type: "string" }, { type: "integer" }],
+              items: false,
+            },
+            open: {
+              type: "array",
+              prefixItems: [{ type: "string" }],
+              items: true,
+            },
+          },
+        },
+        requestBodyRequired: true,
+      }),
+    ]);
+
+    const ok = validateAndPrepareRequest({
+      request: {
+        method: "POST",
+        path: "/api/open/tuple",
+        body: { pair: ["a", 1], open: ["x", "y", 3] },
+      },
+      permission: "full",
+      index,
+      allowedTierCheck: allowFull,
+    });
+    expect(ok.body).toEqual({ pair: ["a", 1], open: ["x", "y", 3] });
+
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "POST",
+          path: "/api/open/tuple",
+          body: { pair: ["a", 1, 2], open: ["x"] },
+        },
+        permission: "full",
+        index,
+        allowedTierCheck: allowFull,
+      }),
+    ).toThrow(/Request body validation failed/);
+
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "POST",
+          path: "/api/open/tuple",
+          body: { pair: ["a", "b"], open: ["x"] },
+        },
+        permission: "full",
+        index,
+        allowedTierCheck: allowFull,
+      }),
+    ).toThrow(/Request body validation failed/);
+  });
+
+  it("recursively normalizes $defs, definitions, patternProperties, if/then/else, contains, and nullable", () => {
+    const index = makeIndex([
+      makeOperation("POST", "/api/open/nested", {
+        requestBodySchema: {
+          type: "object",
+          $defs: {
+            Bounded: {
+              type: "integer",
+              minimum: 2,
+              exclusiveMinimum: true,
+              "x-doc": "bounded",
+            },
+          },
+          properties: {
+            bounded: { $ref: "#/$defs/Bounded" },
+          },
+          definitions: {
+            Nullable: { type: "string", nullable: true },
+          },
+          patternProperties: {
+            "^count": { type: "integer", minimum: 0, exclusiveMinimum: false },
+          },
+          propertyNames: { type: "string", maxLength: 20 },
+          contains: { type: "integer", minimum: 1 },
+          if: { type: "object" },
+          // biome-ignore lint/suspicious/noThenProperty: JSON Schema keyword, not a promise.
+          then: { type: "object" },
+          else: { type: "object" },
+          dependentSchemas: {
+            extra: { type: "boolean" },
+          },
+          nestedNullable: {
+            type: "object",
+            properties: {
+              inner: { type: "string", nullable: true },
+            },
+          },
+        },
+        requestBodyRequired: true,
+      }),
+    ]);
+
+    const ok = validateAndPrepareRequest({
+      request: {
+        method: "POST",
+        path: "/api/open/nested",
+        body: {
+          bounded: 3,
+          count1: 5,
+          containsCheck: 2,
+          nestedNullable: { inner: null },
+        },
+      },
+      permission: "full",
+      index,
+      allowedTierCheck: allowFull,
+    });
+    expect(ok.body).toMatchObject({ bounded: 3 });
+
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "POST",
+          path: "/api/open/nested",
+          body: { bounded: 2 },
+        },
+        permission: "full",
+        index,
+        allowedTierCheck: allowFull,
+      }),
+    ).toThrow(/Request body validation failed/);
+  });
+
+  it("handles union type arrays in query and path coercion", () => {
+    const index = makeIndex([
+      makeOperation("GET", "/api/open/union/{maybeId}", {
+        parameters: [
+          {
+            name: "maybeId",
+            in: "path",
+            required: true,
+            schema: { type: ["integer", "null"] },
+          },
+          {
+            name: "mode",
+            in: "query",
+            required: false,
+            schema: { type: ["integer", "string"] },
+          },
+          {
+            name: "strict",
+            in: "query",
+            required: false,
+            schema: { type: ["number", "null"] },
+          },
+        ],
+      }),
+    ]);
+
+    const ok = validateAndPrepareRequest({
+      request: {
+        method: "GET",
+        path: "/api/open/union/42",
+        query: { mode: "7", strict: 1.5 },
+      },
+      permission: "full",
+      index,
+      allowedTierCheck: allowFull,
+    });
+    expect(ok.query["mode"]).toBe(7);
+    expect(ok.query["strict"]).toBe(1.5);
+
+    // Booleans must not pass for numeric union types.
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "GET",
+          path: "/api/open/union/42",
+          query: { strict: true },
+        },
+        permission: "full",
+        index,
+        allowedTierCheck: allowFull,
+      }),
+    ).toThrow(/Query validation failed/);
+
+    const stringMode = validateAndPrepareRequest({
+      request: {
+        method: "GET",
+        path: "/api/open/union/42",
+        query: { mode: "auto" },
+      },
+      permission: "full",
+      index,
+      allowedTierCheck: allowFull,
+    });
+    expect(stringMode.query["mode"]).toBe("auto");
+  });
+
+  it("supports const and OAS 3.1 type unions including null", () => {
+    const index = makeIndex([
+      makeOperation("POST", "/api/open/const", {
+        requestBodySchema: {
+          type: "object",
+          properties: {
+            kind: { const: "site" },
+            optional: { type: ["string", "null"] },
+          },
+          required: ["kind"],
+        },
+        requestBodyRequired: true,
+      }),
+    ]);
+
+    const ok = validateAndPrepareRequest({
+      request: {
+        method: "POST",
+        path: "/api/open/const",
+        body: { kind: "site", optional: null },
+      },
+      permission: "full",
+      index,
+      allowedTierCheck: allowFull,
+    });
+    expect(ok.body).toEqual({ kind: "site", optional: null });
+
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "POST",
+          path: "/api/open/const",
+          body: { kind: "other" },
+        },
+        permission: "full",
+        index,
+        allowedTierCheck: allowFull,
+      }),
+    ).toThrow(/Request body validation failed/);
+  });
+
+  it("enforces OAS 3.1 dependentSchemas, dependentRequired, unevaluatedProperties, and Draft-07 tuple/dependencies", () => {
+    const index = makeIndex([
+      makeOperation("POST", "/api/open/oas31", {
+        requestBodySchema: {
+          type: "object",
+          properties: {
+            a: { type: "integer" },
+            b: { type: "string" },
+            tag: { type: "string" },
+            extra: { type: "string" },
+          },
+          dependentSchemas: {
+            a: { required: ["b"] },
+          },
+          dependentRequired: {
+            tag: ["extra"],
+          },
+          unevaluatedProperties: false,
+        },
+        requestBodyRequired: true,
+      }),
+      makeOperation("POST", "/api/open/draft07", {
+        requestBodySchema: {
+          type: "object",
+          properties: {
+            tuple: {
+              type: "array",
+              items: [{ type: "string" }, { type: "integer" }],
+              additionalItems: false,
+            },
+            k: { type: "string" },
+            dep: { type: "number" },
+          },
+          dependencies: {
+            k: ["dep"],
+          },
+        },
+        requestBodyRequired: true,
+      }),
+    ]);
+
+    // OAS 3.1 dependentSchemas + dependentRequired + unevaluatedProperties positive & negative
+    expect(
+      validateAndPrepareRequest({
+        request: {
+          method: "POST",
+          path: "/api/open/oas31",
+          body: { a: 1, b: "ok", tag: "t", extra: "v" },
+        },
+        permission: "full",
+        index,
+        allowedTierCheck: allowFull,
+      }).body,
+    ).toEqual({ a: 1, b: "ok", tag: "t", extra: "v" });
+
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "POST", path: "/api/open/oas31", body: { a: 1 } },
+        permission: "full",
+        index,
+        allowedTierCheck: allowFull,
+      }),
+    ).toThrow(/Request body validation failed/);
+
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "POST", path: "/api/open/oas31", body: { tag: "t" } },
+        permission: "full",
+        index,
+        allowedTierCheck: allowFull,
+      }),
+    ).toThrow(/Request body validation failed/);
+
+    expect(() =>
+      validateAndPrepareRequest({
+        request: { method: "POST", path: "/api/open/oas31", body: { a: 1, b: "ok", rogue: true } },
+        permission: "full",
+        index,
+        allowedTierCheck: allowFull,
+      }),
+    ).toThrow(/Request body validation failed/);
+
+    // Draft-07 tuple items + dependencies positive & negative
+    expect(
+      validateAndPrepareRequest({
+        request: {
+          method: "POST",
+          path: "/api/open/draft07",
+          body: { tuple: ["x", 2], k: "y", dep: 3 },
+        },
+        permission: "full",
+        index,
+        allowedTierCheck: allowFull,
+      }).body,
+    ).toEqual({ tuple: ["x", 2], k: "y", dep: 3 });
+
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "POST",
+          path: "/api/open/draft07",
+          body: { tuple: ["x", 2, "extra"] },
+        },
+        permission: "full",
+        index,
+        allowedTierCheck: allowFull,
+      }),
+    ).toThrow(/Request body validation failed/);
+
+    expect(() =>
+      validateAndPrepareRequest({
+        request: {
+          method: "POST",
+          path: "/api/open/draft07",
+          body: { k: "y" },
+        },
+        permission: "full",
+        index,
         allowedTierCheck: allowFull,
       }),
     ).toThrow(/Request body validation failed/);

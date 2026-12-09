@@ -20,7 +20,7 @@ corepack pnpm run check
 Every change must pass all checks locally before opening a PR:
 
 ```bash
-corepack pnpm run check        # Biome format/lint + tsc --noEmit + knip + Vitest coverage
+corepack pnpm run check        # Biome format/lint + tsc --noEmit + knip + Vitest coverage + isolated performance gate
 corepack pnpm run test:e2e     # STDIO MCP end-to-end tests
 corepack pnpm run build        # Compile TypeScript to dist/
 corepack pnpm run verify:pack  # Install local pnpm tarball in clean temp dir and verify bin E2E

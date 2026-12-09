@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **AI-Native `search` Discovery (`safeline.catalog` & `safeline.operation`)**: Derived directly from each instance's single authoritative `OpenApiIndex` alongside `safeline.schema()`, enabling lightweight keyword/category/tag/method/tier filtering, pagination, and on-demand per-operation schema inspection without extra MCP tool calls.
+- **Generic O(N) Structured Budget Truncation**: Replaced allowlist-only array trimming and repeated `JSON.stringify` passes with a single-pass `SizeNode` tree + median-of-medians water-fill budget allocator enforcing dual char (`24,000` / `120,000`) and UTF-8 byte (`65,536` / `262,144`) caps, surrogate-safe string clipping, and RFC 6901 JSON Pointer `truncationInfo.cuts`.
+- **Per-Instance Keep-Alive Pooling & Streaming Gzip**: Enabled isolated keep-alive pooling across direct HTTP/HTTPS and SSH-tunneled HTTP/HTTPS, shutdown cancellation for queued writes and retry backoff, and streaming `gzip`/`x-gzip`/`identity` decompression with independent 4 MiB `wireBytes` and `rawBytes` caps.
+- **OpenAPI 2.0/3.0/3.1 Compatibility & Fault Isolation**: Upgraded validation to `Ajv2020` (Draft 2020-12 / OAS 3.1 `prefixItems`, `dependentSchemas`, `dependentRequired`, `unevaluatedProperties`, `$defs`, `const`, boolean schemas, and Draft-04/07 translations), added `2xx`/`2XX` response selection, `$ref` sibling conjunctions, canonical path deduplication, and per-operation error isolation with redacted `stderr` warnings.
+
+### Fixed
+
+- **Bounded Async `WorkerPool` Lifecycle**: Replaced fail-fast worker admission with bounded FIFO queueing (`WorkerPool.reserve()`), `onWorkerStarted()` actual-exit tracking, pre-launch slot release on abort/failure, and real-time streaming byte charging into the 16 MiB cumulative execute budget across both successful and failing responses.
+
 ## [1.0.0] - 2026-12-08
 
 ### Added

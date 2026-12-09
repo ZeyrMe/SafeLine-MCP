@@ -1,24 +1,46 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_OUTPUT_MAX_BYTES,
   DEFAULT_OUTPUT_MAX_CHARS,
-  HARD_OUTPUT_MAX_CHARS,
   formatAndTruncateOutput,
+  HARD_OUTPUT_MAX_BYTES,
+  HARD_OUTPUT_MAX_CHARS,
 } from "../../src/codemode/output.js";
+import type { TruncationCut, TruncationInfo } from "../../src/types/contracts.js";
 
 function parseJson(text: string): Record<string, unknown> {
   return JSON.parse(text) as Record<string, unknown>;
 }
 
-function truncationInfoOf(content: Record<string, unknown>): {
-  originalChars: number;
-  finalChars: number;
-  reason: string;
-} {
-  return content["truncationInfo"] as {
-    originalChars: number;
-    finalChars: number;
-    reason: string;
-  };
+function truncationInfoOf(content: Record<string, unknown>): TruncationInfo {
+  return content["truncationInfo"] as TruncationInfo;
+}
+
+function formatValue(value: unknown, options = {}) {
+  return formatAndTruncateOutput({
+    instance: "prod",
+    mode: "execute",
+    ok: true,
+    value,
+    logs: [],
+    ...options,
+  });
+}
+
+function expectBudget(result: ReturnType<typeof formatValue>, hard = false): void {
+  expect(result.text.length).toBeLessThanOrEqual(
+    hard ? HARD_OUTPUT_MAX_CHARS : DEFAULT_OUTPUT_MAX_CHARS,
+  );
+  expect(Buffer.byteLength(result.text, "utf8")).toBeLessThanOrEqual(
+    hard ? HARD_OUTPUT_MAX_BYTES : DEFAULT_OUTPUT_MAX_BYTES,
+  );
+  expect(JSON.parse(result.text)).toEqual(result.structuredContent);
+  const info = truncationInfoOf(result.structuredContent);
+  if (info !== undefined) {
+    expect(info.finalChars).toBe(result.text.length);
+    expect(info.finalBytes).toBe(Buffer.byteLength(result.text, "utf8"));
+    expect(info.cuts.length).toBeLessThanOrEqual(40);
+  }
 }
 
 describe("formatAndTruncateOutput", () => {
@@ -204,7 +226,7 @@ describe("formatAndTruncateOutput", () => {
     expect(nestedResult.text.length).toBeLessThanOrEqual(DEFAULT_OUTPUT_MAX_CHARS);
     expect(nestedResult.structuredContent["truncated"]).toBe(true);
 
-    // Massive object map without trimmable array keys triggers string trim + dropValue fallback
+    // Wide object maps are also allocated without relying on field names.
     const wideObject: Record<string, string> = {};
     for (let i = 0; i < 400; i += 1) {
       wideObject[`k_${i}`] = "v".repeat(120);
@@ -242,5 +264,298 @@ describe("formatAndTruncateOutput", () => {
     });
     expect(result.text).not.toContain(secret);
     expect(result.text).toContain("[REDACTED]");
+  });
+});
+
+describe("generic structured output budgets", () => {
+  it.each(["ips", "groups", "nodes", "rules", "resources"])(
+    "retains arbitrary %s arrays and reports exact prefix counts",
+    (key) => {
+      const records = Array.from({ length: 1_000 }, (_, id) => ({
+        id,
+        name: `record-${id}`,
+        payload: "x".repeat(100),
+      }));
+      const result = formatValue({
+        total: records.length,
+        page: 3,
+        count: records.length,
+        has_more: true,
+        [key]: records,
+      });
+      expectBudget(result);
+      const value = result.structuredContent["value"] as Record<string, unknown>;
+      expect(value["total"]).toBe(1_000);
+      expect(value["page"]).toBe(3);
+      expect(value["count"]).toBe(1_000);
+      expect(value["has_more"]).toBe(true);
+      const retained = value[key] as { id: number }[];
+      expect(retained.length).toBeGreaterThan(1);
+      expect(retained.length).toBeLessThan(records.length);
+      expect(retained.map((record) => record.id)).toEqual(
+        records.slice(0, retained.length).map((record) => record.id),
+      );
+      expect(truncationInfoOf(result.structuredContent).cuts).toContainEqual({
+        path: `/value/${key}`,
+        kind: "array",
+        originalCount: records.length,
+        retainedCount: retained.length,
+      });
+      expect(retained.every((record) => typeof record === "object")).toBe(true);
+    },
+  );
+
+  it("shrinks large record fields while retaining their sibling metadata and escaped pointers", () => {
+    const result = formatValue([
+      {
+        id: 1,
+        icon: "x".repeat(70_000),
+        name: "one",
+        enabled: true,
+        "a~/b": { content: "y".repeat(50_000) },
+      },
+    ]);
+    expectBudget(result);
+    const records = result.structuredContent["value"] as Record<string, unknown>[];
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ id: 1, name: "one", enabled: true });
+    const cuts = truncationInfoOf(result.structuredContent).cuts;
+    expect(cuts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: "/value/0/icon", kind: "string", originalChars: 70_000 }),
+        expect.objectContaining({
+          path: "/value/0/a~0~1b/content",
+          kind: "string",
+          originalChars: 50_000,
+        }),
+      ]),
+    );
+    for (const cut of cuts) {
+      if (cut.kind !== "string") continue;
+      const resolved = cut.path
+        .split("/")
+        .slice(1)
+        .reduce<unknown>(
+          (value, part) =>
+            (value as Record<string, unknown>)[part.replaceAll("~1", "/").replaceAll("~0", "~")],
+          result.structuredContent,
+        );
+      expect((resolved as string).length).toBe(cut.retainedChars);
+    }
+  });
+
+  it("keeps a complete longest prefix and recursively shrinks its overflowing boundary record", () => {
+    const first = { id: 1, content: "small" };
+    const result = formatValue([
+      first,
+      { id: 2, content: "x".repeat(100_000), enabled: true },
+      { id: 3 },
+    ]);
+    expectBudget(result);
+    const records = result.structuredContent["value"] as Record<string, unknown>[];
+    expect(records).toHaveLength(2);
+    expect(records[0]).toEqual(first);
+    expect(records[1]).toMatchObject({ id: 2, enabled: true });
+    expect(truncationInfoOf(result.structuredContent).cuts).toContainEqual({
+      path: "/value",
+      kind: "array",
+      originalCount: 3,
+      retainedCount: 2,
+    });
+  });
+
+  it("continues a prefix when shrinking a boundary object leaves room for later records", () => {
+    const hugeKey = "key".repeat(12_000);
+    const result = formatValue([{ [hugeKey]: 1 }, { id: 2 }, { id: 3 }]);
+    expectBudget(result);
+    expect(result.structuredContent["value"]).toEqual([{}, { id: 2 }, { id: 3 }]);
+    expect(truncationInfoOf(result.structuredContent).cutsTruncated).toBe(true);
+  });
+
+  it("keeps both budgets and exact final sizes across mixed nested shapes", () => {
+    const units = ["ascii", "汉字", "😀", '"\\\n\u0000'];
+    for (let index = 0; index < 24; index += 1) {
+      const unit = units[index % units.length] ?? "";
+      const result = formatValue({
+        total: 100,
+        ["metadata/".repeat(index + 1)]: unit.repeat(index * 100),
+        groups: Array.from({ length: 100 }, (_, id) => ({
+          id,
+          content: unit.repeat(100 + index),
+          nodes: [{ enabled: true, name: `node-${id}` }],
+        })),
+      });
+      expectBudget(result);
+    }
+  });
+
+  it("repairs lone surrogates, preserves code points, and enforces byte limits independently", () => {
+    const normalized = formatValue({ lone: "a\ud800b\udc00", astral: "😀" });
+    expect(normalized.structuredContent["value"]).toEqual({ lone: "a�b�", astral: "😀" });
+    expectBudget(normalized);
+    for (const text of ["😀".repeat(30_000), "汉".repeat(23_000), "\ud800".repeat(23_000)]) {
+      const result = formatValue(text);
+      expectBudget(result);
+      const value = result.structuredContent["value"] as string;
+      expect(value.isWellFormed()).toBe(true);
+      expect(value.endsWith("\ud83d")).toBe(false);
+      const info = truncationInfoOf(result.structuredContent);
+      expect(info.originalBytes).toBeGreaterThan(DEFAULT_OUTPUT_MAX_BYTES);
+      expect(info.cuts).toContainEqual({
+        path: "/value",
+        kind: "string",
+        originalChars: text.toWellFormed().length,
+        retainedChars: value.length,
+      });
+    }
+    const bytesOnly = formatValue("汉".repeat(23_000));
+    expect(truncationInfoOf(bytesOnly.structuredContent).originalChars).toBeLessThan(
+      DEFAULT_OUTPUT_MAX_CHARS,
+    );
+  });
+
+  it("accounts for JSON escaping rather than raw string lengths", () => {
+    const value = '"\\\n\t\b\r\f\u0000'.repeat(7_000);
+    const original = formatValue(value, { truncate: false });
+    const result = formatValue({ content: value, id: 9 });
+    expectBudget(result);
+    expectBudget(original, true);
+    expect((result.structuredContent["value"] as { id: number }).id).toBe(9);
+    expect(truncationInfoOf(result.structuredContent).originalChars).toBeGreaterThan(value.length);
+  });
+
+  it("normalizes bigint, toJSON, circular references, shared values, unsupported values, and excessive depth", () => {
+    let calls = 0;
+    const shared = { count: 1n };
+    const cycle: Record<string, unknown> = { id: 1 };
+    cycle["self"] = cycle;
+    const depth: Record<string, unknown> = {};
+    let cursor = depth;
+    for (let index = 0; index < 150; index += 1) {
+      const next = {};
+      cursor["child"] = next;
+      cursor = next;
+    }
+    const result = formatValue({
+      shared,
+      again: shared,
+      cycle,
+      depth,
+      nothing: undefined,
+      fn: () => 1,
+      bad: [undefined, Number.NaN, Number.POSITIVE_INFINITY],
+      date: new Date("2026-01-01T00:00:00Z"),
+      custom: {
+        toJSON: () => {
+          calls += 1;
+          return { bigint: 3n };
+        },
+      },
+    });
+    expectBudget(result);
+    expect(result.structuredContent["value"]).toMatchObject({
+      shared: { count: "1" },
+      again: { count: "1" },
+      cycle: { id: 1, self: "[Circular]" },
+      bad: [null, null, null],
+      date: "2026-01-01T00:00:00.000Z",
+      custom: { bigint: "3" },
+    });
+    expect(result.text).toContain("[MaxDepth]");
+    expect(calls).toBe(1);
+    expect(
+      (result.structuredContent["value"] as Record<string, unknown>)["nothing"],
+    ).toBeUndefined();
+  });
+
+  it("caps cuts at forty and tracks omitted object keys without leaking secrets", () => {
+    const manyFields = Object.fromEntries(
+      Array.from({ length: 100 }, (_, index) => [`field-${index}`, "x".repeat(1_000)]),
+    );
+    const result = formatValue(manyFields);
+    expectBudget(result);
+    const info = truncationInfoOf(result.structuredContent);
+    expect(info.cuts).toHaveLength(40);
+    expect(info.cutsTruncated).toBe(true);
+    const secret = "private-fixture-secret";
+    const wide = Object.fromEntries(
+      Array.from({ length: 500 }, (_, index) => [`${secret}/${index}-${"k".repeat(100)}`, index]),
+    );
+    const omitted = formatValue({ total: 500, ...wide }, { secrets: [secret] });
+    expectBudget(omitted);
+    expect(omitted.text).not.toContain(secret);
+    expect((omitted.structuredContent["value"] as Record<string, unknown>)["total"]).toBe(500);
+    const objectCut = truncationInfoOf(omitted.structuredContent).cuts.find(
+      (cut): cut is Extract<TruncationCut, { kind: "object" }> => cut.kind === "object",
+    );
+    expect(objectCut).toBeDefined();
+    expect(objectCut?.originalKeys).toBe(501);
+    expect(objectCut?.retainedKeys).toBe(
+      Object.keys(omitted.structuredContent["value"] as object).length,
+    );
+    expect(objectCut?.omittedKeys?.length).toBeLessThanOrEqual(20);
+  });
+
+  it("redacts pattern secrets and values returned by toJSON before sizing or recording cuts", () => {
+    const secret = "fixture-explicit-secret";
+    const result = formatValue(
+      {
+        toJSON: () => ({
+          [secret]: "x".repeat(70_000),
+          content: `Bearer abcdef123 token=abcdef456 api_key=abcdef789 ${secret}`,
+        }),
+      },
+      { secrets: [secret] },
+    );
+    expectBudget(result);
+    for (const sensitive of [secret, "abcdef123", "abcdef456", "abcdef789"])
+      expect(result.text).not.toContain(sensitive);
+    expect(result.text).toContain("[REDACTED]");
+  });
+
+  it("reserves envelope, error, log, and diagnostic space when they crowd out the value", () => {
+    const result = formatValue(
+      { total: 200, resources: Array.from({ length: 200 }, (_, id) => ({ id, name: "resource" })) },
+      {
+        logs: ["\u0000".repeat(4_000)],
+        error: { kind: "script", message: "\u0000".repeat(4_000) },
+        ok: false,
+      },
+    );
+    expectBudget(result);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent["mode"]).toBe("execute");
+    const value = result.structuredContent["value"] as { total: number; resources: unknown[] };
+    expect(value.total).toBe(200);
+    expect(value.resources.length).toBeGreaterThan(0);
+    expectBudget(
+      formatValue("x", {
+        instance: "汉".repeat(80_000),
+        error: { kind: "汉".repeat(50_000), message: "error" },
+      }),
+    );
+    expectBudget(formatValue(undefined, { instance: "x".repeat(100_000) }));
+  });
+
+  it("enforces hard character and UTF-8 byte limits with truncate false", () => {
+    for (const value of ["x".repeat(200_000), "汉".repeat(90_000), "😀".repeat(90_000)]) {
+      const result = formatValue(value, { truncate: false });
+      expectBudget(result, true);
+      expect(result.structuredContent["truncated"]).toBe(true);
+      expect(truncationInfoOf(result.structuredContent).reason).toContain(
+        String(HARD_OUTPUT_MAX_CHARS),
+      );
+    }
+    const bytesOnly = formatValue("汉".repeat(90_000), { truncate: false });
+    const info = truncationInfoOf(bytesOnly.structuredContent);
+    expect(info.originalChars).toBeLessThan(HARD_OUTPUT_MAX_CHARS);
+    expect(info.originalBytes).toBeGreaterThan(HARD_OUTPUT_MAX_BYTES);
+  });
+
+  it("handles deeply nested oversized pointer paths and extremely long omitted keys within budget", () => {
+    const result = formatValue({ ["long-key".repeat(4_000)]: "x".repeat(60_000), total: 1 });
+    expectBudget(result);
+    expect((result.structuredContent["value"] as { total: number }).total).toBe(1);
+    expect(truncationInfoOf(result.structuredContent).cutsTruncated).toBe(true);
   });
 });
