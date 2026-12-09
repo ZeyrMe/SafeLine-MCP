@@ -6,9 +6,28 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    # Keep Node declarations aligned with the supported Node 24 baseline.
+    ignore:
+      - dependency-name: "@types/node"
+        versions: [">=25"]
+    groups:
+      mcp-schema:
+        patterns: ["@modelcontextprotocol/*", "zod"]
+        update-types: ["minor", "patch"]
+      vitest:
+        patterns: ["vitest", "@vitest/*"]
+      analysis-tools:
+        patterns: ["@biomejs/biome", "knip"]
+        update-types: ["minor", "patch"]
+    # pi-codemode, SSH, AJV, OpenAPI, and TypeScript stay independently reviewable.
     open-pull-requests-limit: 5
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      artifact-transfer:
+        patterns: ["actions/upload-artifact", "actions/download-artifact"]
     open-pull-requests-limit: 5

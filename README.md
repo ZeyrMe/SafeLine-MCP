@@ -276,6 +276,10 @@ Pass `--instance <json>` repeatedly (mutually exclusive with single-instance fla
 
 ## Documentation & Development
 
+Develop with current Node.js 24 LTS and the pinned native TypeScript compiler. Runtime support
+starts at Node.js 24.0.0; Node declarations stay on 24.x. See the
+[toolchain, CI, and dependency policy](docs/testing-and-performance.md#toolchain--runtime-policy).
+
 | Document                                                           | Purpose                                                                            |
 | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
 | [docs/architecture.md](docs/architecture.md)                       | Trust boundaries, SSH tunneling, SafeLine envelope quirks, and Code Mode isolation |
@@ -290,7 +294,7 @@ corepack pnpm install --frozen-lockfile
 corepack pnpm run check        # Biome format/lint + tsc + knip + Vitest coverage
 corepack pnpm run test:e2e     # Spawned STDIO & HTTP/HTTPS/SSH2 E2E suite
 corepack pnpm run build        # Compile dist/
-corepack pnpm run verify:pack  # Pack tarball, install cleanly, and verify STDIO MCP
+corepack pnpm run verify:pack  # Install the exact tarball; verify both tool modes and QuickJS over STDIO
 ```
 
 ## License

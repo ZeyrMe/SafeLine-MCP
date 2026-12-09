@@ -1,24 +1,81 @@
 # Testing, Supply Chain & Performance Benchmarks
 
+## Toolchain & Runtime Policy
+
+Use current stable Node.js 24 LTS for development. The runtime floor remains `>=24.0.0`,
+and `@types/node` stays on 24.x independently of the development runtime. Node declarations can
+describe APIs added in later 24.x releases; the minimum-version CI job is the runtime check.
+CI runs the full quality, E2E, build, and exact-package gates on current Node 24 on Linux,
+macOS, and Windows, and on Linux with Node 24.0.0 and current Node 26. Node 26 is a forward
+compatibility check; it does not change the development baseline.
+
+The Node 24.0.0 CI job updates its bundled Corepack to `0.34.7` before installing dependencies:
+the bundled `0.32.0` assumes pnpm's old JavaScript entrypoint and cannot launch pnpm 12 from a cold
+cache. Corepack 0.34.7 supports both Node 24.0.0 and native pnpm; newer Corepack lines require a
+later Node minor. This is a development-tool requirement, not a package runtime dependency.
+
+TypeScript `7.0.2` is the stable native compiler selected after strict compilation with both
+`6.0.3` and `7.0.2`. All strict options remain enabled, including `skipLibCheck: false`;
+ES2024, NodeNext, declaration emission, and source maps remain configured. The JavaScript and
+declaration outputs were identical to 5.9.3 on the migration baseline; native source maps have
+minor mapping differences. The native compiler's platform packages are optional development
+dependencies, selected by pnpm for the host. They do not enter the consumer package dependency
+graph and need no install-script permission or release-age exception.
+
+The repository does not consume the JavaScript TypeScript Compiler API. Knip 6 uses Oxc for
+parsing and resolution; Vitest/Vite and Biome do not use the project's compiler for their analysis.
+Check actual imports and call sites when adding tools: TypeScript 7's `unstable/*` APIs are not
+compatible replacements for the old `typescript` API. Do not introduce a second compiler solely
+to satisfy a new tool without reviewing its maintenance cost. The SDK v2 migration remains a
+separate task and has no TypeScript 7 prerequisite. See the official
+[TypeScript 6 transition notes](https://devblogs.microsoft.com/typescript/announcing-typescript-6-0/)
+and [TypeScript 7 announcement](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/).
+
+### Dependency Updates
+
+Dependabot checks npm and GitHub Actions weekly, with a seven-day version-update cooldown for
+both ecosystems. Minor/patch MCP schema updates are reviewed together (`@modelcontextprotocol/*`
+and Zod), Vitest and its coverage packages update together, and minor/patch Biome and Knip updates
+share a group. TypeScript, pi-codemode, SSH, AJV, and OpenAPI conversion updates remain independent;
+major updates are independently reviewable except for tightly coupled Vitest and artifact pairs.
+Node type versions `>=25` are excluded until the supported Node baseline deliberately changes.
+Artifact upload/download Actions are updated together, while other release and security Actions
+remain separate, always pinned to full commit SHAs with version comments. No automatic merge is
+configured.
+
+These groups apply to version updates. Dependabot security updates remain separate and have no
+cooldown; repository security-alert/update settings still control their availability. pnpm's
+install-time policy applies to every resolved dependency, including security-update PRs and native
+optional packages, and revalidates frozen lockfiles. A security PR does not bypass the seven-day
+install policy: urgent exceptions require a deliberate policy decision, never an implicit bypass.
+GitHub Actions supports `cooldown.default-days`; see the
+[official options reference](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference#cooldown).
+
 ## Test Suites & Quality Gates
 
 The `test`, `test:coverage`, and `test:e2e` scripts build the CLI before running Vitest, so the STDIO E2E tests work from a fresh checkout and exercise current build output.
 
 `corepack pnpm run check` also runs `test:performance` after the coverage suite exits. This builds the CLI and runs `scripts/benchmark-output.mjs` and `scripts/benchmark-conventional-tools.mjs` in separate Node processes against compiled output, without coverage instrumentation or concurrent Vitest workers. The three truncation fixtures retain the P95 `< 20 ms` gate and the linear-scaling check (four times the input must take less than six times the median plus 1 ms), using 40 samples after 10 warmups. The conventional benchmark checks union deduplication, unique stable names, lower union payload than duplicated per-instance registration, and a generation median below 250 ms. Run `corepack pnpm run test:performance` to repeat these gates independently.
 
-| Command                           | Scope                                                | Pass Criteria                                                                                                                                                             |
-| --------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `corepack pnpm run format:check`  | Biome 2.6.9 formatting                               | Zero diffs (`LF`, 2 spaces, width 100)                                                                                                                                    |
-| `corepack pnpm run lint`          | Biome 2.6.9 lint                                     | Zero errors/warnings                                                                                                                                                      |
-| `corepack pnpm run typecheck`     | `tsc -p tsconfig.json --noEmit`                      | Zero errors under strict TS (`skipLibCheck: false`, `exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`)                                                 |
-| `corepack pnpm run knip`          | Unused files, deps, exports                          | Zero unused exports/dependencies                                                                                                                                          |
-| `corepack pnpm run test:coverage` | All unit/integration/E2E suites (`310` tests)        | Global `lines >= 85%` (`90.22%`), `stmts >= 85%` (`89.83%`), `funcs >= 85%` (`92.81%`), `branches >= 80%` (`83.14%`); `src/security/**/*.ts` `branches >= 95%` (`95.31%`) |
-| `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2             | Full Code Mode flow plus conventional `--codemode=false` tool discovery and invocation                                                                                    |
-| `corepack pnpm run verify:pack`   | `pnpm pack` -> clean temp `npm install` -> STDIO MCP | Valid tarball whitelist (`58` files, `zeyrme-safeline-mcp-1.0.0.tgz`), LF shebang, `0755` bin, default `tools/list` = `["execute", "instances", "search"]`                |
+| Command                           | Scope                                                                 | Pass Criteria                                                                                                                                                                             |
+| --------------------------------- | --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `corepack pnpm run format:check`  | Biome 2.6.9 formatting                                                | Zero diffs (`LF`, 2 spaces, width 100)                                                                                                                                                    |
+| `corepack pnpm run lint`          | Biome 2.6.9 lint                                                      | Zero errors/warnings                                                                                                                                                                      |
+| `corepack pnpm run typecheck`     | `tsc -p tsconfig.json --noEmit`                                       | Zero errors under strict TS (`skipLibCheck: false`, `exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`)                                                                 |
+| `corepack pnpm run knip`          | Unused files, deps, exports                                           | Zero unused exports/dependencies                                                                                                                                                          |
+| `corepack pnpm run test:coverage` | All unit/integration/E2E and artifact-integrity suites                | Global `lines >= 85%`, `statements >= 85%`, `functions >= 85%`, `branches >= 80%`; `src/security/**/*.ts` `branches >= 95%`. Current counts and results are emitted by Vitest.            |
+| `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2                              | Full Code Mode flow plus conventional `--codemode=false` tool discovery and invocation                                                                                                    |
+| `corepack pnpm run verify:pack`   | Exact `pnpm pack` tarball -> clean temp consumer install -> STDIO MCP | Required/forbidden files, LF shebang, executable bin, three-tool default, QuickJS discovery and request execution, conventional invocation, clean EOF shutdown, unchanged archive digest. |
 
 ## Release Procedure
 
-Release builds use Node.js 24 and `corepack pnpm`. Run **Release** manually with `publish=false` and no tag to verify the current `main` commit and download the `release-artifacts` artifact without publishing. The selected commit must belong to `main` and have a successful push CI run. The workflow packs once, then installs and verifies that exact tarball with `corepack pnpm run verify:pack path/to/package.tgz`; it also produces an SPDX SBOM and SHA-256 manifests.
+Release builds use Node.js 24 and `corepack pnpm`. Run **Release** manually with `publish=false` and no tag to verify the current `main` commit. Manual and tag-triggered runs require a commit belonging to `main` with successful push CI. PR runs instead verify the exact PR head, explicitly set `publish=false`, and cannot enter the publish job.
+
+Both paths build, pack once, install and test the exact tarball, generate the SPDX SBOM and SHA-256 manifests, upload the four-file `release-artifacts` archive, and download it by immutable artifact ID into an independent read-only job. That job checks the flat file inventory, regular files, exact LF checksum manifests, and SPDX JSON; it installs and tests the downloaded tarball and rechecks the digests. It has only `contents: read`, no npm registry authentication, publishing environment, OIDC permission, or release write access. Publishing depends on its success and revalidates the same artifact before publishing that exact tarball, without repacking.
+
+Artifact Actions use Node 24 and require Actions Runner `>=2.327.1`; current hosted runners meet this requirement. Upload retains the existing zipped format, and download uses `digest-mismatch: error`. Inner SHA-256 checks are a separate boundary from the archive digest. Missing/corrupted files, mismatched manifests, nested/extra files, path substitution, and links fail closed. Local payload directories are cleaned with `always()` steps on success, failure, or cancellation (force-terminated hosted jobs also discard their runner); workflow artifacts expire after seven days. The Gitleaks SARIF upload/download path additionally compares the report byte for byte, including when scanning finds a secret.
+
+To verify a downloaded release manually, run `node scripts/verify-artifacts.mjs path/to/artifact zeyrme-safeline-mcp-X.Y.Z.tgz`, then `corepack pnpm run verify:pack path/to/artifact/zeyrme-safeline-mcp-X.Y.Z.tgz`. The latter creates and removes its own clean temporary install. No verification path invokes npm publish or creates tags/releases.
 
 For the first npm publication, verify the downloaded checksums and use an npm account authorized for the `@zeyrme` scope with 2FA to publish the verified tarball: `npm publish path/to/zeyrme-safeline-mcp-1.0.0.tgz --access public`. A local bootstrap publication does not carry GitHub Actions provenance. Do not rebuild the tarball between verification and publication. Enable Private Vulnerability Reporting before publishing, as required by `SECURITY.md`.
 
@@ -31,10 +88,10 @@ The publish job checks SHA-256 manifests and refuses to reuse an existing npm ve
 ## Supply-Chain & License Verification
 
 - **Package manager**: `pnpm@12.26.0` pinned via `packageManager` and `.node-version` (`24`).
-- **Workspace policy (`pnpm-workspace.yaml`)**: `minimumReleaseAge: 10080` (7 days), `minimumReleaseAgeStrict: true`, `trustPolicy: no-downgrade`, `blockExoticSubdeps: true`, `strictDepBuilds: true`, `allowBuilds: { ssh2: false, cpu-features: false }`, `verifyStoreIntegrity: true`, `strictPeerDependencies: true`.
+- **Workspace policy (`pnpm-workspace.yaml`)**: `minimumReleaseAge: 10080` (7 days), `minimumReleaseAgeStrict: true`, `minimumReleaseAgeIgnoreMissingTime: false`, `trustPolicy: no-downgrade`, `trustLockfile: false`, `blockExoticSubdeps: true`, `strictDepBuilds: true`, `allowBuilds: { ssh2: false, cpu-features: false }`, `verifyStoreIntegrity: true`, `strictPeerDependencies: true`, `saveExact: true`; CI uses frozen lockfiles.
 - **Audits**:
   - `corepack pnpm audit --prod --registry=https://registry.npmjs.org` — 0 known vulnerabilities.
-  - `corepack pnpm audit signatures --registry=https://registry.npmjs.org` — 313 packages with verified registry signatures.
+  - `corepack pnpm audit signatures --registry=https://registry.npmjs.org` — 333 packages with verified registry signatures.
   - `corepack pnpm licenses list --prod --json` — 142 production package entries (`117 MIT`, `10 BSD-3-Clause`, `12 ISC`, `2 BSD-2-Clause`, `1 Unlicense`); zero copyleft dependencies.
 - **SBOM**: Generated in `.github/workflows/release.yml` via `anchore/sbom-action` (`spdx-json`) alongside SHA-256 manifests (`syft`/`cdxgen` are not pre-installed in the local dev container).
 - **CI secret scanning**: Gitleaks `8.24.3` is downloaded with a pinned SHA-256 checksum and scans the complete history reachable from the checked-out commit, including the root commit, on both pushes and pull requests. `.gitleaksignore` identifies reviewed synthetic redaction-test findings by commit, file, rule, and line. Redacted SARIF reports are retained as workflow artifacts for 7 days; detected secrets or scanner errors fail the job.

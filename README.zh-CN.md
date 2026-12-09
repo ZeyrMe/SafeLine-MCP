@@ -276,6 +276,10 @@ npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443 --codemode=false
 
 ## 文档与开发
 
+开发使用最新稳定 Node.js 24 LTS 与锁定的原生 TypeScript 编译器。运行时最低支持
+Node.js 24.0.0，Node 类型定义保持在 24.x。工具链、CI 与依赖维护策略见
+[测试与供应链文档](docs/testing-and-performance.md#toolchain--runtime-policy)。
+
 | 文档                                                               | 说明                                                         |
 | ------------------------------------------------------------------ | ------------------------------------------------------------ |
 | [docs/architecture.md](docs/architecture.md)                       | 信任边界、SSH 隧道机制、雷池双层响应与 Code Mode 隔离        |
@@ -290,7 +294,7 @@ corepack pnpm install --frozen-lockfile
 corepack pnpm run check        # Biome 格式/Lint + tsc + knip + Vitest 覆盖率
 corepack pnpm run test:e2e     # STDIO 与 HTTP/HTTPS/SSH2 端到端测试
 corepack pnpm run build        # 编译 dist/
-corepack pnpm run verify:pack  # 本地打包、干净目录安装并验证 MCP STDIO 握手
+corepack pnpm run verify:pack  # 精确 tarball 安装；通过 STDIO 验证两种工具模式与 QuickJS
 ```
 
 ## 许可证

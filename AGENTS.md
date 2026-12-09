@@ -2,6 +2,8 @@
 
 Always invoke pnpm via `corepack pnpm` so `pnpm@12.26.0` (from `packageManager`) enforces `pnpm-workspace.yaml` rules instead of a mismatched global binary.
 
+Keep runtime support at Node.js `>=24.0.0` and `@types/node` on 24.x. Before compiler or dependency-policy changes, read [docs/testing-and-performance.md](docs/testing-and-performance.md#toolchain--runtime-policy); TypeScript 7's unstable API is not a replacement for the JavaScript Compiler API.
+
 ## Verification Gates
 
 Run before every commit or handoff:
