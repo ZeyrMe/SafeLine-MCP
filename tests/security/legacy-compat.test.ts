@@ -37,9 +37,17 @@ function swaggerDocument(paths: SwaggerPaths, version: string): string {
 const LEGACY_PATHS: SwaggerPaths = {
   "/stat/basic/access": { get: operation("Legacy basic access statistics") },
   "/stat/basic/attack": { get: operation("Legacy basic attack statistics") },
+  "/stat/basic/error_status_code": {
+    get: operation("Legacy basic error status-code statistics"),
+  },
+  "/stat/basic/location": { get: operation("Legacy basic geolocation statistics") },
   "/business/audit_log": { get: operation("Legacy audit log listing") },
   "/commercial/block_page": { get: operation("Legacy block page content") },
+  "/commercial/block_page_list": { get: operation("Legacy block page type listing") },
+  "/commercial/syslog": { put: operation("Legacy syslog config update") },
   "/open/dashboard/intercepts": { get: operation("Legacy dashboard intercepts") },
+  "/open/dashboard/requests": { get: operation("Legacy dashboard requests") },
+  "/open/dashboard/user/counts": { get: operation("Legacy dashboard user counts") },
   "/alarm/test": { post: operation("Legacy alarm test probe") },
   "/commercial/skynet/rule": { put: operation("Legacy skynet rule update") },
   "/open/acl/relieve": { put: operation("Legacy rate-limit relieve") },
@@ -61,6 +69,7 @@ const CURRENT_PATHS: SwaggerPaths = {
   "/commercial/alarm/test": { post: operation("Alarm test probe") },
   "/open/skynet/rule": { put: operation("Skynet rule update") },
   "/acl/relieve": { put: operation("Rate-limit relieve") },
+  "/commercial/syslog": { post: operation("Syslog config update") },
   "/open/mcp": { get: operation("MCP config"), post: operation("MCP update") },
   "/commercial/dashboard/token": { post: operation("Dashboard token") },
   "/open/system/network_proxy": {
@@ -135,14 +144,20 @@ describe("legacy SafeLine API compatibility", () => {
     expect(visible).toEqual([
       "GET /api/business/audit_log",
       "GET /api/commercial/block_page",
+      "GET /api/commercial/block_page_list",
       "GET /api/open/dashboard/intercepts",
+      "GET /api/open/dashboard/requests",
+      "GET /api/open/dashboard/user/counts",
       "GET /api/stat/basic/access",
       "GET /api/stat/basic/attack",
+      "GET /api/stat/basic/error_status_code",
+      "GET /api/stat/basic/location",
       "POST /api/alarm/test",
       "PUT /api/commercial/skynet/rule",
+      "PUT /api/commercial/syslog",
       "PUT /api/open/acl/relieve",
     ]);
-    expect(index.totalDiscovered).toBe(14);
+    expect(index.totalDiscovered).toBe(20);
     expect(index.skippedOperations).toBe(0);
   });
 
@@ -163,7 +178,7 @@ describe("legacy SafeLine API compatibility", () => {
         expect(visible, `${key} must stay hidden (${permission})`).not.toContain(key);
       }
       expect(toApiCatalog("legacy", permission, index).operations).toHaveLength(
-        permission === "full" ? 8 : 5,
+        permission === "full" ? 14 : 10,
       );
       for (const key of deniedLegacy) {
         const [method, path] = key.split(" ") as [HttpMethod, string];
@@ -182,6 +197,7 @@ describe("legacy SafeLine API compatibility", () => {
       "GET /api/open/events",
       "GET /api/stat/advance/access",
       "POST /api/commercial/alarm/test",
+      "POST /api/commercial/syslog",
       "POST /api/open/site",
       "PUT /api/acl/relieve",
       "PUT /api/open/skynet/rule",
@@ -269,7 +285,9 @@ describe("legacy SafeLine API compatibility", () => {
 
     try {
       await manager.initializeAll();
-      expect(manager.getStatuses().map((status) => status.availableOperations)).toEqual([5, 4, 9]);
+      expect(manager.getStatuses().map((status) => status.availableOperations)).toEqual([
+        10, 4, 14,
+      ]);
 
       const legacy = await manager.getSearchContext("legacy");
       const current = await manager.getSearchContext("current");
@@ -283,9 +301,14 @@ describe("legacy SafeLine API compatibility", () => {
       ).toEqual([
         "/api/business/audit_log",
         "/api/commercial/block_page",
+        "/api/commercial/block_page_list",
         "/api/open/dashboard/intercepts",
+        "/api/open/dashboard/requests",
+        "/api/open/dashboard/user/counts",
         "/api/stat/basic/access",
         "/api/stat/basic/attack",
+        "/api/stat/basic/error_status_code",
+        "/api/stat/basic/location",
       ]);
       expect(
         current
@@ -298,8 +321,8 @@ describe("legacy SafeLine API compatibility", () => {
         "/api/open/events",
         "/api/stat/advance/access",
       ]);
-      expect(mixed.catalog().totalOperations).toBe(9);
-      expect(mixed.catalog({ path: "/api/stat/basic/" }).matchedOperations).toBe(2);
+      expect(mixed.catalog().totalOperations).toBe(14);
+      expect(mixed.catalog({ path: "/api/stat/basic/" }).matchedOperations).toBe(4);
       expect(mixed.catalog({ path: "/api/stat/advance/" }).matchedOperations).toBe(1);
 
       expect(legacy.operation("GET", "/api/stat/basic/access")?.tier).toBe("readonly");
@@ -344,6 +367,7 @@ describe("legacy SafeLine API compatibility", () => {
       const legacyFull = [
         "POST /api/alarm/test",
         "PUT /api/commercial/skynet/rule",
+        "PUT /api/commercial/syslog",
         "PUT /api/open/acl/relieve",
       ] as const;
       for (const key of legacyFull) {
@@ -360,7 +384,7 @@ describe("legacy SafeLine API compatibility", () => {
       }
 
       // Full: legacy mutations become visible and executable.
-      expect(fullContext.catalog({ tier: "full" }).matchedOperations).toBe(3);
+      expect(fullContext.catalog({ tier: "full" }).matchedOperations).toBe(4);
       for (const key of legacyFull) {
         const [method, path] = key.split(" ") as [HttpMethod, string];
         expect(fullContext.operation(method, path)?.tier).toBe("full");
@@ -398,9 +422,156 @@ describe("legacy SafeLine API compatibility", () => {
           path: "/api/commercial/dashboard/token",
         }),
       ).rejects.toThrow(/No operation matches/);
+
+      // No denied or unknown legacy operation ever reaches the upstream client.
+      expect(requestSpy).toHaveBeenCalledTimes(1 + legacyFull.length);
+      for (const call of requestSpy.mock.calls) {
+        expect(call[0].allowRetry).toBe(call[0].method === "GET");
+      }
     } finally {
       await readonlyManager.close();
       await fullManager.close();
+    }
+  });
+
+  it("cannot bypass denied legacy endpoints through path, method, or case variations", async () => {
+    const requestSpy = vi.fn<SafeLineClient["request"]>(async () => {
+      throw new Error("upstream must never be reached");
+    });
+    const manager = makeManager({ legacy: LEGACY_ONLY_SWAGGER }, "full", requestSpy);
+
+    try {
+      await manager.initializeAll();
+      const context = await manager.getSearchContext("legacy");
+
+      const attempts: readonly [HttpMethod, string][] = [
+        ["GET", "/api/alarm"],
+        ["GET", "/api/ALARM"],
+        ["GET", "/api/alarm/"],
+        ["POST", "/api/alarm"],
+        ["DELETE", "/api/alarm"],
+        ["GET", "/api/mcp"],
+        ["PUT", "/api/mcp"],
+        ["POST", "/api/api/commercial/dashboard/token"],
+        ["POST", "/api/api//commercial/dashboard/token"],
+        ["POST", "/API/API/commercial/dashboard/token"],
+        ["GET", "/api/open/system/network_proxy"],
+        ["POST", "/api/open/system/network_proxy"],
+        ["PUT", "/api/open/system/network_proxy"],
+        ["GET", "/api/stat/basic/../basic/access/../unknown"],
+      ];
+
+      for (const [method, path] of attempts) {
+        await expect(
+          manager.executeRequest("legacy", { method, path }),
+          `Expected ${method} ${path} to be rejected`,
+        ).rejects.toThrow();
+      }
+      expect(requestSpy).not.toHaveBeenCalled();
+
+      // Denied entries never surface through any derived surface either.
+      for (const [method, path] of attempts) {
+        expect(context.operation(method, path)).toBeNull();
+      }
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it("keeps execution isolated across mixed-version instances in one manager", async () => {
+    const spies = {
+      legacy: vi.fn<SafeLineClient["request"]>(async (request) => ({
+        status: 200,
+        headers: {},
+        data: { instance: "legacy", path: request.path },
+        rawBytes: 32,
+        contentType: "application/json",
+      })),
+      current: vi.fn<SafeLineClient["request"]>(async (request) => ({
+        status: 200,
+        headers: {},
+        data: { instance: "current", path: request.path },
+        rawBytes: 32,
+        contentType: "application/json",
+      })),
+    };
+    const manager = new InstanceManager(
+      [
+        makeConfig({ name: "legacy", permission: "full" }),
+        makeConfig({ name: "current", permission: "readonly" }),
+      ],
+      {
+        clientFactory: (config) => ({
+          async fetchText(path) {
+            if (path !== "/swagger/doc.json") {
+              return { status: 404, contentType: "text/plain", text: "" };
+            }
+            const text = config.name === "legacy" ? LEGACY_ONLY_SWAGGER : CURRENT_ONLY_SWAGGER;
+            return { status: 200, contentType: "application/json", text };
+          },
+          request: spies[config.name as keyof typeof spies],
+          async close() {},
+        }),
+      },
+    );
+
+    try {
+      await manager.initializeAll();
+      expect(manager.getPermission("legacy")).toBe("full");
+      expect(manager.getPermission("current")).toBe("readonly");
+
+      // Each instance routes to its own client and its own document.
+      const legacyRead = await manager.executeRequest("legacy", {
+        method: "GET",
+        path: "/api/stat/basic/access",
+      });
+      expect(legacyRead.data).toEqual({ instance: "legacy", path: "/api/stat/basic/access" });
+      expect(spies.legacy).toHaveBeenCalledTimes(1);
+      expect(spies.current).not.toHaveBeenCalled();
+
+      const currentRead = await manager.executeRequest("current", {
+        method: "GET",
+        path: "/api/stat/advance/access",
+      });
+      expect(currentRead.data).toEqual({ instance: "current", path: "/api/stat/advance/access" });
+      expect(spies.current).toHaveBeenCalledTimes(1);
+
+      // Cross-instance index bleed: a path only the other version declares is rejected.
+      await expect(
+        manager.executeRequest("current", { method: "GET", path: "/api/stat/basic/access" }),
+      ).rejects.toThrow(/No operation matches/);
+      await expect(
+        manager.executeRequest("legacy", { method: "GET", path: "/api/stat/advance/access" }),
+      ).rejects.toThrow(/No operation matches/);
+
+      // Permission bleed: the readonly instance rejects the current syslog mutation it does
+      // declare, and never matches the legacy-only PUT method variant.
+      await expect(
+        manager.executeRequest("current", { method: "POST", path: "/api/commercial/syslog" }),
+      ).rejects.toThrow(/requires full permission/);
+      await expect(
+        manager.executeRequest("current", { method: "PUT", path: "/api/commercial/syslog" }),
+      ).rejects.toThrow(/No operation matches/);
+      const legacyWrite = await manager.executeRequest("legacy", {
+        method: "PUT",
+        path: "/api/commercial/syslog",
+      });
+      expect(legacyWrite.data).toEqual({
+        instance: "legacy",
+        path: "/api/commercial/syslog",
+      });
+
+      // Catalog and operation lookup stay per instance and per permission.
+      const legacyContext = await manager.getSearchContext("legacy");
+      const currentContext = await manager.getSearchContext("current");
+      expect(legacyContext.operation("PUT", "/api/commercial/syslog")?.tier).toBe("full");
+      expect(currentContext.operation("PUT", "/api/commercial/syslog")).toBeNull();
+      expect(currentContext.catalog({ tier: "full" }).matchedOperations).toBe(0);
+      expect(legacyContext.catalog({ tier: "full" }).matchedOperations).toBe(4);
+      expect(spies.legacy).toHaveBeenCalledTimes(2);
+      expect(spies.current).toHaveBeenCalledTimes(1);
+    } finally {
+      await manager.close();
     }
   });
 });
