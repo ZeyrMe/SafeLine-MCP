@@ -8,7 +8,7 @@ describe("CLI runner", () => {
   });
 
   it("exposes package version", () => {
-    expect(getPackageVersion()).toBe("1.1.0");
+    expect(getPackageVersion()).toBe("1.1.1");
   });
 
   it("handles --version and --help cleanly via CliExitError", async () => {

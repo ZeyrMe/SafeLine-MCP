@@ -250,6 +250,31 @@ jobs:
           TARBALL: ${{ needs.prepare-and-verify.outputs.tarball }}
         run: corepack pnpm run verify:pack "release-artifacts/$TARBALL"
 
+      - name: Dry-run npm publication of the exact downloaded tarball
+        shell: bash
+        env:
+          TARBALL: ${{ needs.prepare-and-verify.outputs.tarball }}
+          VERSION: ${{ needs.prepare-and-verify.outputs.version }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          import { resolve } from 'node:path';
+          const tarball = resolve('release-artifacts', process.env.TARBALL);
+          const integrity = 'sha512-' + createHash('sha512').update(readFileSync(tarball)).digest('base64');
+          // --force is confined to dry-run so already-published versions can be verified too.
+          const report = JSON.parse(execFileSync('npm', [
+            'publish', tarball, '--dry-run', '--force', '--ignore-scripts',
+            '--provenance', '--access', 'public', '--json',
+          ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }));
+          const result = report['@zeyrme/safeline-mcp'];
+          if (result?.name !== '@zeyrme/safeline-mcp' || result.version !== process.env.VERSION || result.integrity !== integrity) {
+            throw new Error('npm publish dry-run did not use the exact verified tarball.');
+          }
+          console.log(`npm publish dry-run verified ${result.name}@${result.version} and SHA-512 integrity.`);
+          NODE
+
       - name: Recheck artifacts after installation
         env:
           TARBALL: ${{ needs.prepare-and-verify.outputs.tarball }}
@@ -304,12 +329,14 @@ jobs:
           import { execFileSync } from 'node:child_process';
           import { createHash } from 'node:crypto';
           import { readFileSync } from 'node:fs';
+          import { resolve } from 'node:path';
           const npmVersion = execFileSync('npm', ['--version'], { encoding: 'utf8' }).trim();
           const [major, minor, patch] = npmVersion.split('.').map(Number);
           if (major < 11 || (major === 11 && (minor < 5 || (minor === 5 && patch < 1)))) {
             throw new Error(`npm >= 11.5.1 is required for OIDC (found ${npmVersion}).`);
           }
-          const tarball = `release-artifacts/${process.env.TARBALL}`;
+          // A bare relative path can be parsed as GitHub's owner/repo shorthand.
+          const tarball = resolve('release-artifacts', process.env.TARBALL);
           const name = '@zeyrme/safeline-mcp';
           const version = process.env.VERSION;
           const integrity = 'sha512-' + createHash('sha512').update(readFileSync(tarball)).digest('base64');

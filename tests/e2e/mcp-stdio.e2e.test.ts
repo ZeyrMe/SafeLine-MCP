@@ -164,7 +164,7 @@ describe("MCP STDIO end-to-end", () => {
     const version = execFileSync(process.execPath, [CLI_ENTRY, "--version"], {
       encoding: "utf8",
     }).trim();
-    expect(version).toBe("1.1.0");
+    expect(version).toBe("1.1.1");
 
     const help = execFileSync(process.execPath, [CLI_ENTRY, "--help"], {
       encoding: "utf8",
