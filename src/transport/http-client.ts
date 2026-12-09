@@ -144,6 +144,11 @@ class SafeLineClientImplementation implements SafeLineClient {
       this.#channels,
       options.ca,
     );
+    // Closing active sockets can make the Agent allocate a replacement for an
+    // already-aborted queued request. Do not retain sockets released after close.
+    this.#agent?.on("free", (socket: Duplex) => {
+      if (this.#closed) socket.destroy();
+    });
   }
 
   public async request(input: {

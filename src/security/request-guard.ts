@@ -562,6 +562,15 @@ function coercePathParam(schema: JsonSchema, rawValue: string): string | number 
       return false;
     }
   }
+  // Reference validation siblings are expanded as conjunctions. Use their
+  // types only as coercion hints; Ajv still checks the complete schema.
+  const allOf = isPlainSchemaObject(schema) ? schema["allOf"] : undefined;
+  if (Array.isArray(allOf)) {
+    for (const branch of allOf) {
+      const coerced = coercePathParam(branch as JsonSchema, rawValue);
+      if (typeof coerced !== "string") return coerced;
+    }
+  }
   return rawValue;
 }
 

@@ -1000,10 +1000,18 @@ describe("transport HTTP/HTTPS/SSH integration", () => {
       // The 9th queued POST must never reach the server after close()
       await new Promise((r) => setTimeout(r, 50));
       expect(arrived).toBe(8);
+      // Newer Node versions can allocate a replacement socket while aborting
+      // the queue. Even an unused connection must be gone after client.close().
+      const connections = await new Promise<number>((resolve, reject) => {
+        srv.server.getConnections((error, count) => (error ? reject(error) : resolve(count)));
+      });
+      expect(connections).toBe(0);
     } finally {
+      await client.close();
       for (const h of heldResponses) {
         h.end();
       }
+      srv.server.closeAllConnections();
       await srv.close();
     }
 

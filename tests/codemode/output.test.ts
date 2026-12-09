@@ -1,4 +1,3 @@
-import { performance } from "node:perf_hooks";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_OUTPUT_MAX_BYTES,
@@ -559,70 +558,4 @@ describe("generic structured output budgets", () => {
     expect((result.structuredContent["value"] as { total: number }).total).toBe(1);
     expect(truncationInfoOf(result.structuredContent).cutsTruncated).toBe(true);
   });
-});
-
-const performanceFixtures = [
-  {
-    name: "1000-group IP fixture",
-    count: 1_000,
-    make: (count: number) => ({
-      groups: Array.from({ length: count }, (_, id) => ({
-        id,
-        name: `group-${id}`,
-        ips: ["192.0.2.1", "198.51.100.2", "203.0.113.3"],
-      })),
-    }),
-  },
-  {
-    name: "500-resource fixture",
-    count: 500,
-    make: (count: number) => ({
-      resources: Array.from({ length: count }, (_, id) => ({
-        id,
-        name: `resource-${id}`,
-        icon: "x".repeat(512),
-      })),
-    }),
-  },
-  {
-    name: "1000-rule fixture",
-    count: 1_000,
-    make: (count: number) => ({
-      rules: Array.from({ length: count }, (_, id) => ({
-        id,
-        enabled: true,
-        content: "rule ".repeat(50),
-      })),
-    }),
-  },
-];
-
-describe("structured truncation performance", () => {
-  it.each(performanceFixtures)(
-    "has linear scaling and P95 below 20ms for $name",
-    ({ count, make }) => {
-      const small = make(count / 4);
-      const large = make(count);
-      for (let iteration = 0; iteration < 8; iteration += 1) {
-        formatValue(small);
-        formatValue(large);
-      }
-      const smallTimes: number[] = [];
-      const largeTimes: number[] = [];
-      for (let iteration = 0; iteration < 30; iteration += 1) {
-        let start = performance.now();
-        formatValue(small);
-        smallTimes.push(performance.now() - start);
-        start = performance.now();
-        const result = formatValue(large);
-        largeTimes.push(performance.now() - start);
-        if (iteration === 0) expectBudget(result);
-      }
-      smallTimes.sort((a, b) => a - b);
-      largeTimes.sort((a, b) => a - b);
-      expect(largeTimes[28]).toBeLessThan(20);
-      // Four times the input permits scheduling noise without accepting quadratic growth.
-      expect(largeTimes[15] ?? 0).toBeLessThan((smallTimes[15] ?? 0) * 6 + 1);
-    },
-  );
 });

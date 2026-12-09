@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildOpenApiIndex } from "../../src/openapi/converter.js";
 import {
   RequestGuardError,
   type TierCheckResult,
@@ -1079,6 +1080,87 @@ describe("deterministic seeded fuzz", () => {
 });
 
 describe("validateAndPrepareRequest - method disambiguation and path param types", () => {
+  it.each([
+    {
+      type: "integer",
+      sibling: { minimum: 1 },
+      valid: "42",
+      invalid: ["0", "1.5", "abc", "99999999999999999999"],
+    },
+    { type: "number", sibling: { minimum: 1 }, valid: "1.5", invalid: ["0", "Infinity"] },
+    { type: "boolean", sibling: { enum: [true] }, valid: "true", invalid: ["false", "maybe"] },
+    { type: "boolean", sibling: { enum: [false] }, valid: "false", invalid: ["true"] },
+    { type: "string", sibling: { pattern: "^[a-z]+$" }, valid: "label", invalid: ["42"] },
+  ])(
+    "validates $type path references with validation siblings",
+    async ({ type, sibling, valid, invalid }) => {
+      const index = await buildOpenApiIndex(
+        {
+          openapi: "3.1.0",
+          info: { title: "Path coercion regression", version: "1" },
+          components: {
+            schemas: {
+              Base: { type },
+              Parameter: { $ref: "#/components/schemas/Base", ...sibling },
+            },
+          },
+          paths: {
+            "/api/open/site/{id}": {
+              get: {
+                parameters: [
+                  {
+                    name: "id",
+                    in: "path",
+                    required: true,
+                    schema: { $ref: "#/components/schemas/Parameter", ...sibling },
+                  },
+                ],
+                responses: { "200": { description: "ok" } },
+              },
+            },
+          },
+        },
+        { resolveTier: () => ({ allowed: true, tier: "readonly", category: "test" }) },
+      );
+      expect(index.operations).toHaveLength(1);
+      expect(index.operations[0]?.parameters[0]?.schema).toHaveProperty("allOf");
+      const prepare = (id: string) =>
+        validateAndPrepareRequest({
+          request: { method: "GET", path: `/api/open/site/${id}` },
+          permission: "readonly",
+          index,
+          allowedTierCheck: allowAllTier("readonly"),
+        });
+      expect(prepare(valid).resolvedPath).toBe(`/api/open/site/${valid}`);
+      for (const id of invalid)
+        expect(() => prepare(id)).toThrow(/Path parameter validation failed/);
+    },
+  );
+
+  it("finds path types through annotation and boolean allOf branches without weakening validation", () => {
+    for (const schema of [
+      { allOf: [true, { description: "untyped" }, { type: "integer", minimum: 1 }] },
+      { allOf: [{ type: "integer" }, false] },
+      { type: "string", allOf: [{ type: "integer" }] },
+    ]) {
+      const index = makeIndex([
+        makeOperation("GET", "/api/open/site/{id}", {
+          parameters: [{ name: "id", in: "path", required: true, schema }],
+        }),
+      ]);
+      const prepare = () =>
+        validateAndPrepareRequest({
+          request: { method: "GET", path: "/api/open/site/42" },
+          permission: "readonly",
+          index,
+          allowedTierCheck: allowAllTier("readonly"),
+        });
+      if (schema.allOf.some((branch) => branch === true))
+        expect(prepare().resolvedPath).toBe("/api/open/site/42");
+      else expect(prepare).toThrow(/Path parameter validation failed/);
+    }
+  });
+
   it("matches the operation for the exact HTTP method when GET and POST share a path", () => {
     const sharedPathIndex = makeIndex([
       makeOperation("GET", "/api/open/site"),
