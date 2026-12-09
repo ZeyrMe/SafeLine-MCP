@@ -1,5 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Ajv2020 } from "ajv/dist/2020.js";
 import { describe, expect, it } from "vitest";
 
 import { buildConventionalTools } from "../../src/conventional/tools.js";
@@ -241,6 +242,44 @@ function errorMessage(result: unknown): string {
 }
 
 describe("conventional MCP server", () => {
+  it("publishes and invokes path placeholders omitted from Swagger parameter declarations", async () => {
+    const ctx = await connectConventional([makeInstance()], {
+      fetchText: async (_config, path) => ({
+        status: path === "/swagger/doc.json" ? 200 : 404,
+        contentType: "application/json",
+        text: JSON.stringify({
+          swagger: "2.0",
+          info: { title: "SafeLine", version: "9.4.7" },
+          basePath: "/api",
+          paths: {
+            "/open/site/{id}/static": {
+              get: { responses: { 200: { description: "OK" } } },
+            },
+          },
+        }),
+      }),
+    });
+    try {
+      const name = await ctx.operationName("GET /api/open/site/{id}/static");
+      const list = await ctx.client.listTools();
+      const tool = list.tools.find((entry) => entry.name === name);
+      expect(tool).toBeDefined();
+      const validate = new Ajv2020({ strict: false }).compile(tool?.inputSchema ?? {});
+      const args = { path: { id: "7" } };
+      expect(validate(args)).toBe(true);
+      expect(validate({})).toBe(false);
+
+      const result = await ctx.client.callTool({ name, arguments: args });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        ok: true,
+        value: { path: "/api/open/site/7/static" },
+      });
+    } finally {
+      await ctx.cleanup();
+    }
+  });
+
   it("exposes instances and only the authorized operations for a single instance", async () => {
     const ctx = await connectConventional([makeInstance({ name: "a", permission: "readonly" })]);
     try {

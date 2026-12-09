@@ -130,7 +130,7 @@ export function mergeJsonSchemas(schemas: readonly JsonSchema[]): JsonSchema {
   mergeTypes(merged, objects);
   mergeEnums(merged, objects);
   if (objects.some((schema) => schema["nullable"] === true)) {
-    allowNull(merged);
+    merged["nullable"] = true;
   }
   mergeBound(merged, objects, "minimum", Math.min);
   mergeBound(merged, objects, "maximum", Math.max);
@@ -225,14 +225,10 @@ function buildTool(input: {
   const queryParameters = groupParameters(variants, "query");
   const headerParameters = groupParameters(variants, "header");
   const topLevelRequired: string[] = [];
+  const templateNames = pathTemplateNames(first.operation.path);
 
-  if (pathParameters.size > 0) {
-    const group = buildParameterGroup(
-      pathParameters,
-      supportingNames,
-      true,
-      pathTemplateNames(first.operation.path),
-    );
+  if (pathParameters.size > 0 || templateNames.length > 0) {
+    const group = buildParameterGroup(pathParameters, supportingNames, true, templateNames);
     properties["path"] = group.schema;
     if (group.required) {
       topLevelRequired.push("path");
@@ -749,6 +745,7 @@ function cloneSchema(schema: JsonSchema): JsonObject {
     }
   }
   if (schema["nullable"] === true) {
+    cloned["nullable"] = true;
     allowNull(cloned);
   }
   return cloned;

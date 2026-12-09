@@ -196,6 +196,73 @@ describe("conventional tool aggregation", () => {
     expect(tool?.inputSchema.required).toContain("body");
   });
 
+  it.each(["oneOf", "anyOf", "allOf"])(
+    "preserves nullable %s schemas for bodies and parameters across instances",
+    (keyword) => {
+      const composite = { [keyword]: [{ type: "string" }] };
+      const nullable = { ...composite, nullable: true };
+      const ajv = new Ajv2020({ strict: false });
+
+      for (const schemas of [[nullable], [nullable, nullable], [nullable, composite]]) {
+        const validate = ajv.compile(mergeJsonSchemas(schemas));
+        expect(validate(null)).toBe(true);
+        expect(validate("value")).toBe(true);
+        expect(validate(42)).toBe(false);
+
+        const [tool] = buildConventionalTools(
+          schemas.map((schema, index) =>
+            snapshot(String(index), [
+              operation({
+                parameters: [query("value", schema, true)],
+                requestBodySchema: schema,
+                requestBodyRequired: true,
+              }),
+            ]),
+          ),
+        );
+        const validateTool = ajv.compile(tool?.inputSchema ?? {});
+        expect(validateTool({ instance: "0", query: { value: null }, body: null })).toBe(true);
+        expect(validateTool({ instance: "0", query: { value: "value" }, body: "value" })).toBe(
+          true,
+        );
+        expect(validateTool({ instance: "0", query: { value: 42 }, body: null })).toBe(false);
+        expect(validateTool({ instance: "0", query: { value: null }, body: 42 })).toBe(false);
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "generates missing path arguments from placeholders (partial declarations: %s)",
+    (partialDeclarations) => {
+      const [tool] = buildConventionalTools([
+        snapshot("a", [
+          operation({
+            path: "/api/open/site/{id}/{file}",
+            parameters: partialDeclarations
+              ? [{ name: "id", in: "path", required: true, schema: { type: "integer" } }]
+              : [],
+          }),
+        ]),
+      ]);
+
+      expect(tool?.inputSchema.required).toContain("path");
+      expect(tool?.inputSchema.properties["path"]).toMatchObject({
+        required: ["id", "file"],
+        properties: {
+          id: { type: partialDeclarations ? "integer" : "string" },
+          file: { type: "string" },
+        },
+        additionalProperties: false,
+      });
+      const validate = new Ajv2020({ strict: false }).compile(tool?.inputSchema ?? {});
+      const path = { id: partialDeclarations ? 7 : "7", file: "index.html" };
+      expect(validate({ path })).toBe(true);
+      expect(validate({})).toBe(false);
+      expect(validate({ path: { id: path.id } })).toBe(false);
+      expect(validate({ path: { ...path, unknown: "value" } })).toBe(false);
+    },
+  );
+
   it("merges booleans, type unions, and incompatible complex constraints conservatively", () => {
     expect(mergeJsonSchemas([true, { type: "string" }])).toEqual({});
     expect(mergeJsonSchemas([false, { type: "string" }])).toEqual({ type: "string" });
