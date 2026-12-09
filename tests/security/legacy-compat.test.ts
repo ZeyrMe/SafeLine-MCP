@@ -81,7 +81,22 @@ const CURRENT_PATHS: SwaggerPaths = {
 
 const LEGACY_ONLY_SWAGGER = swaggerDocument(LEGACY_PATHS, "9.1.0-lts");
 const CURRENT_ONLY_SWAGGER = swaggerDocument(CURRENT_PATHS, "9.4.7");
-const MIXED_SWAGGER = swaggerDocument({ ...CURRENT_PATHS, ...LEGACY_PATHS }, "9.3.4");
+
+/**
+ * Merge path items per method so a document that declares the same path under
+ * different methods across versions keeps both operations.
+ */
+function mergePaths(...documents: readonly SwaggerPaths[]): SwaggerPaths {
+  const merged: SwaggerPaths = {};
+  for (const document of documents) {
+    for (const [path, item] of Object.entries(document)) {
+      merged[path] = { ...merged[path], ...item };
+    }
+  }
+  return merged;
+}
+
+const MIXED_SWAGGER = swaggerDocument(mergePaths(CURRENT_PATHS, LEGACY_PATHS), "9.3.4");
 
 function makeConfig(overrides: Partial<InstanceConfig> = {}): InstanceConfig {
   return {
@@ -223,9 +238,24 @@ describe("legacy SafeLine API compatibility", () => {
     expect(visible).toContain("POST /api/commercial/alarm/test");
     expect(visible).toContain("PUT /api/commercial/skynet/rule");
     expect(visible).toContain("PUT /api/open/skynet/rule");
+    // The syslog method migration keeps both variants on the same path.
+    expect(visible).toContain("PUT /api/commercial/syslog");
+    expect(visible).toContain("POST /api/commercial/syslog");
     expect(visible).not.toContain("POST /api/api/commercial/dashboard/token");
     expect(visible).not.toContain("GET /api/alarm");
     expect(visible).not.toContain("GET /api/mcp");
+
+    // Both variants resolve independently and stay `full` only.
+    for (const method of ["PUT", "POST"] as const) {
+      const operation = getApiOperation("full", index, method, "/api/commercial/syslog");
+      expect(operation?.tier, `Expected ${method} syslog to be full`).toBe("full");
+      expect(getApiOperation("readonly", index, method, "/api/commercial/syslog")).toBeNull();
+    }
+    expect(
+      toApiCatalog("mixed", "full", index, { path: "/api/commercial/syslog" }).operations.map(
+        (entry) => `${entry.method} ${entry.path}`,
+      ),
+    ).toEqual(["POST /api/commercial/syslog", "PUT /api/commercial/syslog"]);
   });
 
   it("does not widen readonly instances when a mixed document is indexed", async () => {
@@ -475,6 +505,55 @@ describe("legacy SafeLine API compatibility", () => {
       }
     } finally {
       await manager.close();
+    }
+  });
+
+  it("executes both syslog method variants on a mixed-version instance", async () => {
+    const fullSpy = vi.fn<SafeLineClient["request"]>(async (request) => ({
+      status: 200,
+      headers: {},
+      data: { method: request.method, path: request.path },
+      rawBytes: 32,
+      contentType: "application/json",
+    }));
+    const readonlySpy = vi.fn<SafeLineClient["request"]>(async () => {
+      throw new Error("upstream must never be reached");
+    });
+    const fullManager = makeManager({ mixed: MIXED_SWAGGER }, "full", fullSpy);
+    const readonlyManager = makeManager({ mixed: MIXED_SWAGGER }, "readonly", readonlySpy);
+
+    try {
+      await fullManager.initializeAll();
+      await readonlyManager.initializeAll();
+
+      const fullContext = await fullManager.getSearchContext("mixed");
+      const readonlyContext = await readonlyManager.getSearchContext("mixed");
+
+      // Both the current POST and the historical PUT are callable under `full`.
+      for (const method of ["POST", "PUT"] as const) {
+        expect(fullContext.operation(method, "/api/commercial/syslog")?.tier).toBe("full");
+        const result = await fullManager.executeRequest("mixed", {
+          method,
+          path: "/api/commercial/syslog",
+        });
+        expect(result.data).toEqual({ method, path: "/api/commercial/syslog" });
+        expect(fullSpy.mock.calls.at(-1)?.[0].allowRetry).toBe(false);
+
+        // The same operation stays invisible and rejected on a readonly instance.
+        expect(readonlyContext.operation(method, "/api/commercial/syslog")).toBeNull();
+        await expect(
+          readonlyManager.executeRequest("mixed", {
+            method,
+            path: "/api/commercial/syslog",
+          }),
+        ).rejects.toThrow(/requires full permission/);
+      }
+
+      expect(fullSpy).toHaveBeenCalledTimes(2);
+      expect(readonlySpy).not.toHaveBeenCalled();
+    } finally {
+      await fullManager.close();
+      await readonlyManager.close();
     }
   });
 
