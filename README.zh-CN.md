@@ -5,9 +5,9 @@
 [![Node.js >=24](https://img.shields.io/badge/Node.js-%3E%3D24_LTS-339933?logo=node.js&logoColor=white)](.node-version)
 [![CI](https://github.com/ZeyrMe/SafeLine-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/ZeyrMe/SafeLine-MCP/actions/workflows/ci.yml)
 [![MCP: 3 Tools (Code Mode)](https://img.shields.io/badge/MCP-3_Tools_(Code_Mode)-6e56cf)](docs/architecture.md)
-[![Default: readonly](https://img.shields.io/badge/Default-readonly_(236_ops_audited)-0e8a16)](docs/api-audit.md)
+[![Default: readonly](https://img.shields.io/badge/Default-readonly_(256_ops_audited)-0e8a16)](docs/api-audit.md)
 
-[English (README.md)](README.md) · [架构与信任边界](docs/architecture.md) · [236 项 API 审查表](docs/api-audit.md) · [测试与性能基线](docs/testing-and-performance.md) · [安全策略](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
+[English (README.md)](README.md) · [架构与信任边界](docs/architecture.md) · [256 项 API 审查表](docs/api-audit.md) · [测试与性能基线](docs/testing-and-performance.md) · [安全策略](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
 
 > **非官方声明**：本项目为独立的第三方 SafeLine（雷池 WAF）Model Context Protocol (MCP) 集成实现，与长亭科技（Chaitin Tech）**无任何官方关联、背书或维护关系**。禁止使用雷池/长亭官方商标或 Logo。
 
@@ -21,7 +21,7 @@
 MCP 客户端（STDIO JSON-RPC）
   └─▶ instances / search / execute
         ├─ QuickJS WASM Worker（无网络权限、无 Node 全局对象、单次无状态）
-        └─ 宿主 RequestGuard + 密钥脱敏 + 236 项静态白名单
+        └─ 宿主 RequestGuard + 密钥脱敏 + 256 项静态白名单
              └─ 宿主 HTTP(S) / ssh2.forwardOut + 仅宿主注入 X-SLCE-API-TOKEN ─▶ 雷池 WAF
 ```
 
@@ -30,7 +30,8 @@ MCP 客户端（STDIO JSON-RPC）
 - **默认 Code Mode**：仅暴露 `instances`、`search`、`execute`（`stdout` 严格保留给 JSON-RPC）。
 - **可选传统工具模式**：`--codemode=false` 按授权操作动态注册原生 JSON Schema 工具，多实例自动去重，并保留 `instances`。
 - **默认只读**：所有实例默认 `--permission readonly`；变更类接口必须显式开启 `--permission full`。
-- **236 项逐条审查白名单**：`83` 个只读、`79` 个 `full` 写操作、`74` 个全模式拒绝（详见 [docs/api-audit.md](docs/api-audit.md)），任何模式下均禁止访问鉴权、Token、用户、TOTP、许可证、私钥证书、SSRF 及原始二进制下载端点。
+- **256 项逐条审查白名单**：`93` 个只读、`83` 个 `full` 写操作、`80` 个全模式拒绝（详见 [docs/api-audit.md](docs/api-audit.md)），任何模式下均禁止访问鉴权、Token、用户、TOTP、许可证、私钥证书、SSRF 及原始二进制下载端点。
+- **跨版本兼容**：`256` 是跨 SafeLine 版本的累计审计总数（`v9.4.7` 的 `236` 项 + `20` 项历史接口）。实例只暴露自身实时 Swagger 文档与白名单的交集，因此 `v9.4.7` 实例最多仍只暴露 `162` 项；不做版本检测、路径别名或 Method 转换。
 - **多实例与进程内 SSH 隧道**：通过 `--instance` 混合直连与 SSH 隧道实例，基于 `ssh2.forwardOut` 直连对端地址（不监听本地端口、不调用外部 `ssh`、不开启远端 shell）。
 - **纵深隔离与防泄漏**：QuickJS WASM 资源限额、仅宿主注入 `X-SLCE-API-TOKEN`、拒绝 3xx 重定向、AJV 类型/格式强校验、`known_hosts` / SHA-256 指纹校验以及日志与响应秘密自动脱敏。
 
@@ -275,14 +276,14 @@ npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443 --codemode=false
 
 ## 文档与开发
 
-| 文档                                                               | 说明                                                  |
-| ------------------------------------------------------------------ | ----------------------------------------------------- |
-| [docs/architecture.md](docs/architecture.md)                       | 信任边界、SSH 隧道机制、雷池双层响应与 Code Mode 隔离 |
-| [docs/api-audit.md](docs/api-audit.md)                             | 236 个 SafeLine WAF 操作的完整分级审计表              |
-| [docs/testing-and-performance.md](docs/testing-and-performance.md) | 质量门禁、供应链审计、覆盖率与实测性能基准            |
-| [SECURITY.md](SECURITY.md)                                         | 漏洞反馈流程与安全模型概要                            |
-| [CONTRIBUTING.md](CONTRIBUTING.md)                                 | 开发环境、测试覆盖率门槛与提交流程                    |
-| [CHANGELOG.md](CHANGELOG.md)                                       | 版本变更记录                                          |
+| 文档                                                               | 说明                                                         |
+| ------------------------------------------------------------------ | ------------------------------------------------------------ |
+| [docs/architecture.md](docs/architecture.md)                       | 信任边界、SSH 隧道机制、雷池双层响应与 Code Mode 隔离        |
+| [docs/api-audit.md](docs/api-audit.md)                             | 256 个 SafeLine WAF 操作的完整分级审计表（含 20 项历史接口） |
+| [docs/testing-and-performance.md](docs/testing-and-performance.md) | 质量门禁、供应链审计、覆盖率与实测性能基准                   |
+| [SECURITY.md](SECURITY.md)                                         | 漏洞反馈流程与安全模型概要                                   |
+| [CONTRIBUTING.md](CONTRIBUTING.md)                                 | 开发环境、测试覆盖率门槛与提交流程                           |
+| [CHANGELOG.md](CHANGELOG.md)                                       | 版本变更记录                                                 |
 
 ```bash
 corepack pnpm install --frozen-lockfile

@@ -6,15 +6,15 @@ The `test`, `test:coverage`, and `test:e2e` scripts build the CLI before running
 
 `corepack pnpm run check` also runs `test:performance` after the coverage suite exits. This builds the CLI and runs `scripts/benchmark-output.mjs` and `scripts/benchmark-conventional-tools.mjs` in separate Node processes against compiled output, without coverage instrumentation or concurrent Vitest workers. The three truncation fixtures retain the P95 `< 20 ms` gate and the linear-scaling check (four times the input must take less than six times the median plus 1 ms), using 40 samples after 10 warmups. The conventional benchmark checks union deduplication, unique stable names, lower union payload than duplicated per-instance registration, and a generation median below 250 ms. Run `corepack pnpm run test:performance` to repeat these gates independently.
 
-| Command                           | Scope                                                | Pass Criteria                                                                                                                                              |
-| --------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `corepack pnpm run format:check`  | Biome 2.6.9 formatting                               | Zero diffs (`LF`, 2 spaces, width 100)                                                                                                                     |
-| `corepack pnpm run lint`          | Biome 2.6.9 lint                                     | Zero errors/warnings                                                                                                                                       |
-| `corepack pnpm run typecheck`     | `tsc -p tsconfig.json --noEmit`                      | Zero errors under strict TS (`skipLibCheck: false`, `exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`)                                  |
-| `corepack pnpm run knip`          | Unused files, deps, exports                          | Zero unused exports/dependencies                                                                                                                           |
-| `corepack pnpm run test:coverage` | All unit/integration/E2E suites (`296` tests)        | Global `lines >= 85%`, `stmts >= 85%`, `funcs >= 85%`, `branches >= 80%`; `src/security/**/*.ts` `branches >= 95%`                                         |
-| `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2             | Full Code Mode flow plus conventional `--codemode=false` tool discovery and invocation                                                                     |
-| `corepack pnpm run verify:pack`   | `pnpm pack` -> clean temp `npm install` -> STDIO MCP | Valid tarball whitelist (`58` files, `zeyrme-safeline-mcp-1.0.0.tgz`), LF shebang, `0755` bin, default `tools/list` = `["execute", "instances", "search"]` |
+| Command                           | Scope                                                  | Pass Criteria                                                                                                                                              |
+| --------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `corepack pnpm run format:check`  | Biome 2.6.9 formatting                                 | Zero diffs (`LF`, 2 spaces, width 100)                                                                                                                     |
+| `corepack pnpm run lint`          | Biome 2.6.9 lint                                       | Zero errors/warnings                                                                                                                                       |
+| `corepack pnpm run typecheck`     | `tsc -p tsconfig.json --noEmit`                        | Zero errors under strict TS (`skipLibCheck: false`, `exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`)                                  |
+| `corepack pnpm run knip`          | Unused files, deps, exports                            | Zero unused exports/dependencies                                                                                                                           |
+| `corepack pnpm run test:coverage` | All unit/integration/E2E suites (`310` tests)        | Global `lines >= 85%` (`90.22%`), `stmts >= 85%` (`89.83%`), `funcs >= 85%` (`92.81%`), `branches >= 80%` (`83.14%`); `src/security/**/*.ts` `branches >= 95%` (`95.31%`) |
+| `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2               | Full Code Mode flow plus conventional `--codemode=false` tool discovery and invocation                                                                     |
+| `corepack pnpm run verify:pack`   | `pnpm pack` -> clean temp `npm install` -> STDIO MCP   | Valid tarball whitelist (`58` files, `zeyrme-safeline-mcp-1.0.0.tgz`), LF shebang, `0755` bin, default `tools/list` = `["execute", "instances", "search"]` |
 
 ## Release Procedure
 
@@ -53,6 +53,8 @@ Verified non-destructively (`--permission readonly` and read-only `GET` queries 
 
 Measured on **macOS `darwin/arm64`**, **Node.js `v24.13.0`**, using the complete SafeLine `v9.4.7` Swagger 2.0 specification (`156` paths, `236` operations, `270` definitions -> `83 readonly` / `79 full` / `74 denied`, `162` exposed in `full` mode). Token counts are estimated via `UTF-8 JSON bytes / 4` (`approx_chars_div_4`).
 
+The static whitelist now audits `256` operations across versions (`236` from `v9.4.7` plus `20` historical entries, see [API Audit](api-audit.md)). These baselines stay unchanged because they measure one `v9.4.7` document: an instance exposes only the intersection of its own live Swagger document and the whitelist, so the 20 historical operations are absent from this fixture and `162` remains the exposed count.
+
 | Metric                                                           | Samples |                                           Measured Result |
 | ---------------------------------------------------------------- | ------- | --------------------------------------------------------: |
 | Naive per-API `tools/list` (`162` whitelisted ops)               | 1       |                         `54,320` bytes (~`13,580` tokens) |
@@ -74,7 +76,7 @@ The deterministic synthetic benchmark uses `162` operations across three instanc
 | Per-instance registration                  | `486` tools / `491,081` bytes |
 | Union registration                         | `162` tools / `187,397` bytes |
 | Payload reduction from union deduplication |                      `61.84%` |
-| Union generation median                    |                    `5.041 ms` |
+| Union generation median                    |                    `4.757 ms` |
 
 These figures measure metadata generation for the fixture, not model billing or a live SafeLine deployment. They are reproduced by `corepack pnpm run test:performance`; the benchmark also asserts unique names, a smaller union payload, and a generation median below `250 ms`.
 
