@@ -28,6 +28,7 @@ export interface InstanceConfig {
 
 export interface CliConfig {
   readonly instances: readonly InstanceConfig[];
+  readonly codemode: boolean;
   readonly warnings: readonly string[];
 }
 
@@ -133,6 +134,14 @@ export interface SanitizedSchemaDocument {
   readonly permission: PermissionLevel;
   readonly totalOperations: number;
   readonly operations: readonly ApiOperation[];
+}
+
+export interface InstanceOperationSnapshot {
+  readonly name: string;
+  readonly permission: PermissionLevel;
+  readonly status: InstanceConnectionState;
+  readonly docsStatus: "loaded" | "pending" | "error";
+  readonly operations: readonly ApiOperation[] | undefined;
 }
 
 export type TruncationCut =

@@ -16,6 +16,7 @@ import type {
   ApiOperation,
   InstanceConfig,
   InstanceConnectionState,
+  InstanceOperationSnapshot,
   InstanceStatusSummary,
   OpenApiIndex,
   SafeLineClient,
@@ -173,6 +174,27 @@ export class InstanceManager {
     return summaries;
   }
 
+  public getOperationSnapshots(): readonly InstanceOperationSnapshot[] {
+    const snapshots: InstanceOperationSnapshot[] = [];
+    for (const name of this.#orderedNames) {
+      const instance = this.#instances.get(name);
+      if (instance === undefined) {
+        continue;
+      }
+      snapshots.push({
+        name: instance.config.name,
+        permission: instance.config.permission,
+        status: instance.status,
+        docsStatus: instance.docsStatus,
+        operations:
+          instance.docsStatus === "loaded" && instance.schemaDocument !== undefined
+            ? instance.schemaDocument.operations
+            : undefined,
+      });
+    }
+    return snapshots;
+  }
+
   public async getSchemaDocument(
     requestedInstance?: string,
     signal?: AbortSignal,
@@ -209,6 +231,132 @@ export class InstanceManager {
     onResponseBytes?: (deltaBytes: number) => void,
   ): Promise<ExecutedApiResult> {
     const instance = await this.#getReadyInstance(requestedInstance, signal);
+    return this.#executeReadyRequest(instance, rawRequest, signal, onResponseBytes);
+  }
+
+  public async executeOperation(
+    requestedInstance: string | undefined,
+    operationKey: string,
+    input: {
+      readonly path?: unknown;
+      readonly query?: unknown;
+      readonly headers?: unknown;
+      readonly bodyProvided: boolean;
+      readonly body?: unknown;
+    },
+    signal?: AbortSignal,
+    onResponseBytes?: (deltaBytes: number) => void,
+  ): Promise<ExecutedApiResult> {
+    const instance = await this.#getReadyInstance(requestedInstance, signal);
+    if (instance.index === undefined) {
+      throw new Error(`Instance "${instance.config.name}" OpenAPI index is unavailable`);
+    }
+
+    const operation = instance.index.byKey.get(operationKey);
+    if (operation === undefined) {
+      throw new Error(
+        `Operation ${operationKey} is not available on instance "${instance.config.name}"`,
+      );
+    }
+    if (instance.config.permission !== "full" && operation.tier !== "readonly") {
+      throw new Error(
+        `Operation ${operationKey} requires full permission on instance "${instance.config.name}" (readonly instance)`,
+      );
+    }
+
+    const pathValues = requireObject(input.path, "path", operationKey);
+    const query = requireObject(input.query, "query", operationKey);
+    const headers = requireObject(input.headers, "headers", operationKey);
+
+    const pathNames = new Set(pathTemplateNames(operation.path));
+    for (const name of Object.keys(pathValues)) {
+      if (!pathNames.has(name)) {
+        throw new Error(
+          `Unknown path parameter "${name}" for ${operationKey}; expected: ${formatNames([...pathNames])}`,
+        );
+      }
+    }
+    for (const name of pathNames) {
+      if (!Object.hasOwn(pathValues, name)) {
+        throw new Error(`Required path parameter "${name}" is missing for ${operationKey}`);
+      }
+    }
+
+    const concretePath = operation.path.replace(/\{([^}]+)\}/g, (_match, name: string) => {
+      const value = pathValues[name];
+      if (value === undefined || value === null || value === "" || typeof value === "object") {
+        throw new Error(
+          `Path parameter "${name}" for ${operationKey} must be a non-empty string, number, or boolean`,
+        );
+      }
+      return encodeURIComponent(String(value));
+    });
+
+    const queryNames = new Set(
+      operation.parameters
+        .filter((parameter) => parameter.in === "query")
+        .map((parameter) => parameter.name),
+    );
+    for (const name of Object.keys(query)) {
+      if (!queryNames.has(name)) {
+        throw new Error(
+          `Query parameter "${name}" is not supported by ${operationKey} on instance "${instance.config.name}"`,
+        );
+      }
+    }
+
+    const headerNames = new Map(
+      operation.parameters
+        .filter((parameter) => parameter.in === "header")
+        .map((parameter) => [parameter.name.toLowerCase(), parameter.name] as const),
+    );
+    for (const name of Object.keys(headers)) {
+      if (!headerNames.has(name.toLowerCase())) {
+        throw new Error(
+          `Header "${name}" is not supported by ${operationKey} on instance "${instance.config.name}"`,
+        );
+      }
+    }
+    for (const parameter of operation.parameters) {
+      if (
+        parameter.in === "header" &&
+        parameter.required &&
+        !Object.keys(headers).some((name) => name.toLowerCase() === parameter.name.toLowerCase())
+      ) {
+        throw new Error(
+          `Required header "${parameter.name}" is missing for ${operationKey} on instance "${instance.config.name}"`,
+        );
+      }
+    }
+
+    return this.#executeReadyRequest(
+      instance,
+      {
+        method: operation.method,
+        path: concretePath,
+        ...(Object.keys(query).length === 0 ? {} : { query }),
+        ...(Object.keys(headers).length === 0 ? {} : { headers: serializeHeaderValues(headers) }),
+        ...(input.bodyProvided ? { body: input.body } : {}),
+      },
+      signal,
+      onResponseBytes,
+      {
+        enforceDeclaredHeaders: true,
+        expectedOperationKey: operationKey,
+      },
+    );
+  }
+
+  async #executeReadyRequest(
+    instance: ManagedInstance,
+    rawRequest: unknown,
+    signal?: AbortSignal,
+    onResponseBytes?: (deltaBytes: number) => void,
+    options: {
+      readonly enforceDeclaredHeaders?: boolean;
+      readonly expectedOperationKey?: string;
+    } = {},
+  ): Promise<ExecutedApiResult> {
     if (instance.index === undefined) {
       throw new Error(`Instance "${instance.config.name}" OpenAPI index is unavailable`);
     }
@@ -217,8 +365,19 @@ export class InstanceManager {
       request: rawRequest,
       permission: instance.config.permission,
       index: instance.index,
+      ...(options.enforceDeclaredHeaders === undefined
+        ? {}
+        : { enforceDeclaredHeaders: options.enforceDeclaredHeaders }),
       allowedTierCheck: resolveWhitelistTier,
     });
+    if (
+      options.expectedOperationKey !== undefined &&
+      prepared.operation.operationKey !== options.expectedOperationKey
+    ) {
+      throw new Error(
+        `Operation binding mismatch on instance "${instance.config.name}": registered ${options.expectedOperationKey}, resolved ${prepared.operation.operationKey}`,
+      );
+    }
 
     const combinedSignal = combineAbortSignals(this.#shutdownController.signal, signal);
     if (combinedSignal.aborted) {
@@ -378,4 +537,39 @@ function combineAbortSignals(first: AbortSignal, second?: AbortSignal): AbortSig
     return first;
   }
   return AbortSignal.any([first, second]);
+}
+
+function requireObject(
+  value: unknown,
+  field: string,
+  operationKey: string,
+): Record<string, unknown> {
+  if (value === undefined) {
+    return {};
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`${field} for ${operationKey} must be an object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function serializeHeaderValues(headers: Record<string, unknown>): Record<string, unknown> {
+  const serialized: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    serialized[name] =
+      typeof value === "string" || typeof value === "number" || typeof value === "boolean"
+        ? String(value)
+        : value;
+  }
+  return serialized;
+}
+
+function formatNames(names: readonly string[]): string {
+  return names.length === 0 ? "(none)" : [...names].sort().join(", ");
+}
+
+function pathTemplateNames(path: string): readonly string[] {
+  return [...path.matchAll(/\{([^}]+)\}/g)]
+    .map((match) => match[1])
+    .filter((name): name is string => name !== undefined);
 }

@@ -11,7 +11,7 @@
 
 > **Unofficial Notice**: Independent, third-party Model Context Protocol (MCP) server for SafeLine WAF (雷池). **Not** affiliated with, endorsed by, or maintained by Chaitin Tech (长亭科技). Do not use official Chaitin/SafeLine trademarks or logos.
 
-**SafeLine MCP** connects AI coding assistants over **MCP STDIO** to one or more SafeLine WAF instances via direct HTTPS, loopback HTTP, or automatic in-process SSH tunnels—using only **three tools (`instances`, `search`, `execute`)** powered by an isolated **QuickJS WebAssembly** sandbox (`@earendil-works/pi-codemode`).
+**SafeLine MCP** connects AI coding assistants over **MCP STDIO** to one or more SafeLine WAF instances via direct HTTPS, loopback HTTP, or automatic in-process SSH tunnels. It uses **Code Mode** by default with only **three tools (`instances`, `search`, `execute`)** powered by an isolated **QuickJS WebAssembly** sandbox (`@earendil-works/pi-codemode`). Pass `--codemode=false` to expose authorized operations as conventional MCP tools instead.
 
 ## Why Code Mode?
 
@@ -27,7 +27,8 @@ MCP Client (STDIO JSON-RPC)
 
 ## Key Capabilities
 
-- **Three Tools Only**: `instances`, `search`, and `execute` over STDIO (`stdout` strictly JSON-RPC).
+- **Code Mode by Default**: `instances`, `search`, and `execute` over STDIO (`stdout` strictly JSON-RPC).
+- **Optional Conventional Tools**: `--codemode=false` registers one native JSON Schema tool per authorized operation, deduplicated across instances, while keeping `instances` available.
 - **Read-Only by Default**: Every instance defaults to `readonly`; mutating operations require explicit `--permission full`.
 - **256-Operation Audited Whitelist**: `93 readonly`, `83 full`, `80 denied` ([docs/api-audit.md](docs/api-audit.md)). Auth, tokens, users, TOTP, licenses, private-key certificates, SSRF, and raw binary downloads are blocked in all modes.
 - **Cross-Version Compatibility**: `256` is the cumulative audit total across SafeLine versions (`236` from `v9.4.7` plus `20` historical operations). An instance only exposes the intersection of its own live Swagger document and the whitelist, so a `v9.4.7` instance still exposes at most `162` operations. No version detection, path aliases, or method translation is involved.
@@ -214,6 +215,31 @@ return {
 | `search`    | `{ instance?, code, truncate? }` | Runs async JS in a networkless QuickJS WASM worker with `safeline.catalog()`, `safeline.operation()`, and `safeline.schema()` to discover endpoints and inspect permitted schemas. |
 | `execute`   | `{ instance?, code, truncate? }` | Runs async JS in QuickJS WASM with `await safeline.request({ method, path, query?, body?, headers? })` validated against the whitelist and `Ajv2020`.                              |
 
+`search` and `execute` are absent in conventional mode. Instead, `instances` remains, and the server registers one tool per operation in the union of successfully discovered, authorized operations. Tool arguments are `{ instance?, path?, query?, headers?, body?, truncate? }`; `path`, `query`, and `headers` are nested objects keyed by declared parameter names.
+
+---
+
+## Conventional Tool Mode
+
+Use conventional tools when an MCP client or model cannot reliably write Code Mode JavaScript:
+
+```bash
+npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443 --codemode=false
+```
+
+`--codemode=true` and no flag both keep the default Code Mode interface. Invalid values fail at startup; the mode is fixed for the process and is never selected from the model or client name.
+
+Conventional mode:
+
+- Exposes only operations discovered from each instance's OpenAPI document and allowed by the existing audited whitelist and per-instance `readonly` / `full` permission.
+- Registers the union of operations once. If instances share `GET /api/open/site`, there is one tool, not one tool per instance.
+- Requires an explicit `instance` for every operation tool when multiple instances are configured, even if only one instance supports that operation. Calls never fall back to, or retry across, another instance.
+- Merges schemas permissively for discovery: properties are unioned, shared required fields are the intersection, and compatible enums/types/ranges are widened. The selected instance's original schema remains authoritative for final validation.
+- Adds only necessary availability and parameter differences, chosen by shorter UTF-8 description. Initialization failures remain unknown rather than being reported as unsupported.
+- Reuses the same request guard, path encoding, whitelist, transport, timeout, cancellation, redaction, and output truncation as Code Mode. Conventional calls are bounded to four concurrent executions with a bounded queue.
+
+Shared schemas can accept arguments that only some instances support, so a call can still fail with an actionable instance-specific validation error. Correct the argument using the error and retry explicitly. Conventional mode may also consume more context than Code Mode because each operation's metadata appears in `tools/list`.
+
 ---
 
 ## Configuration & CLI Options
@@ -222,6 +248,7 @@ return {
 
 | Flag                       | Default          | Description                                                                                                                                                             |
 | -------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--codemode <boolean>`     | `true`           | `true` keeps `instances` / `search` / `execute`; `false` registers conventional per-operation tools.                                                                    |
 | `--url <url>`              | Required         | Absolute `http://` or `https://` URL (no query, fragment, or userinfo). Direct `http://` without `--ssh` is restricted to loopback (`127.0.0.0/8`, `localhost`, `::1`). |
 | `--name <name>`            | `default`        | Instance identifier (`[a-zA-Z0-9._-]{1,64}`).                                                                                                                           |
 | `--token-env <envVar>`     | `SAFELINE_TOKEN` | Environment variable name holding `X-SLCE-API-TOKEN`.                                                                                                                   |

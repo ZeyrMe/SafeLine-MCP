@@ -1,7 +1,7 @@
 {
   "name": "@zeyrme/safeline-mcp",
   "version": "1.0.0",
-  "description": "Unofficial SafeLine WAF MCP server using the Code Mode search/execute model over STDIO with direct HTTPS and automatic SSH tunneling.",
+  "description": "Unofficial SafeLine WAF MCP server with default Code Mode and optional conventional tools over STDIO, direct HTTPS, and automatic SSH tunneling.",
   "license": "Apache-2.0",
   "homepage": "https://github.com/ZeyrMe/SafeLine-MCP#readme",
   "repository": {
@@ -43,7 +43,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "pnpm run build && vitest run",
     "test:coverage": "pnpm run build && vitest run --coverage",
-    "test:performance": "corepack pnpm run build && node scripts/benchmark-output.mjs",
+    "test:performance": "corepack pnpm run build && node scripts/benchmark-output.mjs && node scripts/benchmark-conventional-tools.mjs",
     "test:e2e": "pnpm run build && vitest run tests/e2e",
     "lint": "biome lint .",
     "format": "biome format --write .",

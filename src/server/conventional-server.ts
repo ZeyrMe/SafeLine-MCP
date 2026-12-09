@@ -1,0 +1,396 @@
+import { Buffer } from "node:buffer";
+
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import {
+  CallToolRequestSchema,
+  type CallToolResult,
+  ListToolsRequestSchema,
+  type Tool,
+} from "@modelcontextprotocol/sdk/types.js";
+
+import { formatAndTruncateOutput } from "../codemode/output.js";
+import { buildConventionalTools, type ConventionalToolDefinition } from "../conventional/tools.js";
+import type { InstanceManager } from "../instances/manager.js";
+import { formatSafeError } from "../security/redact.js";
+
+const DEFAULT_VERSION = "1.0.0";
+const MAX_CONCURRENT_TOOL_CALLS = 4;
+const MAX_QUEUED_TOOL_CALLS = 32;
+const TOOL_QUEUE_WAIT_TIMEOUT_MS = 30_000;
+const MAX_TOOL_ARGUMENT_BYTES = 4 * 1024 * 1024;
+const MAX_TOOL_ERROR_CHARS = 4_000;
+
+export interface CreateConventionalMcpServerOptions {
+  readonly version?: string;
+  readonly maxConcurrentCalls?: number;
+  readonly maxQueuedCalls?: number;
+  readonly queueWaitTimeoutMs?: number;
+}
+
+interface ParsedToolArguments {
+  readonly instance?: string;
+  readonly path?: Record<string, unknown>;
+  readonly query?: Record<string, unknown>;
+  readonly headers?: Record<string, unknown>;
+  readonly bodyProvided: boolean;
+  readonly body?: unknown;
+  readonly truncate?: boolean;
+}
+
+const INSTANCES_TOOL: Tool = {
+  name: "instances",
+  title: "List SafeLine Instances",
+  description:
+    "List configured SafeLine WAF instances with connection status, permission level (readonly|full), OpenAPI doc status, available operation count, and sanitized error message. Never exposes tokens or internal host addresses.",
+  inputSchema: {
+    type: "object",
+    properties: {},
+    additionalProperties: false,
+  },
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+};
+
+export function createConventionalMcpServer(
+  manager: InstanceManager,
+  options: CreateConventionalMcpServerOptions = {},
+): Server {
+  const tools = buildConventionalTools(manager.getOperationSnapshots());
+  const toolDefinitions = new Map<string, ConventionalToolDefinition>();
+  for (const definition of tools) {
+    toolDefinitions.set(definition.name, definition);
+  }
+  const limiter = new BoundedToolExecutor({
+    maxConcurrent: options.maxConcurrentCalls ?? MAX_CONCURRENT_TOOL_CALLS,
+    maxQueued: options.maxQueuedCalls ?? MAX_QUEUED_TOOL_CALLS,
+    waitTimeoutMs: options.queueWaitTimeoutMs ?? TOOL_QUEUE_WAIT_TIMEOUT_MS,
+  });
+
+  const server = new Server(
+    {
+      name: "safeline-mcp",
+      version: options.version ?? DEFAULT_VERSION,
+    },
+    {
+      capabilities: {
+        tools: {},
+      },
+      instructions: buildConventionalInstructions(manager, tools.length),
+    },
+  );
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: [INSTANCES_TOOL, ...tools.map(toMcpTool)],
+  }));
+
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const name = request.params.name;
+    if (name === "instances") {
+      const structured = { instances: manager.getStatuses() };
+      return {
+        content: [{ type: "text", text: JSON.stringify(structured) }],
+        structuredContent: structured,
+      };
+    }
+
+    const definition = toolDefinitions.get(name);
+    if (definition === undefined) {
+      return buildToolErrorResult(undefined, `Unknown tool "${name}"`);
+    }
+
+    let resolvedInstance: string | undefined;
+    try {
+      const args = parseToolArguments(request.params.arguments);
+      resolvedInstance = manager.resolveInstanceName(args.instance);
+      const result = await limiter.run(extra.signal, () =>
+        manager.executeOperation(
+          resolvedInstance,
+          definition.operationKey,
+          {
+            ...(args.path === undefined ? {} : { path: args.path }),
+            ...(args.query === undefined ? {} : { query: args.query }),
+            ...(args.headers === undefined ? {} : { headers: args.headers }),
+            bodyProvided: args.bodyProvided,
+            ...(args.bodyProvided ? { body: args.body } : {}),
+          },
+          extra.signal,
+        ),
+      );
+      const formatted = formatAndTruncateOutput({
+        instance: resolvedInstance,
+        mode: "tool",
+        ok: true,
+        value: result.data,
+        logs: [],
+        requestCount: 1,
+        ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
+        secrets: manager.secrets,
+      });
+      return {
+        content: [{ type: "text", text: formatted.text }],
+        structuredContent: formatted.structuredContent,
+      };
+    } catch (error) {
+      return buildToolErrorResult(resolvedInstance, formatSafeError(error, manager.secrets));
+    }
+  });
+
+  return server;
+}
+
+function buildConventionalInstructions(manager: InstanceManager, toolCount: number): string {
+  const instanceSummary = manager.instanceNames
+    .map((name) => `${name} (${manager.getPermission(name)})`)
+    .join(", ");
+  const multi = manager.instanceNames.length > 1;
+  return [
+    "SafeLine MCP (Unofficial) conventional tool mode.",
+    `Configured instances: ${instanceSummary}. ${multi ? 'Always pass "instance" when calling an operation tool.' : "The instance argument may be omitted."}`,
+    `The instances tool reports initialization status. ${toolCount} operation tools were generated from successfully discovered, authorized endpoints.`,
+    "Operation tools bind their HTTP method and path. Supply path parameters as path.{name}, query parameters as query.{name}, declared request headers as headers.{name}, and JSON requests as body.",
+    "Availability notes only consider instances whose OpenAPI documents loaded successfully; use instances to inspect failed or pending instances.",
+    "Shared schemas are discovery aids. The selected instance validates the final request, so instance-specific schema differences can produce correctable validation errors.",
+    "Readonly instances allow only audited non-mutating operations. Unknown, denied, and unauthorized operations are not exposed.",
+  ].join("\n");
+}
+
+function toMcpTool(definition: ConventionalToolDefinition): Tool {
+  return {
+    name: definition.name,
+    title: definition.title,
+    description: definition.description,
+    inputSchema: {
+      type: "object",
+      properties: { ...definition.inputSchema.properties },
+      ...(definition.inputSchema.required === undefined
+        ? {}
+        : { required: [...definition.inputSchema.required] }),
+      additionalProperties: false,
+    },
+    annotations: {
+      title: definition.annotations.title,
+      readOnlyHint: definition.annotations.readOnlyHint,
+      destructiveHint: definition.annotations.destructiveHint,
+      idempotentHint: definition.annotations.idempotentHint,
+      openWorldHint: definition.annotations.openWorldHint,
+    },
+  };
+}
+
+function parseToolArguments(raw: unknown): ParsedToolArguments {
+  if (raw === undefined) {
+    return { bodyProvided: false };
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("Tool arguments must be an object");
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(raw), "utf8");
+  if (bytes > MAX_TOOL_ARGUMENT_BYTES) {
+    throw new Error(
+      `Tool arguments are ${bytes} bytes; maximum is ${MAX_TOOL_ARGUMENT_BYTES} bytes`,
+    );
+  }
+
+  const args = raw as Record<string, unknown>;
+  const allowed = new Set(["instance", "path", "query", "headers", "body", "truncate"]);
+  for (const key of Object.keys(args)) {
+    if (!allowed.has(key)) {
+      throw new Error(
+        `Unknown argument "${key}"${key === "method" ? "; the HTTP method is bound to this tool" : ""}`,
+      );
+    }
+  }
+
+  const instance = args["instance"];
+  if (instance !== undefined && typeof instance !== "string") {
+    throw new Error('Argument "instance" must be a string');
+  }
+  const truncate = args["truncate"];
+  if (truncate !== undefined && typeof truncate !== "boolean") {
+    throw new Error('Argument "truncate" must be a boolean');
+  }
+  const path = objectArgument(args["path"], "path");
+  const query = objectArgument(args["query"], "query");
+  const headers = objectArgument(args["headers"], "headers");
+
+  return {
+    ...(instance === undefined ? {} : { instance }),
+    ...(path === undefined ? {} : { path }),
+    ...(query === undefined ? {} : { query }),
+    ...(headers === undefined ? {} : { headers }),
+    bodyProvided: Object.hasOwn(args, "body"),
+    ...(Object.hasOwn(args, "body") ? { body: args["body"] } : {}),
+    ...(truncate === undefined ? {} : { truncate }),
+  };
+}
+
+function objectArgument(value: unknown, field: string): Record<string, unknown> | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`Argument "${field}" must be an object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function buildToolErrorResult(instanceName: string | undefined, message: string): CallToolResult {
+  const clippedMessage =
+    message.length > MAX_TOOL_ERROR_CHARS
+      ? `${message.slice(0, MAX_TOOL_ERROR_CHARS - 1)}…`
+      : message;
+  const payload = {
+    ...(instanceName === undefined ? {} : { instance: instanceName }),
+    ok: false,
+    error: { message: clippedMessage },
+  };
+  return {
+    isError: true,
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload,
+  };
+}
+
+interface QueueEntry {
+  readonly signal: AbortSignal | undefined;
+  readonly start: () => void;
+  readonly fail: (error: Error) => void;
+  readonly onAbort: (() => void) | undefined;
+  readonly timeout: ReturnType<typeof setTimeout>;
+}
+
+class BoundedToolExecutor {
+  readonly #maxConcurrent: number;
+  readonly #maxQueued: number;
+  readonly #waitTimeoutMs: number;
+  readonly #queue: QueueEntry[] = [];
+  #active = 0;
+
+  constructor(options: {
+    readonly maxConcurrent: number;
+    readonly maxQueued: number;
+    readonly waitTimeoutMs: number;
+  }) {
+    if (!Number.isInteger(options.maxConcurrent) || options.maxConcurrent < 1) {
+      throw new Error("maxConcurrentCalls must be a positive integer");
+    }
+    if (!Number.isInteger(options.maxQueued) || options.maxQueued < 0) {
+      throw new Error("maxQueuedCalls must be a non-negative integer");
+    }
+    if (!Number.isFinite(options.waitTimeoutMs) || options.waitTimeoutMs < 0) {
+      throw new Error("queueWaitTimeoutMs must be a finite non-negative number");
+    }
+    this.#maxConcurrent = options.maxConcurrent;
+    this.#maxQueued = options.maxQueued;
+    this.#waitTimeoutMs = options.waitTimeoutMs;
+  }
+
+  run<T>(signal: AbortSignal | undefined, task: () => Promise<T>): Promise<T> {
+    if (signal?.aborted === true) {
+      return Promise.reject(new Error("Tool call aborted before execution"));
+    }
+    if (this.#active < this.#maxConcurrent) {
+      return this.#start(task);
+    }
+    if (this.#queue.length >= this.#maxQueued) {
+      return Promise.reject(
+        new Error(
+          `Conventional tool queue full: ${this.#queue.length} of ${this.#maxQueued} calls are queued`,
+        ),
+      );
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      let onAbort: (() => void) | undefined;
+      let entry: QueueEntry | undefined;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const fail = (error: Error): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timeout);
+        if (signal !== undefined && onAbort !== undefined) {
+          signal.removeEventListener("abort", onAbort);
+        }
+        if (entry !== undefined) {
+          const index = this.#queue.indexOf(entry);
+          if (index >= 0) {
+            this.#queue.splice(index, 1);
+          }
+        }
+        reject(error);
+      };
+      timeout = setTimeout(() => {
+        fail(new Error("Conventional tool call queue wait timed out"));
+      }, this.#waitTimeoutMs);
+      timeout.unref?.();
+      const queuedEntry: QueueEntry = {
+        signal,
+        start: () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timeout);
+          if (signal !== undefined && onAbort !== undefined) {
+            signal.removeEventListener("abort", onAbort);
+          }
+          void this.#startDirect(task).then(resolve, reject);
+        },
+        fail,
+        onAbort: undefined,
+        timeout,
+      };
+      entry = queuedEntry;
+      if (signal !== undefined) {
+        onAbort = () => {
+          fail(new Error("Conventional tool call aborted while queued"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      this.#queue.push(queuedEntry);
+      if (signal?.aborted === true) {
+        fail(new Error("Conventional tool call aborted while queued"));
+      }
+    });
+  }
+
+  #start<T>(task: () => Promise<T>): Promise<T> {
+    this.#active += 1;
+    return this.#finish(task);
+  }
+
+  #startDirect<T>(task: () => Promise<T>): Promise<T> {
+    this.#active += 1;
+    return this.#finish(task);
+  }
+
+  async #finish<T>(task: () => Promise<T>): Promise<T> {
+    try {
+      return await task();
+    } finally {
+      this.#active = Math.max(0, this.#active - 1);
+      this.#drain();
+    }
+  }
+
+  #drain(): void {
+    while (this.#active < this.#maxConcurrent && this.#queue.length > 0) {
+      const entry = this.#queue.shift();
+      if (entry === undefined) {
+        return;
+      }
+      if (entry.signal?.aborted === true) {
+        entry.fail(new Error("Conventional tool call aborted while queued"));
+        continue;
+      }
+      entry.start();
+    }
+  }
+}

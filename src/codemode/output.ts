@@ -15,7 +15,7 @@ const REDACTED = "[redacted]";
 
 export interface FormatAndTruncateOutputInput {
   readonly instance: string;
-  readonly mode: "search" | "execute";
+  readonly mode: "search" | "execute" | "tool";
   readonly ok: boolean;
   readonly value?: unknown;
   readonly logs: readonly string[];

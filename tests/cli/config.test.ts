@@ -130,6 +130,22 @@ describe("validateSwaggerUrl", () => {
 });
 
 describe("parseCliArgs single-instance mode", () => {
+  it("defaults to Code Mode and accepts explicit boolean values", () => {
+    expect(parseCliArgs(["--url", "https://example.com"], ENV).codemode).toBe(true);
+    expect(parseCliArgs(["--url", "https://example.com", "--codemode=true"], ENV).codemode).toBe(
+      true,
+    );
+    expect(parseCliArgs(["--url", "https://example.com", "--codemode=false"], ENV).codemode).toBe(
+      false,
+    );
+  });
+
+  it("rejects invalid codemode values without treating them as connection options", () => {
+    expect(() => parseCliArgs(["--url", "https://example.com", "--codemode=maybe"], ENV)).toThrow(
+      'codemode: expected "true" or "false"',
+    );
+  });
+
   it("applies documented defaults and resolves the token from env", () => {
     const result = parseCliArgs(["--url", "https://example.com"], ENV);
 
@@ -303,6 +319,22 @@ describe("parseCliArgs single-instance mode", () => {
 });
 
 describe("parseCliArgs multi-instance mode", () => {
+  it("accepts codemode selection alongside repeatable instances", () => {
+    const result = parseCliArgs(
+      [
+        "--codemode=false",
+        "--instance",
+        JSON.stringify({ name: "prod", url: "https://prod.example.com" }),
+        "--instance",
+        JSON.stringify({ name: "staging", url: "https://staging.example.com" }),
+      ],
+      ENV,
+    );
+
+    expect(result.codemode).toBe(false);
+    expect(result.instances.map((instance) => instance.name)).toEqual(["prod", "staging"]);
+  });
+
   it("parses repeatable strict JSON instances with defaults", () => {
     const result = parseCliArgs(
       [

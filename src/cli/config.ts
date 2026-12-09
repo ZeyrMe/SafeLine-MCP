@@ -224,6 +224,11 @@ export function createCliProgram(): Command {
   return new Command("safeline-mcp")
     .description("Configure SafeLine MCP instances")
     .version("1.0.0", "-V, --version", "output the version number")
+    .option(
+      "--codemode <boolean>",
+      'use Code Mode ("true") or conventional tools ("false")',
+      "true",
+    )
     .option("--url <url>", "SafeLine instance URL")
     .option("--name <name>", "instance name", "default")
     .option("--token-env <envVar>", "environment variable containing the token")
@@ -338,6 +343,9 @@ export function parseCliArgs(
 
   const rawOptions: Record<string, unknown> = program.opts();
   const rawInstances: unknown = rawOptions["instance"];
+  const codemode = parseCodemode(rawOptions["codemode"]);
+  const singleInstanceOptions = { ...rawOptions };
+  delete singleInstanceOptions["codemode"];
   const warnings: string[] = [];
   const instances: InstanceConfig[] = [];
 
@@ -359,7 +367,7 @@ export function parseCliArgs(
       throw new CliConfigError(`instance: duplicate name "${duplicate}"`);
     }
   } else {
-    const rawSingle = parseZod(singleInstanceSchema, rawOptions);
+    const rawSingle = parseZod(singleInstanceSchema, singleInstanceOptions);
     instances.push(buildInstance(rawSingle, env, warnings));
   }
 
@@ -369,5 +377,15 @@ export function parseCliArgs(
     );
   }
 
-  return { instances, warnings };
+  return { instances, codemode, warnings };
+}
+
+function parseCodemode(value: unknown): boolean {
+  if (value === "true" || value === true) {
+    return true;
+  }
+  if (value === "false" || value === false) {
+    return false;
+  }
+  throw new CliConfigError(`codemode: expected "true" or "false", got "${String(value)}"`);
 }

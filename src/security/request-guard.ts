@@ -59,6 +59,7 @@ export interface ValidateAndPrepareRequestInput {
   readonly request: unknown;
   readonly permission: PermissionLevel;
   readonly index: OpenApiIndex;
+  readonly enforceDeclaredHeaders?: boolean;
   readonly allowedTierCheck: (
     method: HttpMethod,
     templatePath: string,
@@ -113,6 +114,7 @@ function hasControlChar(value: string): boolean {
 const templateCache = new WeakMap<OpenApiIndex, readonly PathTemplate[]>();
 const validatorCache = new Map<NormalizedOperation, PathParamValidator>();
 const queryValidatorCache = new Map<NormalizedOperation, QueryValidator>();
+const headerValidatorCache = new Map<NormalizedOperation, HeaderValidator>();
 const bodyValidatorCache = new Map<NormalizedOperation, BodyValidator>();
 
 interface PathParamValidator {
@@ -123,6 +125,11 @@ interface PathParamValidator {
 interface QueryValidator {
   readonly validate: ValidateFunction;
   readonly known: ReadonlySet<string>;
+}
+
+interface HeaderValidator {
+  readonly validate: ValidateFunction;
+  readonly known: ReadonlyMap<string, NormalizedOperation["parameters"][number]>;
 }
 
 interface BodyValidator {
@@ -163,6 +170,9 @@ export function validateAndPrepareRequest(input: ValidateAndPrepareRequestInput)
   }
 
   const headers = parseHeaders(raw.headers);
+  if (input.enforceDeclaredHeaders === true) {
+    validateDeclaredHeaders(headers, operation);
+  }
   const query = validateQuery(raw.query, operation);
   const pathParams = validatePathParams(params, operation);
   const body = validateBody(raw.body, operation);
@@ -412,6 +422,61 @@ function validateQuery(rawQuery: unknown, operation: NormalizedOperation): Valid
     );
   }
   return object;
+}
+
+function validateDeclaredHeaders(
+  headers: Record<string, string>,
+  operation: NormalizedOperation,
+): void {
+  const { validate, known } = getHeaderValidator(operation);
+  const values: Record<string, QueryValue> = {};
+  for (const [providedName, value] of Object.entries(headers)) {
+    const parameter = known.get(providedName.toLowerCase());
+    if (parameter === undefined) {
+      throw new RequestGuardError(
+        "SCHEMA_VALIDATION_FAILED",
+        `Header "${providedName}" is not declared for ${operation.operationKey}`,
+      );
+    }
+    const coerced = coerceToSchema(parameter.schema, value);
+    values[parameter.name] = coerced ?? value;
+  }
+  if (!validate(values)) {
+    throw new RequestGuardError(
+      "SCHEMA_VALIDATION_FAILED",
+      `Header validation failed for ${operation.operationKey}: ${formatErrors(validate)}`,
+    );
+  }
+}
+
+function getHeaderValidator(operation: NormalizedOperation): HeaderValidator {
+  const cached = headerValidatorCache.get(operation);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const ajv = createOpenApiAjv();
+  const known = new Map<string, NormalizedOperation["parameters"][number]>();
+  const properties: Record<string, unknown> = {};
+  const required: string[] = [];
+  for (const parameter of operation.parameters) {
+    if (parameter.in !== "header") {
+      continue;
+    }
+    known.set(parameter.name.toLowerCase(), parameter);
+    if (parameter.required) {
+      required.push(parameter.name);
+    }
+    properties[parameter.name] = normalizeSchemaForAjv(parameter.schema);
+  }
+  const validate = ajv.compile<Record<string, QueryValue>>({
+    type: "object",
+    properties,
+    required,
+    additionalProperties: false,
+  });
+  const validator: HeaderValidator = { validate, known };
+  headerValidatorCache.set(operation, validator);
+  return validator;
 }
 
 function coerceQueryValue(key: string, value: unknown, operation: NormalizedOperation): QueryValue {
