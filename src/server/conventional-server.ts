@@ -12,8 +12,8 @@ import { formatAndTruncateOutput } from "../codemode/output.js";
 import { buildConventionalTools, type ConventionalToolDefinition } from "../conventional/tools.js";
 import type { InstanceManager } from "../instances/manager.js";
 import { formatSafeError } from "../security/redact.js";
+import { PACKAGE_VERSION } from "../version.js";
 
-const DEFAULT_VERSION = "1.0.0";
 const MAX_CONCURRENT_TOOL_CALLS = 4;
 const MAX_QUEUED_TOOL_CALLS = 32;
 const TOOL_QUEUE_WAIT_TIMEOUT_MS = 30_000;
@@ -73,7 +73,7 @@ export function createConventionalMcpServer(
   const server = new Server(
     {
       name: "safeline-mcp",
-      version: options.version ?? DEFAULT_VERSION,
+      version: options.version ?? PACKAGE_VERSION,
     },
     {
       capabilities: {

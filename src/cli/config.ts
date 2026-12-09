@@ -6,6 +6,7 @@ import { Command, CommanderError } from "commander";
 import { z } from "zod";
 
 import type { CliConfig, InstanceConfig, PermissionLevel, SshConfig } from "../types/contracts.js";
+import { PACKAGE_VERSION } from "../version.js";
 
 const DEFAULT_TOKEN_ENV = "SAFELINE_TOKEN";
 const DEFAULT_PERMISSION: PermissionLevel = "readonly";
@@ -223,7 +224,7 @@ function collectInstance(value: string, previous: string[] | undefined): string[
 export function createCliProgram(): Command {
   return new Command("safeline-mcp")
     .description("Configure SafeLine MCP instances")
-    .version("1.0.0", "-V, --version", "output the version number")
+    .version(PACKAGE_VERSION, "-V, --version", "output the version number")
     .option(
       "--codemode <boolean>",
       'use Code Mode ("true") or conventional tools ("false")',

@@ -10,6 +10,7 @@ import {
 } from "../codemode/sandbox.js";
 import type { InstanceManager } from "../instances/manager.js";
 import { formatSafeError } from "../security/redact.js";
+import { PACKAGE_VERSION } from "../version.js";
 import { createConventionalMcpServer } from "./conventional-server.js";
 
 export interface CreateSafeLineMcpServerOptions {
@@ -20,8 +21,6 @@ export interface CreateSafeLineMcpServerOptions {
   readonly maxQueuedCalls?: number;
   readonly queueWaitTimeoutMs?: number;
 }
-
-const DEFAULT_VERSION = "1.0.0";
 
 function buildServerInstructions(manager: InstanceManager): string {
   const instanceSummary = manager.instanceNames
@@ -76,7 +75,7 @@ export function createSafeLineMcpServer(
   const server = new McpServer(
     {
       name: "safeline-mcp",
-      version: options.version ?? DEFAULT_VERSION,
+      version: options.version ?? PACKAGE_VERSION,
     },
     {
       instructions: buildServerInstructions(manager),

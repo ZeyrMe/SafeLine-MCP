@@ -9,8 +9,7 @@ import { formatSafeError } from "../security/redact.js";
 import { createSafeLineMcpServer } from "../server/mcp-server.js";
 import type { CliConfig } from "../types/contracts.js";
 import { CliExitError, parseCliArgs } from "./config.js";
-
-const PACKAGE_VERSION = "1.0.0";
+import { PACKAGE_VERSION } from "../version.js";
 
 export function getPackageVersion(): string {
   return PACKAGE_VERSION;
