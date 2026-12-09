@@ -228,8 +228,8 @@ export class InstanceManager {
     return {
       instanceName: name,
       schemaDocument: instance.schemaDocument,
-      catalog: (filter) => toApiCatalog(name, permission, index, filter),
-      operation: (method, path) => getApiOperation(permission, index, method, path),
+      catalog: (filter) => toApiCatalog(name, permission, index, filter, this.#secrets),
+      operation: (method, path) => getApiOperation(permission, index, method, path, this.#secrets),
     };
   }
 
@@ -581,6 +581,7 @@ export class InstanceManager {
           instance.config.name,
           instance.config.permission,
           index,
+          this.#secrets,
         );
 
         instance.index = index;

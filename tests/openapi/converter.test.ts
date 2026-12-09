@@ -1305,6 +1305,65 @@ describe("OpenAPI parameter and response fidelity", () => {
     expect(catalogEntry).not.toHaveProperty("requestBodySchema");
     expect(catalogEntry).not.toHaveProperty("responseSchema");
   });
+
+  it("redacts exact and credential-shaped secrets from dynamic schema metadata", async () => {
+    const exactSecret = "synthetic-schema-secret";
+    const bearerSecret = "synthetic-bearer-secret";
+    const index = await buildOpenApiIndex(
+      {
+        openapi: "3.1.0",
+        info: { title: "Synthetic", version: "1" },
+        paths: {
+          "/metadata": {
+            get: {
+              summary: `Metadata ${exactSecret}`,
+              description: `Read records with token=${exactSecret}`,
+              parameters: [
+                {
+                  name: "filter",
+                  in: "query",
+                  description: `Use Bearer ${bearerSecret}`,
+                  schema: { type: "string", default: exactSecret },
+                  example: `Bearer ${bearerSecret}`,
+                },
+              ],
+              responses: {
+                "200": {
+                  description: `OK ${exactSecret}`,
+                  content: {
+                    "application/json": {
+                      schema: { type: "string" },
+                      example: `Bearer ${bearerSecret}`,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      allowAll,
+    );
+    const document = toSanitizedSchemaDocument("synthetic", "full", index, [exactSecret]);
+    const serialized = JSON.stringify(document);
+    expect(serialized).not.toContain(exactSecret);
+    expect(serialized).not.toContain(bearerSecret);
+    expect(document.operations[0]?.parameters[0]).toMatchObject({
+      example: "Bearer [REDACTED]",
+      schema: { type: "string", default: "[REDACTED]" },
+    });
+    expect(
+      toApiCatalog("synthetic", "full", index, { query: exactSecret, limit: 0 }, [exactSecret])
+        .matchedOperations,
+    ).toBe(0);
+    expect(
+      toApiCatalog("synthetic", "full", index, { query: "[REDACTED]", limit: 0 }, [exactSecret])
+        .matchedOperations,
+    ).toBe(1);
+    expect(
+      getApiOperation("full", index, "GET", "/metadata", [exactSecret])?.summary,
+    ).not.toContain(exactSecret);
+  });
 });
 
 describe("getVisibleOperations", () => {

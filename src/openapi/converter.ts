@@ -1,12 +1,13 @@
 import { convertObj } from "swagger2openapi";
+import { redactSecrets, redactSecretsInValue } from "../security/redact.js";
 import type {
   ApiCatalog,
   ApiCatalogEntry,
   ApiCatalogFilter,
   ApiOperation,
   HttpMethod,
-  NormalizedOperation,
   NormalizedMediaType,
+  NormalizedOperation,
   NormalizedParameter,
   NormalizedResponse,
   OpenApiIndex,
@@ -247,6 +248,7 @@ export function toApiCatalog(
   permission: PermissionLevel,
   index: OpenApiIndex,
   filter: ApiCatalogFilter = {},
+  secrets: readonly string[] = [],
 ): ApiCatalog {
   for (const key of Object.keys(filter)) {
     if (!CATALOG_FILTER_KEYS.includes(key)) {
@@ -263,28 +265,26 @@ export function toApiCatalog(
   const method = filter.method?.trim().toUpperCase();
 
   const matched = getVisibleOperations(index, permission).filter((operation) => {
+    const entry = toRedactedCatalogEntry(operation, secrets);
     if (method !== undefined && operation.method !== method) {
       return false;
     }
     if (filter.tier !== undefined && operation.tier !== filter.tier) {
       return false;
     }
-    if (category !== undefined && operation.category.toLowerCase() !== category) {
+    if (category !== undefined && entry.category.toLowerCase() !== category) {
       return false;
     }
-    if (tag !== undefined && !operation.tags.some((entry) => entry.toLowerCase() === tag)) {
+    if (tag !== undefined && !entry.tags.some((tagEntry) => tagEntry.toLowerCase() === tag)) {
       return false;
     }
-    if (pathFragment !== undefined && !operation.path.toLowerCase().includes(pathFragment)) {
+    if (pathFragment !== undefined && !entry.path.toLowerCase().includes(pathFragment)) {
       return false;
     }
     if (query !== undefined) {
-      const haystack = [
-        operation.path,
-        operation.summary ?? "",
-        operation.category,
-        ...operation.tags,
-      ].join("\u0000");
+      const haystack = [entry.path, entry.summary ?? "", entry.category, ...entry.tags].join(
+        "\u0000",
+      );
       if (!haystack.toLowerCase().includes(query)) {
         return false;
       }
@@ -303,7 +303,7 @@ export function toApiCatalog(
     offset,
     limit: limitValue,
     hasMore: offset + limitValue < matched.length,
-    operations: page.map(toApiCatalogEntry),
+    operations: page.map((operation) => toRedactedCatalogEntry(operation, secrets)),
   };
 }
 
@@ -312,6 +312,7 @@ export function getApiOperation(
   index: OpenApiIndex,
   method: string,
   path: string,
+  secrets: readonly string[] = [],
 ): ApiOperation | null {
   const operationKey = `${method.trim().toUpperCase()} ${normalizeApiPath("", path)}`;
   const operation = index.byKey.get(operationKey);
@@ -321,22 +322,27 @@ export function getApiOperation(
   if (permission === "readonly" && operation.tier !== "readonly") {
     return null;
   }
-  return toApiOperation(operation);
+  return redactSecretsInValue(toApiOperation(operation), secrets, redactSchemaText) as ApiOperation;
 }
 
 export function toSanitizedSchemaDocument(
   instanceName: string,
   permission: PermissionLevel,
   index: OpenApiIndex,
+  secrets: readonly string[] = [],
 ): SanitizedSchemaDocument {
   const operations = getVisibleOperations(index, permission).map(toApiOperation);
 
-  return {
-    instance: instanceName,
-    permission,
-    totalOperations: operations.length,
-    operations,
-  };
+  return redactSecretsInValue(
+    {
+      instance: instanceName,
+      permission,
+      totalOperations: operations.length,
+      operations,
+    },
+    secrets,
+    redactSchemaText,
+  ) as SanitizedSchemaDocument;
 }
 
 function toApiOperation(operation: NormalizedOperation): ApiOperation {
@@ -375,18 +381,25 @@ function toApiOperation(operation: NormalizedOperation): ApiOperation {
   };
 }
 
-function toApiCatalogEntry(operation: NormalizedOperation): ApiCatalogEntry {
-  return {
-    method: operation.method,
-    path: operation.path,
-    ...(operation.summary !== undefined
-      ? { summary: sanitizeUntrustedText(operation.summary) }
-      : {}),
-    category: operation.category,
-    tags: operation.tags.map(sanitizeUntrustedText),
-    tier: operation.tier,
-    ...(operation.deprecated !== undefined ? { deprecated: operation.deprecated } : {}),
-  };
+function toRedactedCatalogEntry(
+  operation: NormalizedOperation,
+  secrets: readonly string[],
+): ApiCatalogEntry {
+  return redactSecretsInValue(
+    {
+      method: operation.method,
+      path: operation.path,
+      ...(operation.summary !== undefined
+        ? { summary: sanitizeUntrustedText(operation.summary) }
+        : {}),
+      category: operation.category,
+      tags: operation.tags.map(sanitizeUntrustedText),
+      tier: operation.tier,
+      ...(operation.deprecated !== undefined ? { deprecated: operation.deprecated } : {}),
+    },
+    secrets,
+    redactSchemaText,
+  ) as ApiCatalogEntry;
 }
 
 function normalizeCatalogOffset(value: number | undefined): number {
@@ -1259,6 +1272,10 @@ function sanitizeUntrustedText(value: string): string {
     }
   }
   return sanitized;
+}
+
+function redactSchemaText(value: string): string {
+  return redactSecrets(value);
 }
 
 function isDangerousControlCodePoint(codePoint: number): boolean {

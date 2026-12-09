@@ -48,6 +48,8 @@ async function startFixture(): Promise<Fixture> {
             paths: {
               "/open/events": {
                 get: {
+                  summary: `Read events with token=${TOKEN}`,
+                  description: "Bearer synthetic-bearer-value",
                   parameters: [
                     {
                       in: "query",
@@ -55,11 +57,22 @@ async function startFixture(): Promise<Fixture> {
                       type: "array",
                       items: { type: "string" },
                       collectionFormat: "csv",
+                      description: "Bearer synthetic-bearer-value",
+                      "x-example": `Bearer ${TOKEN}`,
                     },
                     { in: "query", name: "reserved", type: "string" },
                     { in: "header", name: "X-Count", type: "integer" },
                   ],
-                  responses: { 200: { description: "OK" } },
+                  responses: {
+                    200: {
+                      description: `OK ${TOKEN}`,
+                      schema: {
+                        type: "object",
+                        properties: { note: { type: "string", default: TOKEN } },
+                        example: `Bearer ${TOKEN}`,
+                      },
+                    },
+                  },
                 },
               },
               "/open/site": {
@@ -311,6 +324,46 @@ describe("both MCP modes against real synthetic HTTP", () => {
       expect(JSON.stringify(result)).not.toContain(TOKEN);
       expect(JSON.stringify(result)).not.toContain("never-forward");
       expect(fixture.writes.count).toBe(1);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it("redacts schema discovery metadata before it reaches the guest", async () => {
+    const fixture = await startFixture();
+    fixtures.push(fixture);
+    const ctx = await connect(fixture, true, "readonly");
+    try {
+      const result = await ctx.client.callTool({
+        name: "search",
+        arguments: {
+          code: `
+            const catalog = await safeline.catalog({ path: "/api/open/events" });
+            const inferred = await safeline.catalog({ query: "${TOKEN}", limit: 0 });
+            const redactedMatch = await safeline.catalog({ query: "[REDACTED]", limit: 0 });
+            const operation = await safeline.operation("GET", "/api/open/events");
+            const schema = await safeline.schema();
+            const encode = (value) => Array.from(JSON.stringify(value)).map((c) => c.charCodeAt(0));
+            return [encode(catalog), encode(operation), encode(schema), inferred.matchedOperations, redactedMatch.matchedOperations];
+          `,
+        },
+      });
+      expect(result.isError).not.toBe(true);
+      const structuredContent = result.structuredContent;
+      if (structuredContent === null || structuredContent === undefined) {
+        throw new Error("Missing structured discovery result");
+      }
+      const { value } = structuredContent as {
+        value: [number[], number[], number[], number, number];
+      };
+      expect(value[3]).toBe(0);
+      expect(value[4]).toBeGreaterThan(0);
+      const strings = [value[0], value[1], value[2]].map((codes) => String.fromCharCode(...codes));
+      for (const text of strings) {
+        expect(text).not.toContain(TOKEN);
+        expect(text).not.toContain("synthetic-bearer-value");
+        expect(text).toContain("[REDACTED]");
+      }
     } finally {
       await ctx.close();
     }
