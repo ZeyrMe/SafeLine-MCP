@@ -76,7 +76,7 @@ describe("release artifact integrity boundary", () => {
       original.replace(tarball, "../outside.tgz"),
       original + original,
       original.replace(/^[a-f0-9]{64}/, "0".repeat(64)),
-      original.replace("\n", "\r\n"),
+      original.replaceAll("\n", "\r\n"),
     ]) {
       writeFileSync(manifest, value);
       expect(verify(directory).status).toBe(1);

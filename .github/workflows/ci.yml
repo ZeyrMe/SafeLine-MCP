@@ -44,6 +44,11 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
+      - name: Update the Node 24.0.0 bundled Corepack for native pnpm
+        if: matrix.node == '24.0.0'
+        # 0.34.7 supports Node 24.0.0 and pnpm 12's native package layout.
+        run: npm install --global corepack@0.34.7
+
       - name: Setup pnpm 12.26.0
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:

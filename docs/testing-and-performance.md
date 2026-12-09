@@ -9,6 +9,11 @@ CI runs the full quality, E2E, build, and exact-package gates on current Node 24
 macOS, and Windows, and on Linux with Node 24.0.0 and current Node 26. Node 26 is a forward
 compatibility check; it does not change the development baseline.
 
+The Node 24.0.0 CI job updates its bundled Corepack to `0.34.7` before installing dependencies:
+the bundled `0.32.0` assumes pnpm's old JavaScript entrypoint and cannot launch pnpm 12 from a cold
+cache. Corepack 0.34.7 supports both Node 24.0.0 and native pnpm; newer Corepack lines require a
+later Node minor. This is a development-tool requirement, not a package runtime dependency.
+
 TypeScript `7.0.2` is the stable native compiler selected after strict compilation with both
 `6.0.3` and `7.0.2`. All strict options remain enabled, including `skipLibCheck: false`;
 ES2024, NodeNext, declaration emission, and source maps remain configured. The JavaScript and
