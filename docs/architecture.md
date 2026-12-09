@@ -1,6 +1,6 @@
 # Architecture & Trust Boundaries
 
-**SafeLine MCP (Unofficial)** implements the Cloudflare-inspired **Code Mode** pattern (`instances`, `search`, `execute`) on Node.js 24 LTS over STDIO, connecting to one or more SafeLine WAF instances via direct HTTPS, loopback HTTP, or SSH2 `forwardOut` channel tunnels.
+**SafeLine MCP (Unofficial)** implements the Cloudflare-inspired **Code Mode** pattern (`instances`, `search`, `execute`) on Node.js 24 LTS over STDIO, connecting to one or more SafeLine WAF instances via direct HTTPS, loopback HTTP, or SSH2 `forwardOut` channel tunnels. Code Mode remains the default; `--codemode=false` selects a conventional MCP tools adapter over the same discovery, authorization, validation, transport, and response pipeline.
 
 ## High-Level Architecture
 
@@ -13,7 +13,8 @@ src/cli/index.ts + src/cli/config.ts
   │  Reads API tokens from configured env vars (never CLI args)
   ▼
 src/server/mcp-server.ts
-  │  Registers exactly 3 tools: instances, search, execute
+  │  Code Mode: registers exactly 3 tools: instances, search, execute
+  │  Conventional: registers instances + the union of authorized operations
   │  Forwards AbortSignal + enforces readonly/full annotations
   ├──► instances() ──► InstanceManager.getStatuses() (no secrets/URLs)
   ├──► search()    ──► QuickJS WASM Worker (no network, catalog/operation/schema only)
@@ -65,3 +66,10 @@ src/server/mcp-server.ts
    - When `--ssh-key` is omitted, `SshTunnelManager` probes `SSH_AUTH_SOCK` reachability (`isAgentSocketReachable()`) and constructs an ordered `ssh2` `authHandler` (reachable agent first, then readable `~/.ssh/id_{ed25519,ecdsa,rsa}`) so unrelated agent keys or stale sockets still fall back to default keys.
    - SSH host keys must match an explicit `--ssh-fingerprint` (`SHA256:...`) or check every entry across configured `known_hosts` files (plain, `[host]:port`, hashed `|1|...`, giving `@revoked` priority over earlier trusted entries); unknown hosts are never auto-trusted.
    - HTTP `GET` retries at most once on transient socket/connect failures; write methods (`POST`/`PUT`/`DELETE`/`PATCH`) never auto-replay.
+
+6. **Conventional Tool Adapter (`src/conventional/`, `src/server/conventional-server.ts`)**
+   - Runs only after `InstanceManager.initializeAll()` so it sees the same authoritative `OpenApiIndex` and permission-visible operation set used by Code Mode.
+   - The SDK-independent aggregation layer keys tools by normalized `HTTP method + path`, registers the union once, generates stable names with a short operation-key hash, and merges practical permissive schemas while retaining each instance's original schema for execution validation. Published schemas recursively normalize nested OpenAPI `nullable` and boolean exclusive bounds into valid JSON Schema 2020-12.
+   - Availability descriptions compare positive and negative wording by UTF-8 byte length and ignore instances whose documents did not load, so unknown state is not reported as unsupported. Parameter notes are restricted to instances that support the operation.
+   - The MCP SDK layer is a thin low-level `Server` adapter that emits native JSON Schema tool definitions, requires explicit `instance` selection for multi-instance deployments, and maps arguments back to the existing `InstanceManager.executeOperation()` path.
+   - Conventional execution reuses `validateAndPrepareRequest()` (including declared-header validation), path binding/encoding, whitelist and permission checks, host transport, timeout/cancellation, redaction, and structured output limits. It verifies the guard still resolved the operation key bound at registration before transport, so a path value cannot substitute a different literal route. It has no JavaScript worker; bounded concurrency (4 active, 32 queued) and a 4 MiB tool-argument cap replace the sandbox-specific limits.

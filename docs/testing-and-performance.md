@@ -4,17 +4,17 @@
 
 The `test`, `test:coverage`, and `test:e2e` scripts build the CLI before running Vitest, so the STDIO E2E tests work from a fresh checkout and exercise current build output.
 
-`corepack pnpm run check` also runs `test:performance` after the coverage suite exits. This builds the CLI and runs `scripts/benchmark-output.mjs` in a separate Node process against compiled output, without coverage instrumentation or concurrent Vitest workers. The three truncation fixtures retain the P95 `< 20 ms` gate and the linear-scaling check (four times the input must take less than six times the median plus 1 ms), using 40 samples after 10 warmups. Run `corepack pnpm run test:performance` to repeat this gate independently.
+`corepack pnpm run check` also runs `test:performance` after the coverage suite exits. This builds the CLI and runs `scripts/benchmark-output.mjs` and `scripts/benchmark-conventional-tools.mjs` in separate Node processes against compiled output, without coverage instrumentation or concurrent Vitest workers. The three truncation fixtures retain the P95 `< 20 ms` gate and the linear-scaling check (four times the input must take less than six times the median plus 1 ms), using 40 samples after 10 warmups. The conventional benchmark checks union deduplication, unique stable names, lower union payload than duplicated per-instance registration, and a generation median below 250 ms. Run `corepack pnpm run test:performance` to repeat these gates independently.
 
-| Command                           | Scope                                                | Pass Criteria                                                                                                                                                             |
-| --------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `corepack pnpm run format:check`  | Biome 2.6.9 formatting                               | Zero diffs (`LF`, 2 spaces, width 100)                                                                                                                                    |
-| `corepack pnpm run lint`          | Biome 2.6.9 lint                                     | Zero errors/warnings                                                                                                                                                      |
-| `corepack pnpm run typecheck`     | `tsc -p tsconfig.json --noEmit`                      | Zero errors under strict TS (`skipLibCheck: false`, `exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`)                                                 |
-| `corepack pnpm run knip`          | Unused files, deps, exports                          | Zero unused exports/dependencies                                                                                                                                          |
-| `corepack pnpm run test:coverage` | All 15 unit/integration/E2E suites (`275` tests)     | Global `lines >= 85%` (`90.08%`), `stmts >= 85%` (`89.57%`), `funcs >= 85%` (`91.83%`), `branches >= 80%` (`83.34%`); `src/security/**/*.ts` `branches >= 95%` (`95.62%`) |
-| `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2             | Full `instances` / `search` / `execute` protocol flow                                                                                                                     |
-| `corepack pnpm run verify:pack`   | `pnpm pack` -> clean temp `npm install` -> STDIO MCP | Valid tarball whitelist (`52` files, `zeyrme-safeline-mcp-1.0.0.tgz`), LF shebang, `0755` bin, `tools/list` = `["execute", "instances", "search"]`                        |
+| Command                           | Scope                                                | Pass Criteria                                                                                                                                              |
+| --------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `corepack pnpm run format:check`  | Biome 2.6.9 formatting                               | Zero diffs (`LF`, 2 spaces, width 100)                                                                                                                     |
+| `corepack pnpm run lint`          | Biome 2.6.9 lint                                     | Zero errors/warnings                                                                                                                                       |
+| `corepack pnpm run typecheck`     | `tsc -p tsconfig.json --noEmit`                      | Zero errors under strict TS (`skipLibCheck: false`, `exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`)                                  |
+| `corepack pnpm run knip`          | Unused files, deps, exports                          | Zero unused exports/dependencies                                                                                                                           |
+| `corepack pnpm run test:coverage` | All unit/integration/E2E suites (`296` tests)        | Global `lines >= 85%`, `stmts >= 85%`, `funcs >= 85%`, `branches >= 80%`; `src/security/**/*.ts` `branches >= 95%`                                         |
+| `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2             | Full Code Mode flow plus conventional `--codemode=false` tool discovery and invocation                                                                     |
+| `corepack pnpm run verify:pack`   | `pnpm pack` -> clean temp `npm install` -> STDIO MCP | Valid tarball whitelist (`58` files, `zeyrme-safeline-mcp-1.0.0.tgz`), LF shebang, `0755` bin, default `tools/list` = `["execute", "instances", "search"]` |
 
 ## Release Procedure
 
@@ -64,6 +64,19 @@ Measured on **macOS `darwin/arm64`**, **Node.js `v24.13.0`**, using the complete
 | MCP `execute` 4-request `Promise.all` batch (STDIO + WASM)       | 3       |                 avg `37.0 ms` (`36.9`, `38.4`, `35.7 ms`) |
 | QuickJS WASM sandbox init + `search` (in-process)                | 5       | avg `15.2 ms` (`30.2`, `11.8`, `11.2`, `11.0`, `11.6 ms`) |
 | Spawned CLI server RSS after Swagger init + `search` + `execute` | 1       |                                               `161.9 MiB` |
+
+### Conventional Tool Aggregation Benchmark
+
+The deterministic synthetic benchmark uses `162` operations across three instances with shared names and version-like schema differences. It compares registration of the complete operation set once per instance against union registration:
+
+| Metric                                     |               Measured Result |
+| ------------------------------------------ | ----------------------------: |
+| Per-instance registration                  | `486` tools / `491,081` bytes |
+| Union registration                         | `162` tools / `187,397` bytes |
+| Payload reduction from union deduplication |                      `61.84%` |
+| Union generation median                    |                    `5.041 ms` |
+
+These figures measure metadata generation for the fixture, not model billing or a live SafeLine deployment. They are reproduced by `corepack pnpm run test:performance`; the benchmark also asserts unique names, a smaller union payload, and a generation median below `250 ms`.
 
 ### Enhancement Benchmarks (Synthetic Local Mock Fixtures, Node.js `v24.13.0`)
 

@@ -12,10 +12,11 @@ Run before every commit or handoff:
 
 ## Core Guardrails & Non-Obvious Decisions
 
-- **Strict 3-tool MCP STDIO protocol**: Expose only `instances`, `search`, and `execute`. Keep `stdout` strictly reserved for JSON-RPC frames; emit all warnings and diagnostics to `stderr`.
+- **MCP STDIO protocol**: Default Code Mode exposes only `instances`, `search`, and `execute`; `--codemode=false` exposes `instances` plus the union of dynamically authorized operation tools. Keep `stdout` strictly reserved for JSON-RPC frames; emit all warnings and diagnostics to `stderr`.
 - **Default `readonly`, explicit `full`**: Classify new or unknown SafeLine endpoints as denied by default; check real Swagger request/response schemas (including auth/password fields) before promoting any endpoint in `src/security/whitelist.ts`.
 - **Host-only credentials & pinned origins**: Inject `X-SLCE-API-TOKEN` solely inside host transport, strip caller auth/override headers, reject redirects, and block external `$ref` values prior to OpenAPI conversion.
 - **QuickJS WASM execution boundary**: Run all model-supplied JS exclusively through `@earendil-works/pi-codemode` (`CodemodeSandbox` with bounded `WorkerPool.reserve()`, `acquireWorker()`, and `onWorkerStarted()` exit tracking), keeping executions stateless and bounded rather than evaluating JS on the Node host.
+- **Conventional tools reuse the host pipeline**: Generate conventional tools only from each initialized instance's authorized `OpenApiIndex`; keep aggregation in `src/conventional/tools.ts`, execute through `InstanceManager.executeOperation()`, and never bypass the whitelist, request guard, target-instance validation, redaction, output caps, or bounded concurrency.
 - **SSH agent fallback**: Keep `isAgentSocketReachable()` + ordered `authHandler` fallback in `src/transport/ssh-tunnel.ts` so active `SSH_AUTH_SOCK` environments (such as macOS `launchd` with unrelated keys or stale sockets) still fall back cleanly to default private keys.
 - **Strict TypeScript SDK shim**: Keep `src/types/mcp-sdk-compat.d.ts` to provide global `HeadersInit` for `@modelcontextprotocol/sdk` under `skipLibCheck: false`.
 - **Clean repository hygiene**: Keep raw proprietary Swagger dumps, real API tokens, SSH private keys, and built/packed outputs out of git commits and npm tarballs.
@@ -23,5 +24,6 @@ Run before every commit or handoff:
 ## Reference Pointers
 
 - **Editing transport, SSH tunneling, OpenAPI normalization, SafeLine response envelopes, or QuickJS WASM sandbox** -> read [docs/architecture.md](docs/architecture.md).
+- **Changing conventional tool aggregation, schema merging, instance descriptions, or the native MCP tool adapter** -> read [docs/architecture.md](docs/architecture.md) and inspect [src/conventional/tools.ts](src/conventional/tools.ts).
 - **Adding, auditing, or changing SafeLine API permissions or field redaction** -> read [docs/api-audit.md](docs/api-audit.md) and inspect [src/security/whitelist.ts](src/security/whitelist.ts).
 - **Running releases, updating supply-chain baselines, verification gates, or benchmarks** -> read [docs/testing-and-performance.md](docs/testing-and-performance.md) and [CONTRIBUTING.md](CONTRIBUTING.md).

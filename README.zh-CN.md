@@ -11,7 +11,7 @@
 
 > **非官方声明**：本项目为独立的第三方 SafeLine（雷池 WAF）Model Context Protocol (MCP) 集成实现，与长亭科技（Chaitin Tech）**无任何官方关联、背书或维护关系**。禁止使用雷池/长亭官方商标或 Logo。
 
-**SafeLine MCP** 通过标准 **MCP STDIO** 将 AI 编码助手连接到任意数量的雷池 WAF 实例，支持公网 HTTPS 直连、回环地址 HTTP 以及进程内 SSH 隧道——全程仅暴露 **3 个工具（`instances`、`search`、`execute`）**，模型代码运行在隔离的 **QuickJS WebAssembly** 沙箱（`@earendil-works/pi-codemode`）中。
+**SafeLine MCP** 通过标准 **MCP STDIO** 将 AI 编码助手连接到任意数量的雷池 WAF 实例，支持公网 HTTPS 直连、回环地址 HTTP 以及进程内 SSH 隧道。默认使用 **Code Mode**，仅暴露 **3 个工具（`instances`、`search`、`execute`）**，模型代码运行在隔离的 **QuickJS WebAssembly** 沙箱（`@earendil-works/pi-codemode`）中；传入 `--codemode=false` 可改为传统 MCP 工具模式。
 
 ## 为什么采用 Code Mode？
 
@@ -27,7 +27,8 @@ MCP 客户端（STDIO JSON-RPC）
 
 ## 核心特性
 
-- **仅三个工具**：`instances`、`search`、`execute`（`stdout` 严格保留给 JSON-RPC）。
+- **默认 Code Mode**：仅暴露 `instances`、`search`、`execute`（`stdout` 严格保留给 JSON-RPC）。
+- **可选传统工具模式**：`--codemode=false` 按授权操作动态注册原生 JSON Schema 工具，多实例自动去重，并保留 `instances`。
 - **默认只读**：所有实例默认 `--permission readonly`；变更类接口必须显式开启 `--permission full`。
 - **236 项逐条审查白名单**：`83` 个只读、`79` 个 `full` 写操作、`74` 个全模式拒绝（详见 [docs/api-audit.md](docs/api-audit.md)），任何模式下均禁止访问鉴权、Token、用户、TOTP、许可证、私钥证书、SSRF 及原始二进制下载端点。
 - **多实例与进程内 SSH 隧道**：通过 `--instance` 混合直连与 SSH 隧道实例，基于 `ssh2.forwardOut` 直连对端地址（不监听本地端口、不调用外部 `ssh`、不开启远端 shell）。
@@ -213,6 +214,31 @@ return {
 | `search`    | `{ instance?, code, truncate? }` | 在无网络 QuickJS WASM 中执行异步 JS，通过 `safeline.catalog()`、`safeline.operation()` 与 `safeline.schema()` 发现接口并按需阅读权限可见的 Schema。 |
 | `execute`   | `{ instance?, code, truncate? }` | 在 QuickJS WASM 中通过 `await safeline.request({ method, path, query?, body?, headers? })` 发起经白名单与 `Ajv2020` 校验的 API 调用。               |
 
+传统工具模式下不存在 `search` 与 `execute`，而是保留 `instances`，并为所有实例“已成功发现且已授权”操作的并集各注册一个工具。调用参数为 `{ instance?, path?, query?, headers?, body?, truncate? }`，其中 `path`、`query`、`headers` 是以声明参数名为键的对象。
+
+---
+
+## 传统工具模式
+
+当 MCP 客户端或模型无法可靠编写 Code Mode JavaScript 时，可使用传统工具：
+
+```bash
+npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443 --codemode=false
+```
+
+不传参数与 `--codemode=true` 均保持默认 Code Mode。非法值会在启动时明确报错；模式在进程生命周期内固定，不会根据模型名称或客户端类型自动切换。
+
+传统模式的行为：
+
+- 只暴露每个实例 OpenAPI 文档中已成功发现、且通过现有审计白名单与实例 `readonly` / `full` 权限检查的操作。
+- 按授权操作并集注册一次。例如多个实例都有 `GET /api/open/site` 时，只注册一个工具，不会按实例重复整套工具。
+- 多实例配置下，所有操作工具都必须显式传入 `instance`，即使该操作只存在于一个实例。不会自动选择或跨实例重试。
+- 共享 Schema 仅用于发现和构造调用：属性取并集，必填字段取交集，可安全合并的枚举、类型与数值范围会宽松合并；最终仍由目标实例的原始 Schema 验证。
+- 仅补充必要的可用性与参数差异，并按 UTF-8 字节长度选择更短描述。初始化失败的实例保持“未知”，不会被误报为“不支持”。
+- 复用与 Code Mode 相同的请求校验、路径编码、白名单、传输、超时、取消、脱敏与输出裁剪。传统调用限制为 4 个并发执行，并使用有界等待队列。
+
+共享 Schema 可能接受仅部分实例支持的参数，因此调用仍可能返回可修正的目标实例参数错误。请根据脱敏错误修正参数后显式重试。由于 `tools/list` 会包含每个操作的元数据，传统模式可能比 Code Mode 占用更多模型上下文。
+
 ---
 
 ## CLI 参数与多实例配置
@@ -221,6 +247,7 @@ return {
 
 | 参数                       | 默认值           | 说明                                                                                                                                                         |
 | -------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--codemode <boolean>`     | `true`           | `true` 保持 `instances` / `search` / `execute`；`false` 注册传统逐操作工具。                                                                                 |
 | `--url <url>`              | 必填             | 绝对 `http://` 或 `https://` 地址（禁止 query、fragment、userinfo）。未启用 `--ssh` 时，明文 `http://` 仅允许回环主机（`127.0.0.0/8`、`localhost`、`::1`）。 |
 | `--name <name>`            | `default`        | 实例名称（`[a-zA-Z0-9._-]{1,64}`）。                                                                                                                         |
 | `--token-env <envVar>`     | `SAFELINE_TOKEN` | 存放 `X-SLCE-API-TOKEN` 的环境变量名。                                                                                                                       |

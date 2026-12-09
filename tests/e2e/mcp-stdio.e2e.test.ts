@@ -354,4 +354,55 @@ describe("MCP STDIO end-to-end", () => {
       await hkSrv.close();
     }
   });
+
+  it("serves conventional tools over STDIO when --codemode=false", async () => {
+    const localSrv = await startMockSafeLineHttp();
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [
+        CLI_ENTRY,
+        "--codemode=false",
+        "--url",
+        `http://127.0.0.1:${localSrv.port}`,
+        "--name",
+        "local",
+        "--permission",
+        "readonly",
+      ],
+      env: {
+        ...(process.env as Record<string, string>),
+        SAFELINE_TOKEN: "local-fdpan-hrevx-927",
+      },
+      stderr: "pipe",
+    });
+    const client = new Client({ name: "e2e-conventional-client", version: "1.0.0" });
+
+    try {
+      await client.connect(transport);
+      const list = await client.listTools();
+      expect(list.tools.map((tool) => tool.name)).not.toContain("search");
+      expect(list.tools.map((tool) => tool.name)).not.toContain("execute");
+      expect(list.tools).toHaveLength(3);
+
+      const eventsTool = list.tools.find((tool) =>
+        tool.description?.includes("GET /api/open/events"),
+      );
+      expect(eventsTool).toBeDefined();
+      const result = await client.callTool({
+        name: eventsTool?.name ?? "",
+        arguments: { query: { page: 1 } },
+      });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        instance: "local",
+        mode: "tool",
+        ok: true,
+        requestCount: 1,
+      });
+      expect(localSrv.seenTokens).toEqual(["local-fdpan-hrevx-927"]);
+    } finally {
+      await client.close();
+      await localSrv.close();
+    }
+  });
 });
