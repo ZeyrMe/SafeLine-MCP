@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 
 const rootDir = process.cwd();
+const mockToken = "pack-verify-token";
 const packageJson = JSON.parse(readFileSync(path.join(rootDir, "package.json"), "utf8"));
 const packageNameParts = String(packageJson.name).split("/").filter(Boolean);
 if (process.argv.length > 3) {
@@ -32,7 +33,7 @@ function run(cmd, args, cwd) {
       args = [cmd, ...args];
       cmd = process.execPath;
     }
-  } else if (cmd === "npm") {
+  } else if (cmd === "npm" && process.platform === "win32") {
     args = [npmEntry, ...args];
     cmd = process.execPath;
   }
@@ -61,6 +62,16 @@ function startMinimalSwaggerServer() {
         );
         return;
       }
+      if (req.url === "/api/open/events") {
+        if (req.headers["x-slce-api-token"] !== mockToken) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: { total: 1 }, err: null }));
+        return;
+      }
       res.writeHead(404);
       res.end();
     });
@@ -79,9 +90,11 @@ function startMinimalSwaggerServer() {
   });
 }
 
-async function verifyMcpStdioHandshake(binPath, mockUrl) {
-  const child = spawn(process.execPath, [binPath, "--url", mockUrl], {
-    env: { ...process.env, SAFELINE_TOKEN: "pack-verify-token" },
+async function verifyMcpStdioHandshake(binPath, mockUrl, conventional = false) {
+  const args = [binPath, "--url", mockUrl];
+  if (conventional) args.push("--codemode=false");
+  const child = spawn(process.execPath, args, {
+    env: { ...process.env, SAFELINE_TOKEN: mockToken },
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -107,13 +120,14 @@ async function verifyMcpStdioHandshake(binPath, mockUrl) {
       }, 15_000);
 
       const onData = () => {
-        const lines = stdoutBuffer.split("\n");
+        const lines = stdoutBuffer.split("\n").slice(0, -1);
         for (const line of lines) {
           const trimmed = line.trim();
           if (trimmed.length === 0) continue;
           let parsed;
           try {
             parsed = JSON.parse(trimmed);
+            if (parsed.jsonrpc !== "2.0") throw new Error("Expected a JSON-RPC 2.0 frame");
           } catch (error) {
             clearTimeout(deadline);
             reject(new Error(`Non-JSON-RPC line on stdout: ${trimmed} (${String(error)})`));
@@ -155,22 +169,65 @@ async function verifyMcpStdioHandshake(binPath, mockUrl) {
     send({ jsonrpc: "2.0", method: "notifications/initialized" });
     send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     const listResp = await waitForId(2);
-    const toolNames = (listResp.result?.tools ?? []).map((t) => t.name).sort();
-    if (JSON.stringify(toolNames) !== JSON.stringify(["execute", "instances", "search"])) {
+    const tools = listResp.result?.tools ?? [];
+    const toolNames = tools.map((t) => t.name).sort();
+    const operation = tools.find((tool) => tool.description?.includes("GET /api/open/events"));
+    if (
+      conventional
+        ? tools.length !== 2 || !toolNames.includes("instances") || !operation
+        : JSON.stringify(toolNames) !== JSON.stringify(["execute", "instances", "search"])
+    ) {
       throw new Error(`Unexpected tools/list result: ${JSON.stringify(toolNames)}`);
+    }
+
+    const call = async (id, name, args) => {
+      send({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+      const response = await waitForId(id);
+      if (
+        response.error ||
+        response.result?.isError ||
+        response.result?.structuredContent?.ok !== true
+      ) {
+        throw new Error(`Packed tool call failed: ${JSON.stringify(response)}`);
+      }
+      return response.result.structuredContent;
+    };
+    if (conventional) {
+      const result = await call(3, operation.name, {});
+      if (result.requestCount !== 1) throw new Error("Packed conventional tool did not execute");
+    } else {
+      const search = await call(3, "search", {
+        code: "return (await safeline.catalog()).operations.map(o => o.method + ' ' + o.path);",
+      });
+      if (JSON.stringify(search.value) !== JSON.stringify(["GET /api/open/events"])) {
+        throw new Error("Packed QuickJS search returned the wrong catalog");
+      }
+      const execute = await call(4, "execute", {
+        code: "return (await safeline.request({ method: 'GET', path: '/api/open/events' })).data.data.total;",
+      });
+      if (execute.value !== 1)
+        throw new Error("Packed QuickJS execute returned the wrong response");
     }
   } finally {
     child.stdin.end();
-    await new Promise((resolve) => {
+    await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         child.kill("SIGKILL");
-        resolve();
+        reject(new Error("Packed CLI did not shut down after STDIO EOF"));
       }, 3_000);
-      child.once("exit", () => {
+      child.once("exit", (code) => {
         clearTimeout(timer);
-        resolve();
+        if (code === 0) resolve();
+        else reject(new Error(`Packed CLI exited with code ${String(code)}: ${stderrBuffer}`));
       });
     });
+  }
+  // Include shutdown output: diagnostics after the last response still violate STDIO.
+  for (const line of stdoutBuffer.split("\n")) {
+    if (line.trim().length === 0) continue;
+    if (JSON.parse(line).jsonrpc !== "2.0") {
+      throw new Error("Non-JSON-RPC output during packed CLI shutdown");
+    }
   }
 }
 
@@ -258,8 +315,13 @@ try {
   const mockServer = await startMinimalSwaggerServer();
   try {
     await verifyMcpStdioHandshake(installedBin, mockServer.url);
+    await verifyMcpStdioHandshake(installedBin, mockServer.url, true);
   } finally {
     await mockServer.close();
+  }
+
+  if (createHash("sha256").update(readFileSync(tarballPath)).digest("hex") !== sha256) {
+    throw new Error("Tarball changed during package verification");
   }
 
   console.log(
@@ -269,6 +331,7 @@ try {
         tarball: path.basename(tarballPath),
         sha256,
         fileCount: tarListing.length,
+        tarballBytes: statSync(tarballPath).size,
         version: versionOut,
       },
       null,

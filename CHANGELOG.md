@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Verified Artifact Round Trip**: PRs and non-publishing Release runs now upload and independently download the exact npm tarball, SPDX SBOM, and SHA-256 manifests with read-only permissions. Strict inventory/digest checks and installed-package tests in both tool modes gate publication; Gitleaks SARIF reports are also downloaded and compared byte for byte.
+- **Node Compatibility Matrix**: Full verification on current Node 24 for Linux/macOS/Windows, plus Linux checks at Node 24.0.0 and current Node 26; the runtime floor and Node 24 declaration policy are preserved.
 - **Optional Conventional MCP Tools (`--codemode=false`)**: Registers the union of successfully discovered, authorized operations as native JSON Schema tools with stable collision-safe names, permissive shared discovery schemas, deterministic minimal instance/parameter differences, explicit multi-instance targeting, and native MCP annotations. Execution reuses the existing whitelist, request guard, path binding, transports, timeout/cancellation, redaction, and structured output limits; Code Mode remains the default and is unchanged.
 - **Legacy SafeLine API Whitelist Coverage**: Audited and added 20 historical method/path pairs (`10 readonly`, `4 full`, `6 denied`) observed only in older SafeLine Swagger documents, extending the static whitelist from `236` to `256` operations (`93 readonly`, `83 full`, `80 denied`). Each instance still exposes only the intersection of its own live Swagger document and the whitelist, so `256` is a cross-version audit total rather than a per-instance operation count; no version detection, path alias, method translation, or static Swagger bundling was introduced. The historical doubled-prefix path `POST /api/api/commercial/dashboard/token` stays `denied` and is never rewritten or called.
 - **AI-Native `search` Discovery (`safeline.catalog` & `safeline.operation`)**: Derived directly from each instance's single authoritative `OpenApiIndex` alongside `safeline.schema()`, enabling lightweight keyword/category/tag/method/tier filtering, pagination, and on-demand per-operation schema inspection without extra MCP tool calls.
@@ -18,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Pinned Compiler and Dependency Maintenance**: Adopted stable TypeScript 7.0.2 with unchanged strict checks, unified nested scripts on `corepack pnpm`, paired artifact and Vitest updates, grouped related minor/patch updates, and retained independent review for core/security dependencies and compiler majors. Node declarations stay on 24.x; npm and Actions version updates have a seven-day cooldown without changing install-time supply-chain controls.
 - **Bounded Async `WorkerPool` Lifecycle**: Replaced fail-fast worker admission with bounded FIFO queueing (`WorkerPool.reserve()`), `onWorkerStarted()` actual-exit tracking, pre-launch slot release on abort/failure, and real-time streaming byte charging into the 16 MiB cumulative execute budget across both successful and failing responses.
 
 ## [1.0.0] - 2026-12-08

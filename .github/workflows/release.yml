@@ -1,6 +1,9 @@
 name: Release
 
 on:
+  # PRs exercise this same artifact chain with no publishing capability.
+  pull_request:
+    branches: [main]
   push:
     tags:
       - "v*.*.*"
@@ -35,6 +38,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       publish: ${{ steps.resolve-tag.outputs.publish }}
+      commit: ${{ steps.pack.outputs.commit }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - name: Validate release tag input
         id: resolve-tag
@@ -43,12 +48,23 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          FULL_REF: ${{ github.ref }}
           INPUT_PUBLISH: ${{ inputs.publish }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           PUBLISH=true
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "ref=$PR_SHA" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             TAG="$INPUT_TAG"
             PUBLISH="$INPUT_PUBLISH"
+            if [ "$PUBLISH" = "true" ] && [ "$FULL_REF" != "refs/tags/$TAG" ]; then
+              echo "Publishing must be dispatched from the matching release tag."
+              exit 1
+            fi
           else
             TAG="$REF_NAME"
           fi
@@ -71,6 +87,7 @@ jobs:
           persist-credentials: false
 
       - name: Require a main commit with successful CI
+        if: github.event_name != 'pull_request'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -131,6 +148,7 @@ jobs:
           TARBALL_NAME=$(basename "$TARBALL")
           (cd release-artifacts && sha256sum "$TARBALL_NAME" > "${TARBALL_NAME}.sha256")
           echo "tarball=$TARBALL_NAME" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Install and verify the exact release tarball
         env:
@@ -150,28 +168,119 @@ jobs:
         shell: bash
         run: (cd release-artifacts && sha256sum sbom.spdx.json > sbom.spdx.json.sha256)
 
+      - name: Verify complete artifact inventory before upload
+        env:
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+        run: node scripts/verify-artifacts.mjs release-artifacts "$TARBALL"
+
       - name: Upload release artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-artifacts
           path: release-artifacts/
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Clean local release artifacts
+        if: always()
+        run: rm -rf release-artifacts
+
+  verify-artifacts:
+    name: Download & Verify Exact Artifacts (No Publishing)
+    needs: prepare-and-verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout verified source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare-and-verify.outputs.commit }}
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+
+      - name: Setup pnpm 12.26.0
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.26.0
+
+      - name: Download the immutable artifact from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare-and-verify.outputs.artifact-id }}
+          path: release-artifacts
+          digest-mismatch: error
+
+      - name: Verify downloaded inventory and SHA-256 manifests
+        env:
+          TARBALL: ${{ needs.prepare-and-verify.outputs.tarball }}
+        run: node scripts/verify-artifacts.mjs release-artifacts "$TARBALL"
+
+      - name: Prove damaged downloads fail closed without touching the originals
+        shell: bash
+        env:
+          TARBALL: ${{ needs.prepare-and-verify.outputs.tarball }}
+        run: |
+          fixture_dir="$RUNNER_TEMP/artifact-integrity-fixtures"
+          trap 'rm -rf "$fixture_dir" "$fixture_dir.log"' EXIT
+          for scenario in missing corrupt checksum nested; do
+            rm -rf "$fixture_dir"
+            mkdir -p "$fixture_dir"
+            cp -a release-artifacts/. "$fixture_dir/"
+            case "$scenario" in
+              missing) rm "$fixture_dir/sbom.spdx.json" ;;
+              corrupt) printf 'damaged' >> "$fixture_dir/$TARBALL" ;;
+              checksum) printf '%064d  %s\n' 0 "$TARBALL" > "$fixture_dir/$TARBALL.sha256" ;;
+              nested) mkdir "$fixture_dir/unexpected" ;;
+            esac
+            if node scripts/verify-artifacts.mjs "$fixture_dir" "$TARBALL" > "$fixture_dir.log" 2>&1; then
+              echo "Integrity verifier accepted the $scenario fixture."
+              exit 1
+            fi
+            echo "Rejected $scenario fixture as expected."
+          done
+
+      - name: Install and test the exact downloaded tarball
+        env:
+          TARBALL: ${{ needs.prepare-and-verify.outputs.tarball }}
+        run: corepack pnpm run verify:pack "release-artifacts/$TARBALL"
+
+      - name: Recheck artifacts after installation
+        env:
+          TARBALL: ${{ needs.prepare-and-verify.outputs.tarball }}
+        run: node scripts/verify-artifacts.mjs release-artifacts "$TARBALL"
+
+      - name: Clean downloaded artifacts
+        if: always()
+        run: rm -rf release-artifacts
 
   publish-npm:
     name: Publish to npm (OIDC Provenance)
-    needs: prepare-and-verify
-    if: needs.prepare-and-verify.outputs.publish == 'true'
+    needs: [prepare-and-verify, verify-artifacts]
+    if: github.event_name != 'pull_request' && needs.prepare-and-verify.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment: npm-release
     permissions:
       contents: write
       id-token: write
     steps:
-      - name: Download release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Checkout verified source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: release-artifacts
+          ref: ${{ needs.prepare-and-verify.outputs.commit }}
+          persist-credentials: false
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare-and-verify.outputs.artifact-id }}
           path: release-artifacts
+          digest-mismatch: error
 
       - name: Setup Node.js 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -183,7 +292,7 @@ jobs:
         shell: bash
         env:
           TARBALL: ${{ needs.prepare-and-verify.outputs.tarball }}
-        run: (cd release-artifacts && sha256sum -c "${TARBALL}.sha256" && sha256sum -c sbom.spdx.json.sha256)
+        run: node scripts/verify-artifacts.mjs release-artifacts "$TARBALL"
 
       - name: Publish exact verified tarball with npm provenance
         shell: bash
@@ -241,3 +350,7 @@ jobs:
             "release-artifacts/sbom.spdx.json.sha256" \
             --title "$TAG" \
             --generate-notes
+
+      - name: Clean downloaded artifacts
+        if: always()
+        run: rm -rf release-artifacts
