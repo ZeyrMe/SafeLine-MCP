@@ -1,15 +1,28 @@
-# SafeLine WAF API Classification & Whitelist Audit (236 Operations)
+# SafeLine WAF API Classification & Whitelist Audit (256 Operations)
 
-This document records the manual security review of all **236** operations from SafeLine WAF `v9.4.7` (156 paths, 270 definitions).
+This document records the manual security review of **256** SafeLine WAF operations audited
+across versions:
+
+- **236** operations from the `v9.4.7` Swagger document (156 paths, 270 definitions), listed in
+  [Complete Classification Table](#complete-classification-table).
+- **20** historical operations observed only in older Swagger documents, listed in
+  [Historical Operations (Cross-Version Compatibility)](#historical-operations-cross-version-compatibility).
+
+`src/security/whitelist.ts` holds the union of both sets. An instance exposes only the
+**intersection** of its own live Swagger document and that whitelist, so **256 is a cross-version
+audit total, not the number of operations any single instance exposes**. A `v9.4.7` instance still
+exposes at most `162` operations (`83 readonly` + `79 full`), because the 20 historical operations
+are absent from its document. Operations present in neither list are denied by default, and no
+version number is inspected at runtime.
 
 ## Summary
 
-| Tier       |   Count | Policy                                                                                                                                 |
-| ---------- | ------: | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `readonly` |      83 | Safe read-only operations with no business side effects and no secrets/credentials/license/auth data                                   |
-| `full`     |      79 | WAF/site/policy/rule/IP-group/rate-limit/waiting-room/anti-tamper/challenge mutations allowed only with `--permission full`            |
-| `denied`   |      74 | Blocked in all modes (auth/tokens/secrets/users/TOTP/licenses/certs with private keys/SSRF/binary downloads/undocumented side effects) |
-| **Total**  | **236** | Unknown operations not listed here are **denied by default**                                                                           |
+| Tier       |  v9.4.7 | Historical | Audited | Policy                                                                                                                                 |
+| ---------- | ------: | ---------: | ------: | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `readonly` |      83 |         10 |      93 | Safe read-only operations with no business side effects and no secrets/credentials/license/auth data                                   |
+| `full`     |      79 |          4 |      83 | WAF/site/policy/rule/IP-group/rate-limit/waiting-room/anti-tamper/challenge mutations allowed only with `--permission full`            |
+| `denied`   |      74 |          6 |      80 | Blocked in all modes (auth/tokens/secrets/users/TOTP/licenses/certs with private keys/SSRF/binary downloads/undocumented side effects) |
+| **Total**  | **236** |     **20** | **256** | Unknown operations not listed here are **denied by default**                                                                           |
 
 > **High-impact `full`-mode endpoints**: Operations such as `PUT /api/open/site/{id}/nginx_config` (Tengine custom location directives), `POST /api/open/site/{id}/static` (static file/zip upload), and `PUT /api/open/site/defense` (`PutWebsiteDefenseReq`: references `auth_source_ids` and TFA settings, no user credentials) are blocked in default `readonly` mode and only enabled when an operator explicitly opts into `--permission full`.
 
@@ -253,3 +266,36 @@ This document records the manual security review of all **236** operations from 
 | 234 | `GET`    | `/api/stat/advance/trend/access`                                  | statistics       | `readonly` | -                         | Access trend statistics; no secrets.                                                                                                                      |
 | 235 | `GET`    | `/api/stat/advance/trend/intercept`                               | statistics       | `readonly` | -                         | Intercept trend statistics; no secrets.                                                                                                                   |
 | 236 | `GET`    | `/api/stat/qps`                                                   | statistics       | `readonly` | -                         | Application QPS statistics; no secrets.                                                                                                                   |
+
+## Historical Operations (Cross-Version Compatibility)
+
+These **20** operations were observed only in older SafeLine Swagger documents (static inspection of
+historical image samples; the statistics paths were seen in `v9.1.0-lts`, several others changed
+around `v9.3.x` / `v9.4.1`). They are audited with the same policy as the `v9.4.7` set and are
+absent from the `v9.4.7` document, so they are exposed only by instances whose live document still
+declares them. They are **not** reachable through the `v9.4.7` paths in the table above: there are no
+path aliases, method translations, or version-specific adapters, and no SafeLine version is
+inspected at runtime.
+
+|   # | Method | Normalized Path                       | Category     | Tier       | Redact Fields        | Rationale                                                                                                                                                                                 |
+| --: | ------ | ------------------------------------- | ------------ | ---------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|   1 | `GET`  | `/api/alarm`                          | alarm        | `denied`   | `token, sign`        | Historical alarm notification config; platform objects include webhook token/sign (secrets). Legacy path; the current document exposes the same secrets under /api/commercial/alarm.      |
+|   2 | `PUT`  | `/api/alarm`                          | alarm        | `denied`   | -                    | Historical alarm webhook token and signing secret update (secret management); excluded. Legacy path; the current document exposes the same mutation under /api/commercial/alarm.          |
+|   3 | `POST` | `/api/alarm/test`                     | alarm        | `full`     | -                    | Historical test alarm notification; outbound side effect, no secrets in response. Legacy path; the current document exposes the same probe under /api/commercial/alarm/test.              |
+|   4 | `GET`  | `/api/mcp`                            | MCP          | `denied`   | `secret`             | Historical MCP server address plus MCP secret; sensitive secret. Legacy path; the current document exposes the same secret under /api/open/mcp.                                           |
+|   5 | `POST` | `/api/mcp`                            | MCP          | `denied`   | `secret`             | Historical MCP server address and secret update; secret management. Legacy path; the current document exposes the same mutation under /api/open/mcp.                                      |
+|   6 | `GET`  | `/api/business/audit_log`             | system       | `readonly` | -                    | Historical audit log listing; content/ip/username only, no secrets. Legacy path; the current document exposes the same listing under /api/open/audit_log.                                 |
+|   7 | `GET`  | `/api/commercial/block_page`          | settings     | `readonly` | -                    | Reads custom block-page content; no secrets. Legacy path; the current document exposes only PUT /api/commercial/block_page.                                                               |
+|   8 | `GET`  | `/api/commercial/block_page_list`     | settings     | `readonly` | -                    | Historical block-page type listing; no secrets. Legacy path; the current document exposes the same listing under /api/open/block_page_list.                                               |
+|   9 | `POST` | `/api/api/commercial/dashboard/token` | commercial   | `denied`   | `data`               | Historical dashboard token endpoint behind a doubled /api prefix; token-issuing endpoint. Legacy normalized path; the doubled prefix is preserved verbatim and never rewritten or called. |
+|  10 | `PUT`  | `/api/commercial/skynet/rule`         | enhance_rule | `full`     | -                    | Historical enhanced (skynet) rules update; JSON body, no secrets. Legacy path; the current document exposes the same mutation under /api/open/skynet/rule.                                |
+|  11 | `PUT`  | `/api/commercial/syslog`              | system       | `full`     | -                    | Historical syslog receiver config update; JSON body, no secrets. Legacy method; the current document exposes the same mutation as POST /api/commercial/syslog.                            |
+|  12 | `PUT`  | `/api/open/acl/relieve`               | ratelimit    | `full`     | -                    | Historical rate-limit unblock by id or search; operational state change, no secrets. Legacy path; the current document exposes the same mutation under /api/acl/relieve.                  |
+|  13 | `GET`  | `/api/open/dashboard/intercepts`      | statistics   | `readonly` | -                    | Historical dashboard intercept statistics; no secrets. Legacy path; absent from the v9.4.7 document, exposed only by older instances.                                                     |
+|  14 | `GET`  | `/api/open/dashboard/requests`        | statistics   | `readonly` | -                    | Historical dashboard request statistics; no secrets. Legacy path; absent from the v9.4.7 document, exposed only by older instances.                                                       |
+|  15 | `GET`  | `/api/open/dashboard/user/counts`     | statistics   | `readonly` | -                    | Historical dashboard user-count statistics; aggregate counts only, no secrets. Legacy path; absent from the v9.4.7 document, exposed only by older instances.                             |
+|  16 | `PUT`  | `/api/open/system/network_proxy`      | system       | `denied`   | `username, password` | Historical system network proxy update; body carries username/password. Legacy method; the current document exposes the same mutation as POST /api/open/system/network_proxy.             |
+|  17 | `GET`  | `/api/stat/basic/access`              | statistics   | `readonly` | -                    | Historical basic access statistics; no secrets. Legacy path; the current document exposes advanced statistics under /api/stat/advance/access.                                             |
+|  18 | `GET`  | `/api/stat/basic/attack`              | statistics   | `readonly` | -                    | Historical basic intercept statistics; no secrets. Legacy path; the current document exposes advanced statistics under /api/stat/advance/attack.                                          |
+|  19 | `GET`  | `/api/stat/basic/error_status_code`   | statistics   | `readonly` | -                    | Historical basic error status-code statistics; no secrets. Legacy path; the current document exposes advanced statistics under /api/stat/advance/error_status_code.                       |
+|  20 | `GET`  | `/api/stat/basic/location`            | statistics   | `readonly` | -                    | Historical basic geolocation statistics; no secrets. Legacy path; the current document exposes advanced statistics under /api/stat/advance/location.                                      |

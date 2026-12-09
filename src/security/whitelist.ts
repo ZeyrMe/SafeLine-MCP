@@ -1,10 +1,63 @@
 import type { HttpMethod, PermissionLevel, WhitelistEntry } from "../types/contracts.js";
 
 /**
- * Static, manually reviewed whitelist covering all 236 operations from SafeLine WAF v9.4.7 Swagger.
+ * Static, manually reviewed whitelist covering 256 operations audited across SafeLine WAF Swagger
+ * documents: 236 operations from v9.4.7 plus 20 historical operations observed in older releases
+ * (every one carries a `notes` field starting with "Legacy"). An instance only ever exposes the
+ * intersection of its own live Swagger document and this list, so the count above is a
+ * cross-version audit total and not the number of operations any single instance exposes.
+ *
  * Unknown operations are denied by default.
  */
 export const SAFELINE_WHITELIST_ENTRIES: readonly WhitelistEntry[] = [
+  {
+    method: "GET",
+    path: "/api/alarm",
+    tier: "denied",
+    category: "alarm",
+    reason:
+      "Historical alarm notification config; platform objects include webhook token/sign (secrets).",
+    redactResponseFields: ["token", "sign"],
+    notes:
+      "Legacy path; the current document exposes the same secrets under /api/commercial/alarm.",
+  },
+  {
+    method: "PUT",
+    path: "/api/alarm",
+    tier: "denied",
+    category: "alarm",
+    reason:
+      "Historical alarm webhook token and signing secret update (secret management); excluded.",
+    notes:
+      "Legacy path; the current document exposes the same mutation under /api/commercial/alarm.",
+  },
+  {
+    method: "POST",
+    path: "/api/alarm/test",
+    tier: "full",
+    category: "alarm",
+    reason: "Historical test alarm notification; outbound side effect, no secrets in response.",
+    notes:
+      "Legacy path; the current document exposes the same probe under /api/commercial/alarm/test.",
+  },
+  {
+    method: "GET",
+    path: "/api/mcp",
+    tier: "denied",
+    category: "MCP",
+    reason: "Historical MCP server address plus MCP secret; sensitive secret.",
+    redactResponseFields: ["secret"],
+    notes: "Legacy path; the current document exposes the same secret under /api/open/mcp.",
+  },
+  {
+    method: "POST",
+    path: "/api/mcp",
+    tier: "denied",
+    category: "MCP",
+    reason: "Historical MCP server address and secret update; secret management.",
+    redactResponseFields: ["secret"],
+    notes: "Legacy path; the current document exposes the same mutation under /api/open/mcp.",
+  },
   {
     method: "PUT",
     path: "/api/acl/relieve",
@@ -18,6 +71,14 @@ export const SAFELINE_WHITELIST_ENTRIES: readonly WhitelistEntry[] = [
     tier: "denied",
     category: "system",
     reason: "Reads account login security/lockout/password policy; auth management excluded.",
+  },
+  {
+    method: "GET",
+    path: "/api/business/audit_log",
+    tier: "readonly",
+    category: "system",
+    reason: "Historical audit log listing; content/ip/username only, no secrets.",
+    notes: "Legacy path; the current document exposes the same listing under /api/open/audit_log.",
   },
   {
     method: "POST",
@@ -177,11 +238,28 @@ export const SAFELINE_WHITELIST_ENTRIES: readonly WhitelistEntry[] = [
     reason: "Sends a test alarm notification; outbound side effect, no secrets in response.",
   },
   {
+    method: "GET",
+    path: "/api/commercial/block_page",
+    tier: "readonly",
+    category: "settings",
+    reason: "Reads custom block-page content; no secrets.",
+    notes: "Legacy path; the current document exposes only PUT /api/commercial/block_page.",
+  },
+  {
     method: "PUT",
     path: "/api/commercial/block_page",
     tier: "full",
     category: "settings",
     reason: "Updates custom block-page content; JSON body, no secrets.",
+  },
+  {
+    method: "GET",
+    path: "/api/commercial/block_page_list",
+    tier: "readonly",
+    category: "settings",
+    reason: "Historical block-page type listing; no secrets.",
+    notes:
+      "Legacy path; the current document exposes the same listing under /api/open/block_page_list.",
   },
   {
     method: "POST",
@@ -191,6 +269,17 @@ export const SAFELINE_WHITELIST_ENTRIES: readonly WhitelistEntry[] = [
     reason:
       "Issues a dashboard access token for login-free large-screen view; token-issuing endpoint.",
     redactResponseFields: ["data"],
+  },
+  {
+    method: "POST",
+    path: "/api/api/commercial/dashboard/token",
+    tier: "denied",
+    category: "commercial",
+    reason:
+      "Historical dashboard token endpoint behind a doubled /api prefix; token-issuing endpoint.",
+    redactResponseFields: ["data"],
+    notes:
+      "Legacy normalized path; the doubled prefix is preserved verbatim and never rewritten or called.",
   },
   {
     method: "PUT",
@@ -216,6 +305,15 @@ export const SAFELINE_WHITELIST_ENTRIES: readonly WhitelistEntry[] = [
     reason: "Enables/disables the application-group feature; state change, no secrets.",
   },
   {
+    method: "PUT",
+    path: "/api/commercial/skynet/rule",
+    tier: "full",
+    category: "enhance_rule",
+    reason: "Historical enhanced (skynet) rules update; JSON body, no secrets.",
+    notes:
+      "Legacy path; the current document exposes the same mutation under /api/open/skynet/rule.",
+  },
+  {
     method: "GET",
     path: "/api/commercial/syslog",
     tier: "readonly",
@@ -228,6 +326,15 @@ export const SAFELINE_WHITELIST_ENTRIES: readonly WhitelistEntry[] = [
     tier: "full",
     category: "system",
     reason: "Updates syslog receiver config; JSON body, no secrets.",
+  },
+  {
+    method: "PUT",
+    path: "/api/commercial/syslog",
+    tier: "full",
+    category: "system",
+    reason: "Historical syslog receiver config update; JSON body, no secrets.",
+    notes:
+      "Legacy method; the current document exposes the same mutation as POST /api/commercial/syslog.",
   },
   {
     method: "POST",
@@ -256,6 +363,14 @@ export const SAFELINE_WHITELIST_ENTRIES: readonly WhitelistEntry[] = [
     tier: "readonly",
     category: "system",
     reason: "Lists audit logs paginated; content/ip/username only, no secrets.",
+  },
+  {
+    method: "PUT",
+    path: "/api/open/acl/relieve",
+    tier: "full",
+    category: "ratelimit",
+    reason: "Historical rate-limit unblock by id or search; operational state change, no secrets.",
+    notes: "Legacy path; the current document exposes the same mutation under /api/acl/relieve.",
   },
   {
     method: "GET",
@@ -580,6 +695,30 @@ export const SAFELINE_WHITELIST_ENTRIES: readonly WhitelistEntry[] = [
     tier: "readonly",
     category: "system",
     reason: "Reads detection-engine performance mode; no secrets.",
+  },
+  {
+    method: "GET",
+    path: "/api/open/dashboard/intercepts",
+    tier: "readonly",
+    category: "statistics",
+    reason: "Historical dashboard intercept statistics; no secrets.",
+    notes: "Legacy path; absent from the v9.4.7 document, exposed only by older instances.",
+  },
+  {
+    method: "GET",
+    path: "/api/open/dashboard/requests",
+    tier: "readonly",
+    category: "statistics",
+    reason: "Historical dashboard request statistics; no secrets.",
+    notes: "Legacy path; absent from the v9.4.7 document, exposed only by older instances.",
+  },
+  {
+    method: "GET",
+    path: "/api/open/dashboard/user/counts",
+    tier: "readonly",
+    category: "statistics",
+    reason: "Historical dashboard user-count statistics; aggregate counts only, no secrets.",
+    notes: "Legacy path; absent from the v9.4.7 document, exposed only by older instances.",
   },
   {
     method: "POST",
@@ -1583,6 +1722,16 @@ export const SAFELINE_WHITELIST_ENTRIES: readonly WhitelistEntry[] = [
     redactResponseFields: ["username", "password"],
   },
   {
+    method: "PUT",
+    path: "/api/open/system/network_proxy",
+    tier: "denied",
+    category: "system",
+    reason: "Historical system network proxy update; body carries username/password.",
+    redactResponseFields: ["username", "password"],
+    notes:
+      "Legacy method; the current document exposes the same mutation as POST /api/open/system/network_proxy.",
+  },
+  {
     method: "GET",
     path: "/api/open/system/protocol",
     tier: "readonly",
@@ -1712,6 +1861,42 @@ export const SAFELINE_WHITELIST_ENTRIES: readonly WhitelistEntry[] = [
   },
   {
     method: "GET",
+    path: "/api/stat/basic/access",
+    tier: "readonly",
+    category: "statistics",
+    reason: "Historical basic access statistics; no secrets.",
+    notes:
+      "Legacy path; the current document exposes advanced statistics under /api/stat/advance/access.",
+  },
+  {
+    method: "GET",
+    path: "/api/stat/basic/attack",
+    tier: "readonly",
+    category: "statistics",
+    reason: "Historical basic intercept statistics; no secrets.",
+    notes:
+      "Legacy path; the current document exposes advanced statistics under /api/stat/advance/attack.",
+  },
+  {
+    method: "GET",
+    path: "/api/stat/basic/error_status_code",
+    tier: "readonly",
+    category: "statistics",
+    reason: "Historical basic error status-code statistics; no secrets.",
+    notes:
+      "Legacy path; the current document exposes advanced statistics under /api/stat/advance/error_status_code.",
+  },
+  {
+    method: "GET",
+    path: "/api/stat/basic/location",
+    tier: "readonly",
+    category: "statistics",
+    reason: "Historical basic geolocation statistics; no secrets.",
+    notes:
+      "Legacy path; the current document exposes advanced statistics under /api/stat/advance/location.",
+  },
+  {
+    method: "GET",
     path: "/api/stat/qps",
     tier: "readonly",
     category: "statistics",
@@ -1720,10 +1905,10 @@ export const SAFELINE_WHITELIST_ENTRIES: readonly WhitelistEntry[] = [
 ];
 
 export const SAFELINE_WHITELIST_STATS = {
-  total: 236,
-  readonly: 83,
-  full: 79,
-  denied: 74,
+  total: 256,
+  readonly: 93,
+  full: 83,
+  denied: 80,
 } as const;
 
 const WHITELIST_MAP: ReadonlyMap<string, WhitelistEntry> = new Map(
