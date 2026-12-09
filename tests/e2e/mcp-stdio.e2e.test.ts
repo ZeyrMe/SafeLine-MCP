@@ -291,7 +291,7 @@ describe("MCP STDIO end-to-end", () => {
         arguments: {
           instance: "local",
           code: `
-            const events = await safeline.request({ method: "GET", path: "/api/open/events", query: { page: 1 }, headers: { "X-Trace": "e2e" } });
+            const events = await safeline.request({ method: "GET", path: "/api/open/events", query: { page: 1 } });
             return events.data;
           `,
         },

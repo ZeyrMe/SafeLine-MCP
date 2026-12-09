@@ -1,3 +1,4 @@
+import type { ApiExecutionFailure } from "../execution/results.js";
 import { redactCredentialPatterns, redactSecretsInValue } from "../security/redact.js";
 import type { TruncationCut, TruncationInfo } from "../types/contracts.js";
 
@@ -19,8 +20,13 @@ export interface FormatAndTruncateOutputInput {
   readonly ok: boolean;
   readonly value?: unknown;
   readonly logs: readonly string[];
-  readonly error?: { readonly kind: string; readonly message: string };
+  readonly error?: {
+    readonly kind: string;
+    readonly message: string;
+    readonly detail?: ApiExecutionFailure;
+  };
   readonly requestCount?: number;
+  readonly httpAttempts?: number;
   readonly truncate?: boolean;
   readonly secrets?: readonly string[];
 }
@@ -75,9 +81,11 @@ export function formatAndTruncateOutput(input: FormatAndTruncateOutputInput): Fo
     envelope["error"] = {
       kind: input.error.kind,
       message: clipString(redactText(input.error.message, input.secrets), MAX_ERROR_CHARS),
+      ...(input.error.detail === undefined ? {} : { detail: input.error.detail }),
     };
   }
   if (input.requestCount !== undefined) envelope["requestCount"] = input.requestCount;
+  if (input.httpAttempts !== undefined) envelope["httpAttempts"] = input.httpAttempts;
   envelope["logs"] = logs.entries;
   if (logs.truncated) envelope["logsTruncated"] = true;
 

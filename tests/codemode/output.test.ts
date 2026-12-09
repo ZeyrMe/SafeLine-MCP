@@ -6,6 +6,7 @@ import {
   HARD_OUTPUT_MAX_BYTES,
   HARD_OUTPUT_MAX_CHARS,
 } from "../../src/codemode/output.js";
+import { localExecutionError } from "../../src/execution/results.js";
 import type { TruncationCut, TruncationInfo } from "../../src/types/contracts.js";
 
 function parseJson(text: string): Record<string, unknown> {
@@ -206,6 +207,43 @@ describe("formatAndTruncateOutput", () => {
     expect(error.message).not.toContain(secret);
     expect(error.message).toContain("[redacted]");
     expect(Object.hasOwn(error, "stack")).toBe(false);
+  });
+
+  it("redacts secret sentinels from structured error details", () => {
+    const secret = "synthetic-output-secret-uyx4h5pm";
+    const hostError = localExecutionError("permission_denied", `Denied ${secret}`, {
+      instance: `prod-${secret}`,
+      method: "GET",
+      path: `/api/events/${secret}`,
+    });
+    const result = formatAndTruncateOutput({
+      instance: "prod",
+      mode: "execute",
+      ok: false,
+      logs: [],
+      error: {
+        kind: hostError.detail.kind,
+        message: hostError.detail.message,
+        detail: hostError.detail,
+      },
+      secrets: [secret],
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.text).not.toContain(secret);
+    const content = parseJson(result.text);
+    expect(content).toEqual(result.structuredContent);
+    const error = content["error"] as {
+      detail: Record<string, unknown>;
+    };
+    expect(error.detail).toMatchObject({
+      kind: "permission_denied",
+      instance: "prod-[REDACTED]",
+      path: "/api/events/[REDACTED]",
+      message: "Denied [REDACTED]",
+      dispatch: "not-dispatched",
+      outcome: "failure",
+    });
   });
 
   it("truncates nested objects with long strings, drops unshrinkable values, and caps error length", () => {

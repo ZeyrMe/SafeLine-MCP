@@ -8,8 +8,8 @@ import {
   runSearchSandbox,
   type WorkerPool,
 } from "../codemode/sandbox.js";
+import { executionFailurePayload } from "../execution/results.js";
 import type { InstanceManager } from "../instances/manager.js";
-import { formatSafeError } from "../security/redact.js";
 import { PACKAGE_VERSION } from "../version.js";
 import { createConventionalMcpServer } from "./conventional-server.js";
 
@@ -37,16 +37,21 @@ function buildServerInstructions(manager: InstanceManager): string {
     "1. Call instances() to inspect instance health, permission level (readonly or full), and available operation counts.",
     "2. Call search({ instance?, code, truncate? }) with an async JS function body (no network access): start with `await safeline.catalog(filter?)` to locate endpoints, then `await safeline.operation(method, path)` to inspect exact parameter/request/response schemas (or `await safeline.schema()` for full schema).",
     "3. Call execute({ instance?, code, truncate? }) with an async JS function body calling `await safeline.request({ method, path, query?, body?, headers? })`. Prefer native API query filters/pagination declared in the schema, project/aggregate in JS, and return only needed fields.",
-    "4. If output is truncated (`truncated: true`), inspect `truncationInfo.cuts` and narrow queries or project fewer fields. On validation/API errors, adjust arguments using the sanitized error and `safeline.operation()` schema.",
+    "4. Empty arrays/null are successful data; `truncated: true` means local output was cut. Failures include source/stage/dispatch/outcome and retry guidance. Never replay a write when outcome is unknown. A caught request Error exposes sanitized `error.detail`; inspect `safeline.operation()` before correcting parameters.",
     "Readonly instances allow only audited non-mutating operations; auth/token/user/TOTP/license/private-key endpoints are denied in all modes.",
   ].join("\n");
 }
 
-function buildToolErrorResult(instanceName: string | undefined, message: string) {
+function buildToolErrorResult(
+  instanceName: string | undefined,
+  error: unknown,
+  manager: InstanceManager,
+) {
+  const failure = executionFailurePayload(error, manager.secrets);
   const payload = {
     ...(instanceName === undefined ? {} : { instance: instanceName }),
     ok: false,
-    error: { message },
+    error: failure,
   };
   return {
     isError: true,
@@ -166,7 +171,7 @@ export function createSafeLineMcpServer(
           structuredContent: result.structuredContent,
         };
       } catch (error) {
-        return buildToolErrorResult(args.instance, formatSafeError(error, manager.secrets));
+        return buildToolErrorResult(args.instance, error, manager);
       }
     },
   );
@@ -178,9 +183,9 @@ export function createSafeLineMcpServer(
       title: "Execute SafeLine API Script",
       description: [
         "Run JavaScript (async function body with top-level await and return) inside an isolated QuickJS WASM sandbox to query or manage a SafeLine WAF instance via `await safeline.request({ method, path, query?, body?, headers? })`.",
-        "Paths must be canonical SafeLine API paths verified via `search`, not arbitrary URLs. `safeline.request()` returns `{ data }` (HTTP >= 300 and SafeLine `{ err }` business errors throw). Readonly instances allow only audited readonly endpoints; full instances also allow audited write endpoints.",
+        "Paths must be canonical SafeLine API paths verified via `search`, not arbitrary URLs. `safeline.request()` returns `{ data }`. Failures throw Error with `detail.kind/source/stage/dispatch/outcome/retry` and observed HTTP/upstream facts. Local rejection has `dispatch: 'not-dispatched'`; `outcome: 'unknown'` forbids blind write replay.",
         "Best practice: use native API filters/pagination declared in the operation schema, project/aggregate in JS to return only needed fields, and inspect `truncationInfo.cuts` if `truncated: true`.",
-        "Example: `const res = await safeline.request({ method: 'GET', path: '/api/open/events', query: { page: 1, page_size: 20 } }); const items = res.data?.data?.data ?? []; return { total: res.data?.data?.total, count: items.length };`",
+        "Example after inspecting a matching operation: `const res = await safeline.request({ method: 'GET', path: '/api/open/site' }); return res.data;`. Supply only parameters declared by that operation; empty data means the upstream returned no records, not a local failure.",
         "Limits: 64 KiB code, 60s timeout, 64 MiB heap, max 50 API requests, 4 concurrent requests, 16 MiB cumulative decompressed response budget, structured truncation at 24,000 chars / 65,536 bytes.",
         "",
         executeDeclarations,
@@ -213,15 +218,21 @@ export function createSafeLineMcpServer(
       try {
         resolvedInstance = manager.resolveInstanceName(args.instance);
       } catch (error) {
-        return buildToolErrorResult(args.instance, formatSafeError(error, manager.secrets));
+        return buildToolErrorResult(args.instance, error, manager);
       }
 
       try {
         const result = await runExecuteSandbox({
           instanceName: resolvedInstance,
           code: args.code,
-          executeRequest: (request, signal, onResponseBytes) =>
-            manager.executeRequest(resolvedInstance, request, signal, onResponseBytes),
+          executeRequest: (request, signal, onResponseBytes, onHttpAttempt) =>
+            manager.executeRequest(
+              resolvedInstance,
+              request,
+              signal,
+              onResponseBytes,
+              onHttpAttempt,
+            ),
           ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
           ...(extra.signal === undefined ? {} : { signal: extra.signal }),
           ...(options.workerPool === undefined ? {} : { workerPool: options.workerPool }),
@@ -233,7 +244,7 @@ export function createSafeLineMcpServer(
           structuredContent: result.structuredContent,
         };
       } catch (error) {
-        return buildToolErrorResult(resolvedInstance, formatSafeError(error, manager.secrets));
+        return buildToolErrorResult(resolvedInstance, error, manager);
       }
     },
   );

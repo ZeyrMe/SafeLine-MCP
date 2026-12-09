@@ -4,6 +4,7 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import { describe, expect, it } from "vitest";
 
 import { buildConventionalTools } from "../../src/conventional/tools.js";
+import { ApiExecutionError } from "../../src/execution/results.js";
 import { InstanceManager } from "../../src/instances/manager.js";
 import { createSafeLineMcpServer } from "../../src/server/mcp-server.js";
 import type {
@@ -308,7 +309,7 @@ describe("conventional MCP server", () => {
           instance: "a",
           method: "GET",
           path: "/api/open/events",
-          query: { page: 2 },
+          query: { page: ["2"] },
         },
       });
 
@@ -323,7 +324,7 @@ describe("conventional MCP server", () => {
       });
       expect(staticResult.isError).not.toBe(true);
       expect(staticResult.structuredContent).toMatchObject({
-        value: { path: "/api/open/site/7/static", query: { path: "/" } },
+        value: { path: "/api/open/site/7/static", query: { path: ["%2F"] } },
       });
 
       const forcedMethod = await ctx.client.callTool({
@@ -406,6 +407,49 @@ describe("conventional MCP server", () => {
             availableOperations: 3,
           },
         ],
+      });
+    } finally {
+      await ctx.cleanup();
+    }
+  });
+
+  it("keeps typed object headers through the shared guard", async () => {
+    const ctx = await connectConventional([makeInstance()], {
+      fetchText: async (_config, path) => ({
+        status: path === "/swagger/doc.json" ? 200 : 404,
+        contentType: "application/json",
+        text: JSON.stringify({
+          swagger: "2.0",
+          info: { title: "Synthetic", version: "1" },
+          basePath: "/api",
+          paths: {
+            "/open/events": {
+              get: {
+                parameters: [
+                  {
+                    name: "X-Object",
+                    in: "header",
+                    required: true,
+                    type: "object",
+                    properties: { role: { type: "string" } },
+                  },
+                ],
+                responses: { 200: { description: "OK" } },
+              },
+            },
+          },
+        }),
+      }),
+    });
+    try {
+      const name = await ctx.operationName("GET /api/open/events");
+      const result = await ctx.client.callTool({
+        name,
+        arguments: { headers: { "X-Object": { role: "admin" } } },
+      });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        value: { headers: { "X-Object": "role,admin" } },
       });
     } finally {
       await ctx.cleanup();
@@ -511,8 +555,21 @@ describe("conventional MCP server", () => {
       {
         async request(config, request) {
           calls.push(request);
-          if (request.query?.["page"] === 999) {
-            throw new Error(`upstream failed with ${config.token}`);
+          if (request.query?.["page"]?.includes("999")) {
+            throw new ApiExecutionError({
+              kind: "http-status",
+              source: "upstream",
+              stage: "response",
+              instance: config.name,
+              method: request.method,
+              path: request.path,
+              dispatch: "dispatched",
+              outcome: "unknown",
+              message: `upstream failed with ${config.token}`,
+              status: 503,
+              upstream: { message: `upstream failed with ${config.token}` },
+              retry: { later: true, replay: "unsafe" },
+            });
           }
           return {
             status: 200,
@@ -555,6 +612,7 @@ describe("conventional MCP server", () => {
       });
       expect(failed.isError).toBe(true);
       expect(errorMessage(failed)).not.toContain(token);
+      expect(JSON.stringify(failed)).not.toContain(token);
 
       const postName = await ctx.operationName("POST /api/open/site");
       const created = await ctx.client.callTool({

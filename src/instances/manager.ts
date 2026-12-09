@@ -1,4 +1,9 @@
 import {
+  asApiExecutionError,
+  isApiExecutionError,
+  localExecutionError,
+} from "../execution/results.js";
+import {
   buildOpenApiIndex,
   getApiOperation,
   getVisibleOperations,
@@ -6,18 +11,21 @@ import {
   toSanitizedSchemaDocument,
 } from "../openapi/converter.js";
 import { discoverSwaggerDocument } from "../openapi/discovery.js";
+import { serializeConventionalPath } from "../security/parameter-serialization.js";
 import { formatSafeError, redactObjectFields, redactSecretsInValue } from "../security/redact.js";
-import { validateAndPrepareRequest } from "../security/request-guard.js";
+import { RequestGuardError, validateAndPrepareRequest } from "../security/request-guard.js";
 import { resolveWhitelistTier } from "../security/whitelist.js";
 import { createSafeLineClient } from "../transport/http-client.js";
 import type {
   ApiCatalog,
   ApiCatalogFilter,
   ApiOperation,
+  HttpMethod,
   InstanceConfig,
   InstanceConnectionState,
   InstanceOperationSnapshot,
   InstanceStatusSummary,
+  NormalizedOperation,
   OpenApiIndex,
   SafeLineClient,
   SanitizedSchemaDocument,
@@ -33,6 +41,7 @@ export interface ExecutedApiResult {
   readonly data: unknown;
   readonly rawBytes: number;
   readonly wireBytes: number;
+  readonly httpAttempts: number;
 }
 
 export interface SearchContext {
@@ -229,9 +238,22 @@ export class InstanceManager {
     rawRequest: unknown,
     signal?: AbortSignal,
     onResponseBytes?: (deltaBytes: number) => void,
+    onHttpAttempt?: (attempt: number) => void,
   ): Promise<ExecutedApiResult> {
-    const instance = await this.#getReadyInstance(requestedInstance, signal);
-    return this.#executeReadyRequest(instance, rawRequest, signal, onResponseBytes);
+    let instance: ManagedInstance;
+    try {
+      instance = await this.#getReadyInstance(requestedInstance, signal);
+    } catch (error) {
+      throw asApiExecutionError(error, {
+        secrets: this.#secrets,
+        ...(requestedInstance === undefined ? {} : { instance: requestedInstance }),
+        source: "instance",
+        stage: "selection",
+      });
+    }
+    return this.#executeReadyRequest(instance, rawRequest, signal, onResponseBytes, {
+      ...(onHttpAttempt === undefined ? {} : { onAttempt: onHttpAttempt }),
+    });
   }
 
   public async executeOperation(
@@ -247,104 +269,115 @@ export class InstanceManager {
     signal?: AbortSignal,
     onResponseBytes?: (deltaBytes: number) => void,
   ): Promise<ExecutedApiResult> {
-    const instance = await this.#getReadyInstance(requestedInstance, signal);
+    let instance: ManagedInstance;
+    try {
+      instance = await this.#getReadyInstance(requestedInstance, signal);
+    } catch (error) {
+      throw asApiExecutionError(error, {
+        secrets: this.#secrets,
+        ...(requestedInstance === undefined ? {} : { instance: requestedInstance }),
+        source: "instance",
+        stage: "selection",
+      });
+    }
     if (instance.index === undefined) {
-      throw new Error(`Instance "${instance.config.name}" OpenAPI index is unavailable`);
+      throw localExecutionError(
+        "instance_unavailable",
+        `Instance "${instance.config.name}" OpenAPI index is unavailable`,
+        { source: "instance", stage: "selection", instance: instance.config.name },
+      );
     }
 
     const operation = instance.index.byKey.get(operationKey);
     if (operation === undefined) {
-      throw new Error(
+      throw localExecutionError(
+        "operation_not_allowed",
         `Operation ${operationKey} is not available on instance "${instance.config.name}"`,
+        {
+          stage: "authorization",
+          instance: instance.config.name,
+          method: operationKey.split(" ", 1)[0] as HttpMethod,
+          path: operationKey.slice(operationKey.indexOf(" ") + 1),
+        },
       );
     }
     if (instance.config.permission !== "full" && operation.tier !== "readonly") {
-      throw new Error(
+      throw localExecutionError(
+        "permission_denied",
         `Operation ${operationKey} requires full permission on instance "${instance.config.name}" (readonly instance)`,
+        {
+          stage: "authorization",
+          instance: instance.config.name,
+          method: operation.method,
+          path: operation.path,
+        },
       );
     }
 
-    const pathValues = requireObject(input.path, "path", operationKey);
-    const query = requireObject(input.query, "query", operationKey);
-    const headers = requireObject(input.headers, "headers", operationKey);
-
-    const pathNames = new Set(pathTemplateNames(operation.path));
-    for (const name of Object.keys(pathValues)) {
-      if (!pathNames.has(name)) {
-        throw new Error(
-          `Unknown path parameter "${name}" for ${operationKey}; expected: ${formatNames([...pathNames])}`,
-        );
-      }
-    }
-    for (const name of pathNames) {
-      if (!Object.hasOwn(pathValues, name)) {
-        throw new Error(`Required path parameter "${name}" is missing for ${operationKey}`);
-      }
-    }
-
-    const concretePath = operation.path.replace(/\{([^}]+)\}/g, (_match, name: string) => {
-      const value = pathValues[name];
-      if (value === undefined || value === null || value === "" || typeof value === "object") {
-        throw new Error(
-          `Path parameter "${name}" for ${operationKey} must be a non-empty string, number, or boolean`,
-        );
-      }
-      return encodeURIComponent(String(value));
-    });
-
-    const queryNames = new Set(
-      operation.parameters
-        .filter((parameter) => parameter.in === "query")
-        .map((parameter) => parameter.name),
-    );
-    for (const name of Object.keys(query)) {
-      if (!queryNames.has(name)) {
-        throw new Error(
-          `Query parameter "${name}" is not supported by ${operationKey} on instance "${instance.config.name}"`,
-        );
-      }
-    }
-
-    const headerNames = new Map(
-      operation.parameters
-        .filter((parameter) => parameter.in === "header")
-        .map((parameter) => [parameter.name.toLowerCase(), parameter.name] as const),
-    );
-    for (const name of Object.keys(headers)) {
-      if (!headerNames.has(name.toLowerCase())) {
-        throw new Error(
-          `Header "${name}" is not supported by ${operationKey} on instance "${instance.config.name}"`,
-        );
-      }
-    }
-    for (const parameter of operation.parameters) {
-      if (
-        parameter.in === "header" &&
-        parameter.required &&
-        !Object.keys(headers).some((name) => name.toLowerCase() === parameter.name.toLowerCase())
-      ) {
-        throw new Error(
-          `Required header "${parameter.name}" is missing for ${operationKey} on instance "${instance.config.name}"`,
-        );
-      }
-    }
-
-    return this.#executeReadyRequest(
-      instance,
-      {
+    let pathValues: Record<string, unknown>;
+    let query: Record<string, unknown>;
+    let headers: Record<string, unknown>;
+    try {
+      pathValues = requireObject(input.path, "path", operationKey);
+      query = requireObject(input.query, "query", operationKey);
+      headers = requireObject(input.headers, "headers", operationKey);
+    } catch (error) {
+      throw asApiExecutionError(error, {
+        secrets: this.#secrets,
+        instance: instance.config.name,
         method: operation.method,
-        path: concretePath,
-        ...(Object.keys(query).length === 0 ? {} : { query }),
-        ...(Object.keys(headers).length === 0 ? {} : { headers: serializeHeaderValues(headers) }),
-        ...(input.bodyProvided ? { body: input.body } : {}),
-      },
-      signal,
-      onResponseBytes,
-      {
-        enforceDeclaredHeaders: true,
-        expectedOperationKey: operationKey,
-      },
-    );
+        path: operation.path,
+      });
+    }
+
+    validateOperationHeaders(headers, operation, operationKey, instance.config.name);
+    let concretePath: string;
+    try {
+      const pathNames = new Set(pathTemplateNames(operation.path));
+      for (const name of Object.keys(pathValues)) {
+        if (!pathNames.has(name)) {
+          throw new Error(
+            `Unknown path parameter "${name}" for ${operationKey}; expected: ${formatNames([...pathNames])}`,
+          );
+        }
+      }
+      for (const name of pathNames) {
+        if (!Object.hasOwn(pathValues, name)) {
+          throw new Error(`Required path parameter "${name}" is missing for ${operationKey}`);
+        }
+      }
+      concretePath = serializeConventionalPath(operation, pathValues);
+    } catch (error) {
+      throw asApiExecutionError(error, {
+        secrets: this.#secrets,
+        instance: instance.config.name,
+        method: operation.method,
+        path: operation.path,
+      });
+    }
+
+    try {
+      return await this.#executeReadyRequest(
+        instance,
+        {
+          method: operation.method,
+          path: concretePath,
+          ...(Object.keys(query).length === 0 ? {} : { query }),
+          ...(Object.keys(headers).length === 0 ? {} : { headers }),
+          ...(input.bodyProvided ? { body: input.body } : {}),
+        },
+        signal,
+        onResponseBytes,
+        { expectedOperationKey: operationKey },
+      );
+    } catch (error) {
+      throw asApiExecutionError(error, {
+        secrets: this.#secrets,
+        instance: instance.config.name,
+        method: operation.method,
+        path: operation.path,
+      });
+    }
   }
 
   async #executeReadyRequest(
@@ -353,37 +386,69 @@ export class InstanceManager {
     signal?: AbortSignal,
     onResponseBytes?: (deltaBytes: number) => void,
     options: {
-      readonly enforceDeclaredHeaders?: boolean;
       readonly expectedOperationKey?: string;
+      readonly onAttempt?: (attempt: number) => void;
     } = {},
   ): Promise<ExecutedApiResult> {
     if (instance.index === undefined) {
-      throw new Error(`Instance "${instance.config.name}" OpenAPI index is unavailable`);
+      throw localExecutionError(
+        "instance_unavailable",
+        `Instance "${instance.config.name}" OpenAPI index is unavailable`,
+        { source: "instance", stage: "selection", instance: instance.config.name },
+      );
     }
 
-    const prepared = validateAndPrepareRequest({
-      request: rawRequest,
-      permission: instance.config.permission,
-      index: instance.index,
-      ...(options.enforceDeclaredHeaders === undefined
-        ? {}
-        : { enforceDeclaredHeaders: options.enforceDeclaredHeaders }),
-      allowedTierCheck: resolveWhitelistTier,
-    });
+    let prepared: ReturnType<typeof validateAndPrepareRequest>;
+    try {
+      prepared = validateAndPrepareRequest({
+        request: rawRequest,
+        permission: instance.config.permission,
+        index: instance.index,
+        allowedTierCheck: resolveWhitelistTier,
+      });
+    } catch (error) {
+      throw asApiExecutionError(error, {
+        secrets: this.#secrets,
+        instance: instance.config.name,
+        ...(error instanceof RequestGuardError && error.method !== undefined
+          ? { method: error.method }
+          : {}),
+        ...(error instanceof RequestGuardError && error.path !== undefined
+          ? { path: error.path }
+          : {}),
+      });
+    }
     if (
       options.expectedOperationKey !== undefined &&
       prepared.operation.operationKey !== options.expectedOperationKey
     ) {
-      throw new Error(
+      throw localExecutionError(
+        "operation_binding_mismatch",
         `Operation binding mismatch on instance "${instance.config.name}": registered ${options.expectedOperationKey}, resolved ${prepared.operation.operationKey}`,
+        {
+          instance: instance.config.name,
+          method: prepared.method,
+          path: prepared.operation.path,
+        },
       );
     }
 
     const combinedSignal = combineAbortSignals(this.#shutdownController.signal, signal);
     if (combinedSignal.aborted) {
-      throw new Error(`Request aborted for instance "${instance.config.name}"`);
+      throw localExecutionError(
+        "cancelled",
+        `Request aborted for instance "${instance.config.name}" before dispatch`,
+        {
+          source: "cancellation",
+          stage: "dispatch",
+          instance: instance.config.name,
+          method: prepared.method,
+          path: prepared.operation.path,
+        },
+      );
     }
 
+    let httpAttempts = 0;
     try {
       const response = await instance.client.request({
         method: prepared.method,
@@ -394,6 +459,10 @@ export class InstanceManager {
         signal: combinedSignal,
         allowRetry: prepared.method === "GET",
         ...(onResponseBytes === undefined ? {} : { onResponseBytes }),
+        onAttempt: () => {
+          httpAttempts += 1;
+          options.onAttempt?.(httpAttempts);
+        },
       });
 
       const fieldRedacted =
@@ -406,12 +475,20 @@ export class InstanceManager {
         data,
         rawBytes: response.rawBytes,
         wireBytes: response.wireBytes ?? response.rawBytes,
+        httpAttempts,
       };
     } catch (error) {
-      const safeDetail = formatSafeError(error, this.#secrets);
-      throw new Error(
-        `Instance "${instance.config.name}" ${prepared.operation.operationKey} failed: ${safeDetail}`,
-      );
+      if (isApiExecutionError(error)) throw error;
+      throw asApiExecutionError(error, {
+        secrets: this.#secrets,
+        instance: instance.config.name,
+        method: prepared.method,
+        path: prepared.operation.path,
+        source: "transport",
+        stage: "request",
+        dispatch: "unknown",
+        outcome: "unknown",
+      });
     }
   }
 
@@ -553,15 +630,53 @@ function requireObject(
   return value as Record<string, unknown>;
 }
 
-function serializeHeaderValues(headers: Record<string, unknown>): Record<string, unknown> {
-  const serialized: Record<string, unknown> = {};
+function validateOperationHeaders(
+  headers: Readonly<Record<string, unknown>>,
+  operation: NormalizedOperation,
+  operationKey: string,
+  instanceName: string,
+): void {
+  const known = new Set(
+    operation.parameters
+      .filter((parameter) => parameter.in === "header")
+      .map((parameter) => parameter.name.toLowerCase()),
+  );
   for (const [name, value] of Object.entries(headers)) {
-    serialized[name] =
-      typeof value === "string" || typeof value === "number" || typeof value === "boolean"
-        ? String(value)
-        : value;
+    if (!known.has(name.toLowerCase())) {
+      throw localExecutionError(
+        "invalid_header",
+        `Header "${name}" is not supported by ${operationKey} on instance "${instanceName}"`,
+        { method: operation.method, path: operation.path },
+      );
+    }
+    if (typeof value === "string" && hasControlCharacter(value)) {
+      throw localExecutionError("invalid_header", `Header "${name}" contains CR, LF, or NUL`, {
+        method: operation.method,
+        path: operation.path,
+      });
+    }
   }
-  return serialized;
+  for (const parameter of operation.parameters) {
+    if (
+      parameter.in === "header" &&
+      parameter.required &&
+      !Object.keys(headers).some((name) => name.toLowerCase() === parameter.name.toLowerCase())
+    ) {
+      throw localExecutionError(
+        "schema_validation_failed",
+        `Required header "${parameter.name}" is missing for ${operationKey} on instance "${instanceName}"`,
+        { method: operation.method, path: operation.path },
+      );
+    }
+  }
+}
+
+function hasControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
 }
 
 function formatNames(names: readonly string[]): string {
