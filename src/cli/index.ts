@@ -35,7 +35,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   const manager = new InstanceManager(config.instances);
-  const server = createSafeLineMcpServer(manager, { version: PACKAGE_VERSION });
+  let server: ReturnType<typeof createSafeLineMcpServer> | undefined;
   const transport = new StdioServerTransport();
 
   const shutdownController = new AbortController();
@@ -51,10 +51,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     }
     shuttingDown = true;
     shutdownController.abort(new Error("Shutting down"));
-    try {
-      await server.close();
-    } catch {
-      // Best-effort MCP transport close during shutdown.
+    if (server !== undefined) {
+      try {
+        await server.close();
+      } catch {
+        // Best-effort MCP transport close during shutdown.
+      }
     }
     try {
       await manager.close();
@@ -84,6 +86,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     if (shuttingDown) {
       return;
     }
+    server = createSafeLineMcpServer(manager, {
+      version: PACKAGE_VERSION,
+      codemode: config.codemode,
+    });
     await server.connect(transport);
     await done;
   } finally {

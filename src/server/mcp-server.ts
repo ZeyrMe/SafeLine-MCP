@@ -1,3 +1,4 @@
+import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
@@ -9,10 +10,15 @@ import {
 } from "../codemode/sandbox.js";
 import type { InstanceManager } from "../instances/manager.js";
 import { formatSafeError } from "../security/redact.js";
+import { createConventionalMcpServer } from "./conventional-server.js";
 
 export interface CreateSafeLineMcpServerOptions {
   readonly version?: string;
   readonly workerPool?: WorkerPool;
+  readonly codemode?: boolean;
+  readonly maxConcurrentCalls?: number;
+  readonly maxQueuedCalls?: number;
+  readonly queueWaitTimeoutMs?: number;
 }
 
 const DEFAULT_VERSION = "1.0.0";
@@ -53,7 +59,20 @@ function buildToolErrorResult(instanceName: string | undefined, message: string)
 export function createSafeLineMcpServer(
   manager: InstanceManager,
   options: CreateSafeLineMcpServerOptions = {},
-): McpServer {
+): McpServer | Server {
+  if (options.codemode === false) {
+    return createConventionalMcpServer(manager, {
+      ...(options.version === undefined ? {} : { version: options.version }),
+      ...(options.maxConcurrentCalls === undefined
+        ? {}
+        : { maxConcurrentCalls: options.maxConcurrentCalls }),
+      ...(options.maxQueuedCalls === undefined ? {} : { maxQueuedCalls: options.maxQueuedCalls }),
+      ...(options.queueWaitTimeoutMs === undefined
+        ? {}
+        : { queueWaitTimeoutMs: options.queueWaitTimeoutMs }),
+    });
+  }
+
   const server = new McpServer(
     {
       name: "safeline-mcp",
