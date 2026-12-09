@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **OpenAPI Request & Response Fidelity**: Preserves parameter descriptions, examples, defaults, serialization metadata, JSON parameter content, request media types, and response status/header/schema declarations across Swagger 2.0 and OpenAPI 3.x. Shared request serialization supports declared query, path, and simple-header styles, with safe percent/Unicode encoding and deterministic rejection of unsupported forms. Refs #22.
+- **SDK-Independent Execution Semantics**: Both MCP modes now report bounded source, stage, dispatch, outcome, HTTP diagnostics, and retry/replay guidance. `httpAttempts` distinguishes real transport attempts from the existing host-call `requestCount`; Code Mode retains `{ data }` and conventional tools retain `value` for successful upstream bodies. Refs #22.
+
+### Fixed
+
+- **Safe Upstream Error Propagation**: Reads non-2xx bodies within existing streaming limits, preserves HTTP status even when parsing/decompression fails, and safely exposes selected JSON/plain-text reasons, delta-seconds `Retry-After`, and allowlisted request IDs. Raw HTML, error bodies, stack traces, credentials, and unlisted headers stay outside model output; conventional metadata is recursively redacted as well. Only non-empty string/object SafeLine `err` envelopes are treated as confirmed business failures.
+- **Deterministic Code Mode Error Bridge**: Uses pi-codemode 1.7.0's public `start()` / `deliver()` error properties for caught guest errors and deterministic sequence correlation for uncaught host failures, without modifying dependencies or trusting guest-forged execution facts. Concurrent HTTP operations still run in parallel; bridge responses are applied in deterministic call order.
+
+### Changed
+
+- **Lossless Parameter Validation**: Unknown query/header names and scalar/array mismatches are rejected consistently in both modes. Ambiguous numeric strings, arbitrary object coercion, unsupported collection/media forms, and non-JSON values no longer silently change representation. Existing legal request forms, default-deny authorization, pinned origins, whitelists, and output budgets remain in place. See the README compatibility notes. Refs #22.
+
 ## [1.1.1] - 2026-12-10
 
 ### Fixed

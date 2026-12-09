@@ -91,35 +91,44 @@ export function redactObjectFields(value: unknown, fieldNames: readonly string[]
  * Recursively clone plain objects/arrays and scrub exact configured secret
  * values (such as API tokens or key paths) from all string leaves.
  */
-export function redactSecretsInValue(value: unknown, secrets: readonly string[]): unknown {
+export function redactSecretsInValue(
+  value: unknown,
+  secrets: readonly string[],
+  transformText?: (text: string) => string,
+): unknown {
   const uniqueSecrets = [...new Set(secrets.filter((secret) => secret.length > 0))].sort(
     (left, right) => right.length - left.length,
   );
-  if (uniqueSecrets.length === 0) {
+  if (uniqueSecrets.length === 0 && transformText === undefined) {
     return value;
   }
   const seen = new WeakSet<object>();
-  return scrubValueSecrets(value, uniqueSecrets, seen);
+  return scrubValueSecrets(value, uniqueSecrets, seen, transformText);
 }
 
-function scrubString(text: string, secrets: readonly string[]): string {
+function scrubString(
+  text: string,
+  secrets: readonly string[],
+  transformText?: (text: string) => string,
+): string {
   let result = text;
   for (const secret of secrets) {
     if (result.includes(secret)) {
       result = result.split(secret).join(REDACTED);
     }
   }
-  return result;
+  return transformText === undefined ? result : transformText(result);
 }
 
 function scrubValueSecrets(
   value: unknown,
   secrets: readonly string[],
   seen: WeakSet<object>,
+  transformText?: (text: string) => string,
   depth: number = 0,
 ): unknown {
   if (typeof value === "string") {
-    return scrubString(value, secrets);
+    return scrubString(value, secrets, transformText);
   }
   if (typeof value !== "object" || value === null) {
     return value;
@@ -134,7 +143,7 @@ function scrubValueSecrets(
     seen.add(value);
     const cloned: unknown[] = [];
     for (const item of value) {
-      cloned.push(scrubValueSecrets(item, secrets, seen, depth + 1));
+      cloned.push(scrubValueSecrets(item, secrets, seen, transformText, depth + 1));
     }
     return cloned;
   }
@@ -145,8 +154,8 @@ function scrubValueSecrets(
     seen.add(value);
     const cloned: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value)) {
-      const safeKey = scrubString(key, secrets);
-      cloned[safeKey] = scrubValueSecrets(entry, secrets, seen, depth + 1);
+      const safeKey = scrubString(key, secrets, transformText);
+      cloned[safeKey] = scrubValueSecrets(entry, secrets, seen, transformText, depth + 1);
     }
     return cloned;
   }

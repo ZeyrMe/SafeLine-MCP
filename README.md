@@ -240,6 +240,17 @@ Conventional mode:
 
 Shared schemas can accept arguments that only some instances support, so a call can still fail with an actionable instance-specific validation error. Correct the argument using the error and retry explicitly. Conventional mode may also consume more context than Code Mode because each operation's metadata appears in `tools/list`.
 
+### Request & Result Semantics
+
+- Code Mode preserves `safeline.request()` success as `{ data: <upstream body> }`; conventional tools preserve it as `value`. Empty arrays, `null`, zero, `false`, `201`, `204`, and `206` remain successful results rather than inferred business failures.
+- `requestCount` counts calls to the host request API in a Code Mode script (one per conventional tool call). `httpAttempts` counts actual HTTP attempts observed by transport. A local validation or permission rejection has no dispatch and makes no HTTP request. Automatic retry is limited to the existing read-only GET transport policy; a failed operation never changes instance or permission.
+- Failures expose bounded `source`, `stage`, `dispatch` (`not-dispatched`, `dispatched`, or `unknown`), `outcome`, and `retry` facts, plus HTTP status and selected upstream diagnostics when observed. `outcome: "unknown"` does not prove a write failed or was rolled back; `retry.replay: "unsafe"` means do not blindly repeat it. Retry guidance never performs another request by itself.
+- A caught Code Mode request error exposes sanitized `error.detail`. Uncaught host errors retain the same facts at the MCP boundary; errors deliberately created or modified by a script remain untrusted script errors. Raw error bodies, HTML, stack traces, caller URLs, credentials, and unlisted response headers are not forwarded.
+- Supported query serialization: OpenAPI form with repeated or CSV values, space/pipe/tab delimiters, deepObject, and JSON parameter content; Swagger 2.0 `multi`, `csv`, `ssv`, `tsv`, and `pipes`. Path parameters support scalar/array `simple`, `label`, and `matrix`; declared `simple` headers support scalar/array/object forms. `allowReserved` passes ordinary reserved query characters; values containing `&`, `=`, `?`, or `#` remain encoded so they cannot create query or fragment structure.
+- Cookie parameters, unsupported Swagger collection locations, parameter content with unsupported media types, and unsafe or ambiguous nested serializations are rejected with a deterministic local error rather than silently stringified. Unknown query/header keys, including keys on operations with no declarations, are rejected in both modes. `null` must satisfy the declared schema and uses an empty query value; empty arrays are omitted after validation.
+
+Compatibility note: callers that previously relied on arbitrary unknown query keys, scalar-or-array coercion for a scalar declaration, `"001"`/`"1e3"`/`"0x10"` numeric conversion, or `String(value)` object/array coercion must supply the declared shape instead. Existing successful response wrapping and tool names are unchanged.
+
 ---
 
 ## Configuration & CLI Options
