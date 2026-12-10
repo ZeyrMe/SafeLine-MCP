@@ -12,6 +12,7 @@ import {
 import {
   type ApiExecutionFailure,
   executionFailurePayload,
+  isApiExecutionError,
   localExecutionError,
 } from "../execution/results.js";
 import type {
@@ -21,14 +22,21 @@ import type {
   SanitizedSchemaDocument,
 } from "../types/contracts.js";
 import { type FormattedOutput, formatAndTruncateOutput } from "./output.js";
+import {
+  EXECUTION_TIMEOUT_MS,
+  ExecutionRuntime,
+  type ExecutionSummary,
+  type ExecutionTermination,
+  MAX_CUMULATIVE_RESPONSE_BYTES,
+  MAX_EXECUTE_CONCURRENCY,
+  MAX_EXECUTE_REQUESTS,
+  MAX_WAIT_MS,
+} from "./runtime.js";
 
-const SANDBOX_TIMEOUT_MS = 60_000;
+const SANDBOX_TIMEOUT_MS = EXECUTION_TIMEOUT_MS;
 const SANDBOX_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
 export const MAX_CODE_BYTES = 64 * 1024;
-const MAX_EXECUTE_REQUESTS = 50;
-const MAX_EXECUTE_CONCURRENCY = 4;
 const MAX_GLOBAL_WORKERS = 4;
-const MAX_CUMULATIVE_RESPONSE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_QUEUE_LENGTH = 32;
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 
@@ -36,12 +44,17 @@ const SEARCH_SCHEMA_GLOBAL_NAME = "safeline.schema";
 const SEARCH_CATALOG_GLOBAL_NAME = "safeline.catalog";
 const SEARCH_OPERATION_GLOBAL_NAME = "safeline.operation";
 const EXECUTE_GLOBAL_NAME = "safeline.request";
+const SLEEP_GLOBAL_NAME = "runtime.sleep";
+const BUDGET_GLOBAL_NAME = "runtime.budget";
 const CATALOG_SIGNATURE =
   '(filter?: { query?: string; path?: string; category?: string; tag?: string; method?: string; tier?: "readonly" | "full"; offset?: number; limit?: number }): Promise<ApiCatalog>';
 const OPERATION_SIGNATURE = "(method: string, path: string): Promise<ApiOperation | null>";
 const SCHEMA_SIGNATURE = "(): Promise<SanitizedSchemaDocument>";
 const EXECUTE_SIGNATURE =
-  "(request: { method: string; path: string; query?: Record<string, unknown>; body?: unknown; headers?: Record<string, string> }): Promise<{ data: unknown }>; // Rejected requests throw Error with a sanitized `detail` object: kind/source/stage/dispatch/outcome/retry, plus HTTP/upstream facts when observed.";
+  "(request: { method: string; path: string; query?: Record<string, unknown>; body?: unknown; headers?: Record<string, string> }): Promise<{ data: unknown }>; // Calls above four wait in a bounded FIFO queue. Rejected requests throw Error with a sanitized `detail` object: kind/source/stage/dispatch/outcome/retry, plus HTTP/upstream facts when observed.";
+const SLEEP_SIGNATURE = `(ms: number): Promise<void>; // Non-negative integer, 0-${MAX_WAIT_MS} ms. Bounded, cancellable host wait; not a background task.`;
+const BUDGET_SIGNATURE =
+  "(): Promise<{ remainingTimeMs: number; remainingRequests: number; remainingResponseBytes: number; remainingWaitMs: number; remainingWaitCalls: number; maxConcurrentRequests: number; availableRequestSlots: number; remainingHostCalls: number }>; // Read-only snapshot, not a reservation or guarantee of upstream success.";
 
 export interface WorkerPoolOptions {
   readonly maxQueueLength?: number;
@@ -388,16 +401,8 @@ export interface RunExecuteSandboxOptions {
   readonly maxRequests?: number;
   readonly maxConcurrency?: number;
   readonly maxCumulativeBytes?: number;
+  readonly waitBudgetMs?: number;
   readonly secrets?: readonly string[];
-}
-
-interface RequestState {
-  count: number;
-  inFlight: number;
-  cumulativeBytes: number;
-  budgetExceeded: boolean;
-  finished: boolean;
-  httpAttempts: number;
 }
 
 export async function runSearchSandbox(options: RunSearchSandboxOptions): Promise<FormattedOutput> {
@@ -450,40 +455,35 @@ export async function runExecuteSandbox(
   const maxRequests = options.maxRequests ?? MAX_EXECUTE_REQUESTS;
   const maxConcurrency = options.maxConcurrency ?? MAX_EXECUTE_CONCURRENCY;
   const maxCumulativeBytes = options.maxCumulativeBytes ?? MAX_CUMULATIVE_RESPONSE_BYTES;
-  const state: RequestState = {
-    count: 0,
-    inFlight: 0,
-    cumulativeBytes: 0,
-    budgetExceeded: false,
-    finished: false,
-    httpAttempts: 0,
-  };
-  const budgetController = new AbortController();
+  let httpAttempts = 0;
   const executionController = new AbortController();
-  const effectiveSignal =
-    options.signal === undefined
-      ? AbortSignal.any([executionController.signal, budgetController.signal])
-      : AbortSignal.any([options.signal, executionController.signal, budgetController.signal]);
 
   let reservation: WorkerReservation | undefined;
   let sandbox: CodemodeSandbox | undefined;
+  const runtime = new ExecutionRuntime({
+    signal: options.signal ?? executionController.signal,
+    timeoutMs: options.timeoutMs ?? SANDBOX_TIMEOUT_MS,
+    maxRequests,
+    maxConcurrency,
+    maxCumulativeBytes,
+    ...(options.waitBudgetMs === undefined ? {} : { waitBudgetMs: options.waitBudgetMs }),
+  });
+  let summary: ExecutionSummary | undefined;
+  let termination: ExecutionTermination | undefined;
 
   try {
-    reservation = await pool.reserve(
-      options.signal === undefined ? {} : { signal: options.signal },
-    );
+    reservation = await pool.reserve({ signal: runtime.signal });
     sandbox = createSandbox(reservation, options.timeoutMs, []);
     const executeGlobal = createExecuteGlobal(
       options.executeRequest,
-      state,
-      executionController,
-      maxRequests,
+      runtime,
       maxConcurrency,
-      maxCumulativeBytes,
-      budgetController,
+      (attempt) => {
+        httpAttempts += attempt;
+      },
     );
     const result = await executeStructuredSandbox(sandbox, options.code, {
-      signal: effectiveSignal,
+      signal: runtime.signal,
       timeoutMs: options.timeoutMs ?? SANDBOX_TIMEOUT_MS,
       ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
       globals: [
@@ -492,26 +492,44 @@ export async function runExecuteSandbox(
           execute: (request, context) =>
             executeGlobal.execute(request, context) as Promise<unknown>,
         },
+        {
+          name: SLEEP_GLOBAL_NAME,
+          execute: (milliseconds) => runtime.sleep(milliseconds),
+        },
+        {
+          name: BUDGET_GLOBAL_NAME,
+          execute: () => runtime.budget(),
+        },
       ],
+      runtime,
     });
-    state.finished = true;
-    executionController.abort();
+    termination ??= runtime.termination;
+    termination ??= resultTermination(result);
+    summary = runtime.finish(termination);
 
     return formatResult("execute", options.instanceName, result, {
-      requestCount: state.count,
-      httpAttempts: state.httpAttempts,
+      requestCount: summary.requested,
+      httpAttempts,
+      executionSummary: summary,
+      ...(termination === undefined ? {} : { termination }),
       ...(options.truncate === undefined ? {} : { truncate: options.truncate }),
       ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
     });
   } catch (error) {
-    state.finished = true;
-    executionController.abort();
+    termination ??= runtime.termination;
+    summary = runtime.finish(termination);
     return formatUnexpectedError("execute", options.instanceName, error, options, {
-      requestCount: state.count,
-      httpAttempts: state.httpAttempts,
+      requestCount: summary.requested,
+      httpAttempts,
+      executionSummary: summary,
+      ...(termination === undefined ? {} : { termination }),
+      ...(isApiExecutionError(runtime.signal.reason)
+        ? { failure: executionFailurePayload(runtime.signal.reason, options.secrets).detail }
+        : {}),
     });
   } finally {
-    state.finished = true;
+    runtime.finish();
+    runtime.close();
     executionController.abort();
     if (sandbox !== undefined) {
       await closeSandbox(sandbox);
@@ -551,8 +569,18 @@ export function getExecuteDeclarations(): string {
     globals: [
       declarationTool(
         EXECUTE_GLOBAL_NAME,
-        "Send one authorized SafeLine API request through the host client. Use a method/path from safeline.catalog(), optionally with query, body, and headers.",
+        "Send one authorized SafeLine API request through the host client. Use a method/path verified by search, optionally with query, body, and headers.",
         EXECUTE_SIGNATURE,
+      ),
+      declarationTool(
+        SLEEP_GLOBAL_NAME,
+        "Wait between bounded samples without Node timers. Reservations count against the execution and wait budgets; parallel waits share that budget.",
+        SLEEP_SIGNATURE,
+      ),
+      declarationTool(
+        BUDGET_GLOBAL_NAME,
+        "Read this execution's current time, request, response-byte, wait and host-call budget. No network request or reservation.",
+        BUDGET_SIGNATURE,
       ),
     ],
   });
@@ -622,84 +650,39 @@ function createSearchGlobals(options: RunSearchSandboxOptions): CodemodeTool[] {
 
 function createExecuteGlobal(
   executeRequest: RunExecuteSandboxOptions["executeRequest"],
-  state: RequestState,
-  executionController: AbortController,
-  maxRequests: number,
+  runtime: ExecutionRuntime,
   maxConcurrency: number,
-  maxCumulativeBytes: number,
-  budgetController: AbortController,
+  recordHttpAttempts: (attempt: number) => void,
 ): CodemodeTool {
+  const queue = new RequestQueue(maxConcurrency, runtime);
   return {
     name: EXECUTE_GLOBAL_NAME,
     description:
-      "Send one authorized SafeLine API request through the host client. Use a method/path from safeline.catalog(), optionally with query, body, and headers.",
+      "Send one authorized SafeLine API request through the host client. Use a method/path verified by search, optionally with query, body, and headers.",
     signature: EXECUTE_SIGNATURE,
     execute: async (request, context) => {
-      if (state.budgetExceeded) {
-        throw localExecutionError(
-          "response_budget_exceeded",
-          `Cumulative response size limit exceeded: maximum ${maxCumulativeBytes} bytes`,
-          { source: "budget", stage: "budget", dispatch: "unknown", outcome: "unknown" },
-        );
-      }
-      if (state.finished || context.signal.aborted || budgetController.signal.aborted) {
-        throw localExecutionError(
-          "execution_finished",
-          "Execution has already finished; request rejected",
-        );
-      }
-      if (state.count >= maxRequests) {
-        throw localExecutionError(
-          "request_limit_exceeded",
-          `Request limit exceeded: maximum ${maxRequests} requests per execution`,
-          { source: "budget", stage: "budget" },
-        );
-      }
-      if (state.inFlight >= maxConcurrency) {
-        throw localExecutionError(
-          "concurrency_limit_exceeded",
-          `Concurrent request limit exceeded: maximum ${maxConcurrency} in-flight requests`,
-          { source: "budget", stage: "budget" },
-        );
-      }
-
-      state.count += 1;
-      state.inFlight += 1;
-
-      const requestSignal = AbortSignal.any([
-        context.signal,
-        executionController.signal,
-        budgetController.signal,
-      ]);
+      const facts = runtime.admitRequest();
+      const requestSignal = AbortSignal.any([context.signal, runtime.signal]);
+      let observedAttempts = 0;
+      let lease: (() => void) | undefined;
 
       let streamedBytes = 0;
-      let observedAttempts = 0;
       const onHttpAttempt = (_attempt: number): void => {
         observedAttempts += 1;
-        state.httpAttempts += 1;
+        runtime.markUnknownDispatch(facts);
+        recordHttpAttempts(1);
       };
       const onResponseBytes = (deltaBytes: number): void => {
         if (deltaBytes <= 0 || !Number.isFinite(deltaBytes)) {
           return;
         }
         streamedBytes += deltaBytes;
-        if (state.finished || state.budgetExceeded) {
-          return;
-        }
-        state.cumulativeBytes += deltaBytes;
-        if (state.cumulativeBytes > maxCumulativeBytes) {
-          state.budgetExceeded = true;
-          const budgetError = localExecutionError(
-            "response_budget_exceeded",
-            `Cumulative response size limit exceeded: maximum ${maxCumulativeBytes} bytes`,
-            { source: "budget", stage: "budget", dispatch: "unknown", outcome: "unknown" },
-          );
-          budgetController.abort(budgetError);
-          throw budgetError;
-        }
+        runtime.markDispatched(facts);
+        runtime.chargeResponse(deltaBytes);
       };
 
       try {
+        lease = await queue.acquire(context.signal);
         const response = await executeRequest(
           request,
           requestSignal,
@@ -707,24 +690,10 @@ function createExecuteGlobal(
           onHttpAttempt,
         );
         if (observedAttempts === 0) {
-          state.httpAttempts += response.httpAttempts ?? 0;
+          recordHttpAttempts(response.httpAttempts ?? 0);
+          if ((response.httpAttempts ?? 0) > 0) runtime.markDispatched(facts);
         }
-        if (!state.finished) {
-          const totalResponseBytes = responseBytes(response);
-          const unchargedBytes = Math.max(0, totalResponseBytes - streamedBytes);
-          state.cumulativeBytes += unchargedBytes;
-
-          if (state.cumulativeBytes > maxCumulativeBytes) {
-            state.budgetExceeded = true;
-            const budgetError = localExecutionError(
-              "response_budget_exceeded",
-              `Cumulative response size limit exceeded: maximum ${maxCumulativeBytes} bytes`,
-              { source: "budget", stage: "budget", dispatch: "unknown", outcome: "unknown" },
-            );
-            budgetController.abort(budgetError);
-            throw budgetError;
-          }
-        }
+        runtime.chargeResponse(Math.max(0, responseBytes(response) - streamedBytes));
         if (requestSignal.aborted) {
           throw localExecutionError(
             "cancelled",
@@ -737,13 +706,122 @@ function createExecuteGlobal(
             },
           );
         }
-
+        runtime.markDispatched(facts);
+        runtime.settleRequest({ success: true, dispatch: "dispatched" }, facts);
         return { data: response.data };
+      } catch (error) {
+        const failure = executionFailurePayload(error);
+        const original =
+          typeof error === "object" && error !== null && "detail" in error
+            ? error.detail
+            : undefined;
+        const observedDispatch = original === undefined ? undefined : failure.detail.dispatch;
+        runtime.settleRequest(
+          {
+            success: false,
+            dispatch:
+              runtime.signal.aborted || observedDispatch === undefined
+                ? facts.dispatch
+                : observedDispatch,
+            outcome:
+              runtime.signal.aborted && facts.dispatch !== "not-dispatched"
+                ? "unknown"
+                : failure.detail.outcome,
+          },
+          facts,
+        );
+        throw error;
       } finally {
-        state.inFlight = Math.max(0, state.inFlight - 1);
+        lease?.();
       }
     },
   };
+}
+
+interface QueuedRequest {
+  readonly signal: AbortSignal;
+  readonly resolve: (release: () => void) => void;
+  readonly reject: (error: unknown) => void;
+  onAbort?: () => void;
+}
+
+class RequestQueue {
+  readonly #runtime: ExecutionRuntime;
+  readonly #queue: QueuedRequest[] = [];
+  #inFlight = 0;
+
+  constructor(
+    readonly maxConcurrency: number,
+    runtime: ExecutionRuntime,
+  ) {
+    this.#runtime = runtime;
+  }
+
+  acquire(signal: AbortSignal): Promise<() => void> {
+    if (this.#runtime.signal.aborted) {
+      return Promise.reject(this.#runtime.signal.reason ?? signal.reason);
+    }
+    if (this.#inFlight < this.maxConcurrency && this.#queue.length === 0) {
+      this.#inFlight += 1;
+      this.#update();
+      return Promise.resolve(() => this.release());
+    }
+    if (this.#queue.length >= this.#runtime.maxRequests) {
+      return Promise.reject(
+        localExecutionError(
+          "request_queue_limit_exceeded",
+          `Queued request limit exceeded: maximum ${this.#runtime.maxRequests} queued requests`,
+          { source: "budget", stage: "budget" },
+        ),
+      );
+    }
+    return new Promise<() => void>((resolve, reject) => {
+      const waiter: QueuedRequest = { signal, resolve, reject };
+      const onAbort = (): void => {
+        const index = this.#queue.indexOf(waiter);
+        if (index < 0) return;
+        this.#queue.splice(index, 1);
+        reject(this.#runtime.signal.reason ?? signal.reason);
+        this.#update();
+        this.#drain();
+      };
+      waiter.onAbort = onAbort;
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.#runtime.signal.addEventListener("abort", onAbort, { once: true });
+      this.#queue.push(waiter);
+      this.#update();
+    });
+  }
+
+  release(): void {
+    if (this.#inFlight > 0) this.#inFlight -= 1;
+    this.#drain();
+    this.#update();
+  }
+
+  #drain(): void {
+    while (this.#inFlight < this.maxConcurrency && !this.#runtime.signal.aborted) {
+      const waiter = this.#queue.shift();
+      if (waiter === undefined) return;
+      this.#removeListeners(waiter);
+      if (waiter.signal.aborted) {
+        waiter.reject(waiter.signal.reason);
+        continue;
+      }
+      this.#inFlight += 1;
+      waiter.resolve(() => this.release());
+    }
+  }
+
+  #removeListeners(waiter: QueuedRequest): void {
+    if (waiter.onAbort === undefined) return;
+    waiter.signal.removeEventListener("abort", waiter.onAbort);
+    this.#runtime.signal.removeEventListener("abort", waiter.onAbort);
+  }
+
+  #update(): void {
+    this.#runtime.setConcurrency(this.#inFlight);
+  }
 }
 
 interface StructuredGlobal {
@@ -761,10 +839,14 @@ async function executeStructuredSandbox(
     readonly timeoutMs: number;
     readonly secrets?: readonly string[];
     readonly globals: readonly StructuredGlobal[];
+    readonly runtime: ExecutionRuntime;
   },
 ): Promise<StructuredSandboxResult> {
   const globals = new Map(options.globals.map((global) => [global.name, global]));
-  const pending = new Map<number, { readonly controller: AbortController }>();
+  const pending = new Map<
+    number,
+    { readonly controller: AbortController; readonly release: () => void }
+  >();
   const delivered = new Map<
     number,
     {
@@ -819,13 +901,33 @@ async function executeStructuredSandbox(
     globals: options.globals.map(({ name }) => ({ name })),
     onCall: (call) => {
       const controller = new AbortController();
-      pending.set(call.id, { controller });
+      let release: () => void;
+      try {
+        release = options.runtime.admitGlobal();
+      } catch (error) {
+        const currentSequence = ++issuedSequence;
+        deliveryOrder.push(currentSequence);
+        delivered.set(currentSequence, {
+          id: call.id,
+          outcome: {
+            ok: false,
+            message: error instanceof Error ? error.message : "Host call rejected",
+          },
+        });
+        deliverNext();
+        return;
+      }
+      pending.set(call.id, { controller, release });
       const currentSequence = ++issuedSequence;
       deliveryOrder.push(currentSequence);
       const onAbort = (): void => controller.abort(options.signal.reason);
       options.signal.addEventListener("abort", onAbort, { once: true });
+      if (options.signal.aborted) controller.abort(options.signal.reason);
       const global = globals.get(call.name);
       if (global === undefined) {
+        pending.delete(call.id);
+        release();
+        options.signal.removeEventListener("abort", onAbort);
         delivered.set(currentSequence, {
           id: call.id,
           outcome: { ok: false, message: `Unknown host global "${call.name}"` },
@@ -837,13 +939,19 @@ async function executeStructuredSandbox(
         .then(() => global.execute(call.args, { signal: controller.signal }))
         .then(
           (value) => {
-            if (pending.delete(call.id) === undefined) return;
+            const item = pending.get(call.id);
+            if (item === undefined) return;
+            pending.delete(call.id);
+            item.release();
             options.signal.removeEventListener("abort", onAbort);
             delivered.set(currentSequence, { id: call.id, outcome: { ok: true, value } });
             deliverNext();
           },
           (error: unknown) => {
-            if (pending.delete(call.id) === undefined) return;
+            const item = pending.get(call.id);
+            if (item === undefined) return;
+            pending.delete(call.id);
+            item.release();
             options.signal.removeEventListener("abort", onAbort);
             const { outcome, detail } = fail(error, controller);
             if (detail !== undefined) {
@@ -860,22 +968,55 @@ async function executeStructuredSandbox(
       deliverNext();
     },
   });
-  const result = await run.result;
-  if (!result.ok && result.error.kind === "script") {
-    const detail = result.during === undefined ? undefined : hostFailures.get(result.during.seq);
+  try {
+    let result: StructuredSandboxResult = await run.result;
     if (
-      detail !== undefined &&
-      result.error.name === "Error" &&
-      result.error.message === detail.message
+      !result.ok &&
+      result.error.kind === "aborted" &&
+      isApiExecutionError(options.signal.reason)
     ) {
-      return {
+      result = {
         ...result,
-        error: { kind: "script", message: detail.message },
-        hostFailure: detail,
+        hostFailure: executionFailurePayload(options.signal.reason, options.secrets).detail,
       };
     }
+    if (!result.ok && result.error.kind === "script") {
+      const detail = result.during === undefined ? undefined : hostFailures.get(result.during.seq);
+      if (
+        detail !== undefined &&
+        result.error.name === "Error" &&
+        result.error.message === detail.message
+      ) {
+        result = { ...result, hostFailure: detail };
+      }
+    }
+    return result;
+  } finally {
+    for (const pendingCall of pending.values()) pendingCall.release();
+    pending.clear();
   }
-  return result;
+}
+
+function resultTermination(result: StructuredSandboxResult): ExecutionTermination | undefined {
+  if (result.ok) return undefined;
+  const failure = result.hostFailure;
+  if (failure !== undefined) {
+    return {
+      kind: failure.kind,
+      source: failure.source,
+      stage: failure.stage,
+      message: failure.message,
+    };
+  }
+  if (result.error.kind === "timeout" || result.error.kind === "aborted") {
+    return {
+      kind: result.error.kind,
+      source: result.error.kind === "timeout" ? "sandbox" : "cancellation",
+      stage: result.error.kind === "timeout" ? "script" : "request",
+      message: result.error.message,
+    };
+  }
+  return undefined;
 }
 
 function scriptErrorPayload(result: Extract<StructuredSandboxResult, { ok: false }>): {
@@ -925,6 +1066,8 @@ function formatResult(
   extras: {
     readonly requestCount?: number;
     readonly httpAttempts?: number;
+    readonly executionSummary?: ExecutionSummary;
+    readonly termination?: ExecutionTermination;
     readonly truncate?: boolean;
     readonly secrets?: readonly string[];
   },
@@ -938,6 +1081,8 @@ function formatResult(
     ...(result.ok ? {} : { error: scriptErrorPayload(result) }),
     ...(extras.requestCount === undefined ? {} : { requestCount: extras.requestCount }),
     ...(extras.httpAttempts === undefined ? {} : { httpAttempts: extras.httpAttempts }),
+    ...(extras.executionSummary === undefined ? {} : { executionSummary: extras.executionSummary }),
+    ...(extras.termination === undefined ? {} : { termination: extras.termination }),
     ...(extras.truncate === undefined ? {} : { truncate: extras.truncate }),
     ...(extras.secrets === undefined ? {} : { secrets: extras.secrets }),
   });
@@ -951,14 +1096,34 @@ function formatUnexpectedError(
     readonly truncate?: boolean;
     readonly secrets?: readonly string[];
   },
-  counts?: { readonly requestCount: number; readonly httpAttempts: number },
+  counts?: {
+    readonly requestCount: number;
+    readonly httpAttempts: number;
+    readonly executionSummary: ExecutionSummary;
+    readonly termination?: ExecutionTermination;
+    readonly failure?: ApiExecutionFailure;
+  },
 ): FormattedOutput {
   return formatAndTruncateOutput({
     instance: instanceName,
     mode,
     ok: false,
     logs: [],
-    error: { kind: "sandbox", message: safeErrorMessage(error) },
+    error:
+      counts?.termination === undefined
+        ? { kind: "sandbox", message: safeErrorMessage(error) }
+        : {
+            kind: counts.termination.kind,
+            message: counts.termination.message,
+            detail:
+              counts.failure ??
+              localExecutionError(counts.termination.kind, counts.termination.message, {
+                source: counts.termination.source,
+                stage: counts.termination.stage,
+                dispatch: "unknown",
+                outcome: "unknown",
+              }).detail,
+          },
     ...(counts === undefined ? {} : counts),
     ...(options.truncate === undefined ? {} : { truncate: options.truncate }),
     ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
