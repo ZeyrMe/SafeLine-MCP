@@ -215,6 +215,8 @@ return {
 | `search`    | `{ instance?, code, truncate? }` | 在无网络 QuickJS WASM 中执行异步 JS，通过 `safeline.catalog()`、`safeline.operation()` 与 `safeline.schema()` 发现接口并按需阅读权限可见的 Schema。 |
 | `execute`   | `{ instance?, code, truncate? }` | 在 QuickJS WASM 中通过 `await safeline.request({ method, path, query?, body?, headers? })` 发起经白名单与 `Ajv2020` 校验的 API 调用。               |
 
+在 `execute` 中，`await runtime.sleep(ms)` 提供可取消的宿主等待，用于有界间隔采样；`await runtime.budget()` 返回只读快照，包含剩余执行时间、API 请求数、响应字节、等待额度、请求槽位与宿主调用额度。等待仅接受整数 `0`–`30000` ms，每次执行最多 `100` 次，累计等待预算 `15000` ms。原有 `50` 次 API 请求、`60s` 超时及 `16 MiB` 累计响应限制不变。最多四个请求占用 HTTP 槽位，额外准入请求进入单次执行内的有界 FIFO 队列。宿主调用总计最多 `256` 次、同时挂起最多 `64` 个。不提供 Node 定时器、后台任务、跨调用调度、自动限流等待或写入重放。
+
 传统工具模式下不存在 `search` 与 `execute`，而是保留 `instances`，并为所有实例“已成功发现且已授权”操作的并集各注册一个工具。调用参数为 `{ instance?, path?, query?, headers?, body?, truncate? }`，其中 `path`、`query`、`headers` 是以声明参数名为键的对象。
 
 ---
@@ -246,10 +248,11 @@ npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443 --codemode=false
 - `requestCount` 是 Code Mode 脚本对宿主请求 API 的调用次数（传统模式每次工具调用为 1）；`httpAttempts` 才是 transport 实际观察到的 HTTP 尝试次数。本地校验或权限拒绝不产生 dispatch，也不发出 HTTP 请求。自动重试仅保留原有只读 GET 传输策略，失败不会更换实例或提升权限。
 - 错误包含有界的 `source`、`stage`、`dispatch`（`not-dispatched`、`dispatched`、`unknown`）、`outcome` 和 `retry` 事实，以及实际观察到的 HTTP 状态和选定上游诊断。`outcome: "unknown"` 不代表写入失败或已回滚；`retry.replay: "unsafe"` 表示不得盲目重放。重试建议本身不会执行请求。
 - Code Mode 捕获到的请求错误提供脱敏后的 `error.detail`；未捕获的宿主错误在 MCP 外层保留同样事实。脚本自行创建或修改的异常仍是不可信脚本错误。原始错误正文、HTML、stack、调用方 URL、凭据及未列入白名单的响应头不会透传。
+- 每次 Code Mode 执行包含冻结的 `executionSummary`：`requested = succeeded + failed + unknown + unsettled`，且 `notDispatched = requested - dispatched - unknownDispatch`。等待统计与可选 `termination` 描述预算、超时、取消及宿主失败。这些事实不推断未来循环迭代、已确认业务副作用或安全重放。`runtime.budget()` 只是观察值，不是预留许可或上游成功保证。遇到 `429` 时可读取 `retry.afterSeconds`，显式选择有界等待或停止；不会自动重新提交请求。
 - 支持的查询序列化：OpenAPI form 的重复键或 CSV、空格/竖线/Tab 分隔、deepObject 及 JSON 参数 content；Swagger 2.0 `multi`、`csv`、`ssv`、`tsv`、`pipes`。路径支持标量/数组 `simple`、`label`、`matrix`；已声明 `simple` header 支持标量、数组及对象，使用 JSON `content` 的 header 按 JSON 发送。`allowReserved` 保留普通查询保留字符；包含 `&`、`=`、`?`、`#` 的值仍编码，不能制造查询参数或 fragment 结构。
 - Cookie 参数、不支持位置的 Swagger 集合格式、不支持媒体类型的参数 content、以及无法安全表达的嵌套序列化都会确定性地本地拒绝，不会静默转成字符串。两种模式都拒绝未知 query/header 键，包括没有声明参数时的任意键。`null` 必须符合声明 Schema，并使用空查询值；空数组在验证后省略。
 
-兼容性说明：依赖任意未知 query 键、标量声明同时接受数组、`"001"`/`"1e3"`/`"0x10"` 数值转换，或对象/数组 `String(value)` 强制转换的旧调用，须改为声明要求的输入形状。现有成功响应包装与工具名称不变。
+兼容性说明：依赖任意未知 query 键、标量声明同时接受数组、`"001"`/`"1e3"`/`"0x10"` 数值转换，或对象/数组 `String(value)` 强制转换的旧调用，须改为声明要求的输入形状。现有成功响应包装与工具名称不变。此前第五个并发 API 调用会导致 `Promise.all()` 批次失败，现在改为排队；并发调用仍不构成事务或有序写入保证。
 
 ---
 

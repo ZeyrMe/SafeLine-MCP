@@ -128,6 +128,8 @@ The static whitelist now audits `256` operations across versions (`236` from `v9
 | QuickJS WASM sandbox init + `search` (in-process)                | 5       | avg `15.2 ms` (`30.2`, `11.8`, `11.2`, `11.0`, `11.6 ms`) |
 | Spawned CLI server RSS after Swagger init + `search` + `execute` | 1       |                                               `161.9 MiB` |
 
+Runtime regression tests cover real host-timer sampling, strict wait inputs and concurrent reservations, zero-wait and host-call floods, four-slot FIFO request execution, cancellation during waits and queued HTTP, late-result freezing, multi-batch Worker exit, 429 feedback without automatic pacing, and a locally observed write disconnect whose side effect remains unknown rather than being replayed. Timing-sensitive cancellation tests use startup barriers; wall-clock tests use tolerances. All network fixtures bind to loopback and use synthetic data and side-effect counters.
+
 ### Conventional Tool Aggregation Benchmark
 
 The deterministic synthetic benchmark uses `162` operations across three instances with shared names and version-like schema differences. It compares registration of the complete operation set once per instance against union registration:

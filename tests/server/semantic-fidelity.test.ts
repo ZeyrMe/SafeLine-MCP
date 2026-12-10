@@ -130,8 +130,20 @@ async function startFixture(): Promise<Fixture> {
         );
         return;
       }
+      if (request.url === "/api/open/site/limited" && request.method === "GET") {
+        response.writeHead(429, {
+          "content-type": "application/json",
+          "retry-after": "5",
+        });
+        response.end(JSON.stringify({ message: "synthetic rate limit" }));
+        return;
+      }
       if (request.url === "/api/open/site" && request.method === "POST") {
         writes.count += 1;
+        if (Buffer.concat(chunks).toString("utf8").includes("disconnect")) {
+          request.socket.destroy();
+          return;
+        }
         response.writeHead(503, {
           "content-type": "application/json",
           "retry-after": "5",
@@ -379,6 +391,75 @@ describe("both MCP modes against real synthetic HTTP", () => {
       });
       expect(JSON.stringify(result)).not.toContain(TOKEN);
       expect(JSON.stringify(result)).not.toContain("never-forward");
+      expect(fixture.writes.count).toBe(1);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it("lets Code Mode explicitly wait after 429 without automatic pacing or replay", async () => {
+    const fixture = await startFixture();
+    fixtures.push(fixture);
+    const ctx = await connect(fixture, true, "readonly");
+    try {
+      const result = await ctx.call(`
+        const detail = await safeline.request({
+          method: "GET",
+          path: "/api/open/site/limited",
+        }).catch((error) => error.detail);
+        const budget = await runtime.budget();
+        await runtime.sleep(5);
+        return { detail, budget };
+      `);
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        requestCount: 1,
+        httpAttempts: 1,
+        executionSummary: { requested: 1, dispatched: 1, failed: 1, unknown: 0, waits: 1 },
+        value: {
+          detail: { status: 429, retry: { later: true, afterSeconds: 5 } },
+          budget: { remainingRequests: 49 },
+        },
+      });
+      expect(fixture.requests.filter(({ url }) => url === "/api/open/site/limited")).toHaveLength(
+        1,
+      );
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it("retains partial output and unknown execution facts after a write disconnect", async () => {
+    const fixture = await startFixture();
+    fixtures.push(fixture);
+    const ctx = await connect(fixture, true, "full");
+    try {
+      const result = await ctx.call(`
+        text("write submitted; response pending");
+        await safeline.request({
+          method: "POST",
+          path: "/api/open/site",
+          body: { name: "disconnect" },
+        });
+      `);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        requestCount: 1,
+        httpAttempts: 1,
+        executionSummary: {
+          requested: 1,
+          dispatched: 1,
+          succeeded: 0,
+          failed: 0,
+          unknown: 1,
+          notDispatched: 0,
+          unsettled: 0,
+        },
+        error: {
+          detail: { dispatch: "dispatched", outcome: "unknown", retry: { replay: "unsafe" } },
+        },
+        logs: ["write submitted; response pending"],
+      });
       expect(fixture.writes.count).toBe(1);
     } finally {
       await ctx.close();

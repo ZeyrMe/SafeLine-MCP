@@ -1,4 +1,5 @@
 import type { ApiExecutionFailure } from "../execution/results.js";
+import type { ExecutionSummary, ExecutionTermination } from "./runtime.js";
 import { redactCredentialPatterns, redactSecretsInValue } from "../security/redact.js";
 import type { TruncationCut, TruncationInfo } from "../types/contracts.js";
 
@@ -27,6 +28,8 @@ export interface FormatAndTruncateOutputInput {
   };
   readonly requestCount?: number;
   readonly httpAttempts?: number;
+  readonly executionSummary?: ExecutionSummary;
+  readonly termination?: ExecutionTermination;
   readonly truncate?: boolean;
   readonly secrets?: readonly string[];
 }
@@ -86,6 +89,8 @@ export function formatAndTruncateOutput(input: FormatAndTruncateOutputInput): Fo
   }
   if (input.requestCount !== undefined) envelope["requestCount"] = input.requestCount;
   if (input.httpAttempts !== undefined) envelope["httpAttempts"] = input.httpAttempts;
+  if (input.executionSummary !== undefined) envelope["executionSummary"] = input.executionSummary;
+  if (input.termination !== undefined) envelope["termination"] = input.termination;
   envelope["logs"] = logs.entries;
   if (logs.truncated) envelope["logsTruncated"] = true;
 

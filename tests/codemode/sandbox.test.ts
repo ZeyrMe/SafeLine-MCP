@@ -540,10 +540,13 @@ describe("execute sandbox", () => {
     expect(forwarded?.aborted).toBe(true);
   });
 
-  it("declares only the request global", () => {
+  it("declares request and bounded runtime globals", () => {
     const declarations = getExecuteDeclarations();
     expect(declarations).toContain("safeline");
     expect(declarations).toContain("request");
+    expect(declarations).toContain("runtime");
+    expect(declarations).toContain("sleep");
+    expect(declarations).toContain("budget");
     expect(declarations).not.toContain("schema");
   });
 
@@ -662,7 +665,7 @@ describe("execute limits", () => {
     expect(errorMessage(result)).toContain("Request limit exceeded");
   });
 
-  it("rejects more than 4 concurrent requests", async () => {
+  it("queues requests above 4 without exceeding concurrency", async () => {
     const executeRequest = async (request: unknown) => {
       await new Promise<void>((resolve) => {
         setTimeout(resolve, 50);
@@ -683,9 +686,9 @@ describe("execute limits", () => {
       executeRequest,
     });
 
-    expect(result.isError).toBe(true);
-    expect(contentOf(result)["requestCount"]).toBe(4);
-    expect(errorMessage(result)).toContain("Concurrent request limit exceeded");
+    expect(result.isError).toBe(false);
+    expect(contentOf(result)["requestCount"]).toBe(5);
+    expect(contentOf(result)["value"]).toBe(5);
   });
 
   it("enforces the cumulative response byte budget", async () => {
