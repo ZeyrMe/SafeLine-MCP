@@ -559,10 +559,7 @@ describe("request scheduling and execution facts", () => {
 
   it("cancels queued requests without dispatching them", async () => {
     const controller = new AbortController();
-    let markStarted: () => void;
-    const started = new Promise<void>((resolve) => {
-      markStarted = resolve;
-    });
+    const admitted = vi.spyOn(ExecutionRuntime.prototype, "admitRequest");
     const request = vi.fn(
       async (
         _request: unknown,
@@ -570,7 +567,6 @@ describe("request scheduling and execution facts", () => {
         _onBytes?: (delta: number) => void,
         onAttempt?: (attempt: number) => void,
       ) => {
-        if (request.mock.calls.length === 4) markStarted();
         onAttempt?.(1);
         await new Promise<void>((_resolve, reject) => {
           signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
@@ -584,20 +580,26 @@ describe("request scheduling and execution facts", () => {
       executeRequest: request,
       signal: controller.signal,
     });
-    await started;
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    controller.abort();
-    const result = await running;
-    expect(result.isError).toBe(true);
-    expect(request).toHaveBeenCalledTimes(4);
-    expect(summary(result)).toMatchObject({
-      requested: 8,
-      dispatched: 0,
-      unknownDispatch: 4,
-      notDispatched: 4,
-      unknown: 4,
-      unsettled: 0,
-    });
+    try {
+      // All eight host messages must be admitted before cancellation can test the queue.
+      await waitUntil(() => admitted.mock.calls.length === 8 && request.mock.calls.length === 4);
+      controller.abort();
+      const result = await running;
+      expect(result.isError).toBe(true);
+      expect(request).toHaveBeenCalledTimes(4);
+      expect(summary(result)).toMatchObject({
+        requested: 8,
+        dispatched: 0,
+        unknownDispatch: 4,
+        notDispatched: 4,
+        unknown: 4,
+        unsettled: 0,
+      });
+    } finally {
+      controller.abort();
+      await running;
+      admitted.mockRestore();
+    }
   });
 
   it("freezes facts at completion without charging late bytes", async () => {
