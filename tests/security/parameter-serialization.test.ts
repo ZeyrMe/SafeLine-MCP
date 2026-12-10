@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  ParameterSerializationError,
   normalizeValueForValidation,
+  ParameterSerializationError,
   prepareHeaderParameter,
   prepareQueryParameters,
   serializeConventionalPath,
@@ -1125,6 +1125,62 @@ describe("path parameter serialization", () => {
 });
 
 describe("header parameter serialization", () => {
+  it("honors JSON header content and rejects unsupported content or invalid values", () => {
+    const parameter: NormalizedParameter = {
+      name: "X-Options",
+      in: "header",
+      required: true,
+      parameterMediaType: "application/problem+json; charset=utf-8",
+      schema: {
+        type: "object",
+        required: ["enabled"],
+        properties: { enabled: { type: "boolean" } },
+      },
+    };
+    const index = makeIndex([makeOperation("GET", "/api/open/search", [parameter])]);
+    expect(
+      prepare(index, {
+        method: "GET",
+        path: "/api/open/search",
+        headers: { "X-Options": { enabled: true } },
+      }).headers,
+    ).toEqual({ "X-Options": '{"enabled":true}' });
+    expect(() =>
+      prepare(index, {
+        method: "GET",
+        path: "/api/open/search",
+        headers: { "X-Options": { enabled: "yes" } },
+      }),
+    ).toThrow(/Header validation failed/);
+    expect(() =>
+      prepare(index, {
+        method: "GET",
+        path: "/api/open/search",
+        headers: { "X-Options": '{"enabled":true}' },
+      }),
+    ).toThrow(/Header validation failed/);
+    try {
+      prepareHeaderParameter({ ...parameter, parameterMediaType: "application/xml" }, {});
+      throw new Error("Expected unsupported header content to be rejected");
+    } catch (error: unknown) {
+      expect(error).toBeInstanceOf(ParameterSerializationError);
+      expect((error as ParameterSerializationError).kind).toBe("UNSUPPORTED_SERIALIZATION");
+    }
+    const circular: Record<string, unknown> = {};
+    circular["self"] = circular;
+    expect(() => prepareHeaderParameter(parameter, circular)).toThrow(/JSON-serializable/);
+    expect(() => prepareHeaderParameter(parameter, { value: "\n" })).not.toThrow(
+      /contains CR, LF, or NUL/,
+    );
+    expect(() =>
+      prepare(index, {
+        method: "GET",
+        path: "/api/open/search",
+        headers: { "X-Options": { enabled: true }, "X-Unknown": "value" },
+      }),
+    ).toThrow(/not declared/);
+  });
+
   it("shares scalar, array, and object header serialization across modes", () => {
     for (const [schema, value, expected] of [
       [{ type: "integer" }, 42, "42"],

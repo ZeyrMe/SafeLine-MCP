@@ -76,6 +76,25 @@ async function startFixture(): Promise<Fixture> {
                 },
               },
               "/open/site": {
+                get: {
+                  parameters: [
+                    {
+                      in: "header",
+                      name: "X-Options",
+                      required: true,
+                      content: {
+                        "application/json": {
+                          schema: {
+                            type: "object",
+                            required: ["enabled"],
+                            properties: { enabled: { type: "boolean" } },
+                          },
+                        },
+                      },
+                    },
+                  ],
+                  responses: { 200: { description: "OK" } },
+                },
                 post: {
                   parameters: [
                     {
@@ -102,6 +121,13 @@ async function startFixture(): Promise<Fixture> {
       if (request.url?.startsWith("/api/open/events?")) {
         response.writeHead(200, { "content-type": "application/json" });
         response.end(JSON.stringify({ err: 0, data: { items: [] } }));
+        return;
+      }
+      if (request.url === "/api/open/site" && request.method === "GET") {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({ err: null, data: { options: request.headers["x-options"] } }),
+        );
         return;
       }
       if (request.url === "/api/open/site" && request.method === "POST") {
@@ -162,14 +188,14 @@ async function connect(fixture: Fixture, codemode: boolean, permission: "readonl
   return {
     client,
     manager,
-    async call(code: string) {
+    async call(code: string, conventionalOperationKey = "GET /api/open/events") {
       if (codemode) {
         return client.callTool({ name: "execute", arguments: { code } });
       }
       const tool = buildConventionalTools(manager.getOperationSnapshots()).find(
-        (candidate) => candidate.operationKey === "GET /api/open/events",
+        (candidate) => candidate.operationKey === conventionalOperationKey,
       );
-      if (tool === undefined) throw new Error("Missing conventional events tool");
+      if (tool === undefined) throw new Error("Missing conventional operation tool");
       return client.callTool({
         name: tool.name,
         arguments: JSON.parse(code) as Record<string, unknown>,
@@ -220,6 +246,36 @@ describe("both MCP modes against real synthetic HTTP", () => {
         ]);
         expect(businessRequests[0]?.headers["x-count"]).toBe("2");
         expect(businessRequests[0]?.headers["x-slce-api-token"]).toBe(TOKEN);
+      } finally {
+        await ctx.close();
+      }
+    },
+  );
+
+  it.each([true, false])(
+    "serializes JSON content headers identically (codemode=%s)",
+    async (codemode) => {
+      const fixture = await startFixture();
+      fixtures.push(fixture);
+      const ctx = await connect(fixture, codemode, "readonly");
+      try {
+        const result = await ctx.call(
+          codemode
+            ? `return await safeline.request({method: "GET", path: "/api/open/site", headers: {"X-Options": {enabled: true}}});`
+            : JSON.stringify({ headers: { "X-Options": { enabled: true } } }),
+          "GET /api/open/site",
+        );
+        expect(result.isError).not.toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          ok: true,
+          value: codemode
+            ? { data: { err: null, data: { options: '{"enabled":true}' } } }
+            : { err: null, data: { options: '{"enabled":true}' } },
+        });
+        const request = fixture.requests.find(
+          ({ method, url }) => method === "GET" && url === "/api/open/site",
+        );
+        expect(request?.headers["x-options"]).toBe('{"enabled":true}');
       } finally {
         await ctx.close();
       }

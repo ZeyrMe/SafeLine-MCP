@@ -246,7 +246,7 @@ npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443 --codemode=false
 - `requestCount` 是 Code Mode 脚本对宿主请求 API 的调用次数（传统模式每次工具调用为 1）；`httpAttempts` 才是 transport 实际观察到的 HTTP 尝试次数。本地校验或权限拒绝不产生 dispatch，也不发出 HTTP 请求。自动重试仅保留原有只读 GET 传输策略，失败不会更换实例或提升权限。
 - 错误包含有界的 `source`、`stage`、`dispatch`（`not-dispatched`、`dispatched`、`unknown`）、`outcome` 和 `retry` 事实，以及实际观察到的 HTTP 状态和选定上游诊断。`outcome: "unknown"` 不代表写入失败或已回滚；`retry.replay: "unsafe"` 表示不得盲目重放。重试建议本身不会执行请求。
 - Code Mode 捕获到的请求错误提供脱敏后的 `error.detail`；未捕获的宿主错误在 MCP 外层保留同样事实。脚本自行创建或修改的异常仍是不可信脚本错误。原始错误正文、HTML、stack、调用方 URL、凭据及未列入白名单的响应头不会透传。
-- 支持的查询序列化：OpenAPI form 的重复键或 CSV、空格/竖线/Tab 分隔、deepObject 及 JSON 参数 content；Swagger 2.0 `multi`、`csv`、`ssv`、`tsv`、`pipes`。路径支持标量/数组 `simple`、`label`、`matrix`；已声明 `simple` header 支持标量、数组及对象。`allowReserved` 保留普通查询保留字符；包含 `&`、`=`、`?`、`#` 的值仍编码，不能制造查询参数或 fragment 结构。
+- 支持的查询序列化：OpenAPI form 的重复键或 CSV、空格/竖线/Tab 分隔、deepObject 及 JSON 参数 content；Swagger 2.0 `multi`、`csv`、`ssv`、`tsv`、`pipes`。路径支持标量/数组 `simple`、`label`、`matrix`；已声明 `simple` header 支持标量、数组及对象，使用 JSON `content` 的 header 按 JSON 发送。`allowReserved` 保留普通查询保留字符；包含 `&`、`=`、`?`、`#` 的值仍编码，不能制造查询参数或 fragment 结构。
 - Cookie 参数、不支持位置的 Swagger 集合格式、不支持媒体类型的参数 content、以及无法安全表达的嵌套序列化都会确定性地本地拒绝，不会静默转成字符串。两种模式都拒绝未知 query/header 键，包括没有声明参数时的任意键。`null` 必须符合声明 Schema，并使用空查询值；空数组在验证后省略。
 
 兼容性说明：依赖任意未知 query 键、标量声明同时接受数组、`"001"`/`"1e3"`/`"0x10"` 数值转换，或对象/数组 `String(value)` 强制转换的旧调用，须改为声明要求的输入形状。现有成功响应包装与工具名称不变。

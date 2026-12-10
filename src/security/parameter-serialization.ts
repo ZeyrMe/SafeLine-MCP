@@ -244,6 +244,25 @@ export function prepareHeaderParameter(
   parameter: NormalizedParameter,
   rawValue: unknown,
 ): { readonly validation: unknown; readonly value: string } {
+  if (parameter.parameterMediaType !== undefined) {
+    const mediaType = parameter.parameterMediaType.split(";", 1)[0]?.trim().toLowerCase();
+    if (mediaType !== "application/json" && mediaType?.endsWith("+json") !== true) {
+      throw new ParameterSerializationError(
+        "UNSUPPORTED_SERIALIZATION",
+        `Header parameter "${parameter.name}" uses unsupported content media type "${parameter.parameterMediaType}"`,
+      );
+    }
+    try {
+      const value = JSON.stringify(rawValue);
+      if (value === undefined) throw new Error("not JSON serializable");
+      return { validation: rawValue, value };
+    } catch {
+      throw new ParameterSerializationError(
+        "INVALID_QUERY_PARAMETER",
+        `Header parameter "${parameter.name}" must be a finite JSON-serializable value`,
+      );
+    }
+  }
   assertHeaderParameterSupported(parameter);
   const hints = schemaHints(parameter.schema, new WeakSet(), 0);
   const value =

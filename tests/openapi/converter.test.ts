@@ -1364,6 +1364,35 @@ describe("OpenAPI parameter and response fidelity", () => {
       getApiOperation("full", index, "GET", "/metadata", [exactSecret])?.summary,
     ).not.toContain(exactSecret);
   });
+
+  it("reuses the normalized response schema within the per-operation expansion budget", async () => {
+    const properties = Object.fromEntries(
+      Array.from({ length: 1100 }, (_, index) => [`field${index}`, { type: "string" }]),
+    );
+    const index = await buildOpenApiIndex(
+      {
+        openapi: "3.0.3",
+        info: { title: "Large response", version: "1" },
+        paths: {
+          "/large": {
+            get: {
+              responses: {
+                "200": {
+                  description: "ok",
+                  content: { "application/json": { schema: { type: "object", properties } } },
+                },
+              },
+            },
+          },
+        },
+      },
+      allowAll,
+    );
+    const operation = requireOperation(index, "GET", "/large");
+    expect(operation.responseSchema).toEqual(operation.responses?.[0]?.content[0]?.schema);
+    expect(operation.responseSchema).toMatchObject({ properties });
+    expect(index.warnings).toEqual([]);
+  });
 });
 
 describe("getVisibleOperations", () => {

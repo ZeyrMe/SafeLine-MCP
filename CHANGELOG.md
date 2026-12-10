@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **OpenAPI Request & Response Fidelity**: Preserves parameter descriptions, examples, defaults, serialization metadata, JSON parameter content, request media types, and response status/header/schema declarations across Swagger 2.0 and OpenAPI 3.x. Shared request serialization supports declared query, path, and simple-header styles, with safe percent/Unicode encoding and deterministic rejection of unsupported forms. Refs #22.
+- **OpenAPI Request & Response Fidelity**: Preserves parameter descriptions, examples, defaults, serialization metadata, JSON parameter content, request media types, and response status/header/schema declarations across Swagger 2.0 and OpenAPI 3.x. Shared request serialization supports declared query, path, simple-header styles, and JSON content headers, with safe percent/Unicode encoding and deterministic rejection of unsupported forms. Refs #22.
 - **SDK-Independent Execution Semantics**: Both MCP modes now report bounded source, stage, dispatch, outcome, HTTP diagnostics, and retry/replay guidance. `httpAttempts` distinguishes real transport attempts from the existing host-call `requestCount`; Code Mode retains `{ data }` and conventional tools retain `value` for successful upstream bodies. Refs #22.
 
 ### Fixed
@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Lossless Parameter Validation**: Unknown query/header names and scalar/array mismatches are rejected consistently in both modes. Ambiguous numeric strings, arbitrary object coercion, unsupported collection/media forms, and non-JSON values no longer silently change representation. Existing legal request forms, default-deny authorization, pinned origins, whitelists, and output budgets remain in place. See the README compatibility notes. Refs #22.
+- **Response Expansion Budget**: The legacy successful response schema is selected from already-normalized response declarations instead of expanding the same schema twice. Large operations retain discovery and execution within the existing per-operation expansion limit. Refs #24.
 
 ## [1.1.1] - 2026-12-10
 

@@ -454,8 +454,8 @@ function normalizeOperation(
     warnings,
   );
   const requestBody = normalizeRequestBody(document, operation["requestBody"], budget);
-  const responseSchema = normalizeResponseSchema(document, operation["responses"], budget);
   const responses = normalizeResponses(document, operation["responses"], budget);
+  const responseSchema = compatibilityResponseSchema(responses);
 
   return {
     method,
@@ -759,31 +759,23 @@ function normalizeRequestBody(
 
 const PRIORITY_2XX_STATUSES: readonly string[] = ["200", "201", "202", "203", "204", "206"];
 
-function normalizeResponseSchema(
-  document: JsonObject,
-  rawResponses: unknown,
-  budget: ExpansionBudget,
+function compatibilityResponseSchema(
+  responses: readonly NormalizedResponse[],
 ): JsonSchemaValue | undefined {
-  if (!isPlainObject(rawResponses)) {
-    return undefined;
-  }
-
-  const other2xx = Object.keys(rawResponses)
+  const statuses = new Map(responses.map((response) => [response.status, response]));
+  const other2xx = [...statuses.keys()]
     .filter((status) => /^2\d{2}$/.test(status) && !PRIORITY_2XX_STATUSES.includes(status))
     .sort();
-  const statuses = [...PRIORITY_2XX_STATUSES, ...other2xx, "2XX", "2xx", "default"];
-  for (const status of statuses) {
-    const response = resolveReferenceObject(rawResponses[status], document);
-    if (response === undefined) {
-      continue;
-    }
-    if (status === "204") {
-      return undefined;
-    }
-    const selected = selectContent(document, response["content"], budget);
-    if (selected?.schema !== undefined) {
-      return selected.schema;
-    }
+  for (const status of [...PRIORITY_2XX_STATUSES, ...other2xx, "2XX", "default"]) {
+    const response = statuses.get(status);
+    if (response === undefined) continue;
+    if (status === "204") return undefined;
+    const selected =
+      response.content.find((media) => media.contentType === "application/json") ??
+      response.content.find((media) => media.contentType.toLowerCase().endsWith("+json")) ??
+      response.content.find((media) => media.contentType === "*/*") ??
+      response.content[0];
+    if (selected?.schema !== undefined) return selected.schema;
   }
   return undefined;
 }
