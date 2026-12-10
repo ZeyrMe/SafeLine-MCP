@@ -2,7 +2,11 @@ import net from "node:net";
 import { performance } from "node:perf_hooks";
 import { describe, expect, it, vi } from "vitest";
 import { runExecuteSandbox, WorkerPool } from "../../src/codemode/sandbox.js";
-import { DEFAULT_WAIT_BUDGET_MS, MAX_WAIT_MS } from "../../src/codemode/runtime.js";
+import {
+  DEFAULT_WAIT_BUDGET_MS,
+  ExecutionRuntime,
+  MAX_WAIT_MS,
+} from "../../src/codemode/runtime.js";
 import { localExecutionError } from "../../src/execution/results.js";
 import { createSafeLineClient } from "../../src/transport/http-client.js";
 import type { InstanceConfig } from "../../src/types/contracts.js";
@@ -167,14 +171,43 @@ describe("runtime waits and budgets", () => {
   });
 
   it("rejects waits beyond the execution deadline without resetting it", async () => {
+    let now = 0;
+    const wait = vi.fn(async (milliseconds: number) => {
+      now += milliseconds;
+    });
+    const runtime = new ExecutionRuntime({
+      timeoutMs: 5_000,
+      signal: new AbortController().signal,
+      now: () => now,
+      wait,
+    });
+    try {
+      // Worker startup and completed waits consume the same execution deadline.
+      now += 1_000;
+      await runtime.sleep(2_000);
+      expect(runtime.budget().remainingTimeMs).toBe(2_000);
+      await expect(runtime.sleep(3_000)).rejects.toMatchObject({
+        detail: { kind: "wait_budget_exceeded", source: "budget" },
+      });
+      expect(wait).toHaveBeenCalledExactlyOnceWith(2_000, runtime.signal);
+      expect(runtime.termination).toMatchObject({ kind: "wait_budget_exceeded" });
+      expect(runtime.signal.aborted).toBe(true);
+    } finally {
+      runtime.close();
+    }
+  });
+
+  it("reports a wait beyond the execution deadline through the sandbox", async () => {
     const result = await runExecuteSandbox({
       instanceName: "fixture",
-      timeoutMs: 50,
-      code: `await runtime.sleep(40); await runtime.sleep(40);`,
+      timeoutMs: 5_000,
+      code: `await runtime.sleep(6_000);`,
       executeRequest: async () => ({ data: null }),
     });
     expect(result.isError).toBe(true);
     expect(errorDetail(result)).toMatchObject({ kind: "wait_budget_exceeded" });
+    expect(content(result)["termination"]).toMatchObject({ kind: "wait_budget_exceeded" });
+    expect(summary(result)).toMatchObject({ waits: 0, waitMsReserved: 0, waitMsCompleted: 0 });
   });
 
   it("applies the total deadline while waiting for a Worker reservation", async () => {
