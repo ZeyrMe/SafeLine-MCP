@@ -3,10 +3,11 @@ import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { describe, expect, it } from "vitest";
 import { createEphemeralSelfSignedCert, startMockSshBastion } from "../transport/helpers.js";
+import { createIsolatedChildEnv } from "./helpers/raw-stdio.js";
 
 const CLI_ENTRY = path.resolve(process.cwd(), "dist/cli/index.js");
 
@@ -180,80 +181,94 @@ describe("MCP STDIO end-to-end", () => {
     ).toThrow();
   });
 
-  it("connects via STDIO across loopback HTTP and SSH+HTTPS multi-instance setup", async () => {
-    const localSrv = await startMockSafeLineHttp();
-    const hkSrv = await startMockSafeLineHttps();
-    const bastion = await startMockSshBastion("wafadmin");
+  it.each(["legacy", "auto"] as const)(
+    "connects via STDIO across loopback HTTP and SSH+HTTPS (%s)",
+    async (negotiation) => {
+      const localSrv = await startMockSafeLineHttp();
+      const hkSrv = await startMockSafeLineHttps();
+      const bastion = await startMockSshBastion("wafadmin");
+      const isolated = await createIsolatedChildEnv("sdk-client-multi-instance");
 
-    const transport = new StdioClientTransport({
-      command: process.execPath,
-      args: [
-        CLI_ENTRY,
-        "--instance",
-        JSON.stringify({
-          name: "local",
-          url: `http://127.0.0.1:${localSrv.port}`,
-          tokenEnv: "LOCAL_TOKEN",
-          permission: "readonly",
-        }),
-        "--instance",
-        JSON.stringify({
-          name: "hk",
-          url: `https://127.0.0.1:${hkSrv.port}`,
-          tokenEnv: "HK_TOKEN",
-          permission: "full",
-          ssh: `wafadmin@127.0.0.1:${bastion.port}`,
-          sshKey: bastion.clientPrivateKeyPath,
-          sshFingerprint: bastion.hostFingerprint,
-          insecure: true,
-        }),
-      ],
-      env: {
-        ...(process.env as Record<string, string>),
-        LOCAL_TOKEN: "local-secret-token-111",
-        HK_TOKEN: "hk-secret-token-222",
-      },
-      stderr: "pipe",
-    });
-
-    const stderrChunks: string[] = [];
-    transport.stderr?.on("data", (chunk: Buffer) => {
-      stderrChunks.push(chunk.toString("utf8"));
-    });
-
-    const client = new Client({ name: "e2e-stdio-client", version: "1.0.0" });
-
-    try {
-      await client.connect(transport);
-
-      const toolsList = await client.listTools();
-      expect(toolsList.tools.map((t) => t.name).sort()).toEqual(["execute", "instances", "search"]);
-
-      const instancesResult = await client.callTool({ name: "instances", arguments: {} });
-      expect(instancesResult.structuredContent).toEqual({
-        instances: [
-          {
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [
+          CLI_ENTRY,
+          "--instance",
+          JSON.stringify({
             name: "local",
-            status: "ready",
+            url: `http://127.0.0.1:${localSrv.port}`,
+            tokenEnv: "LOCAL_TOKEN",
             permission: "readonly",
-            docsStatus: "loaded",
-            availableOperations: 2,
-          },
-          {
+          }),
+          "--instance",
+          JSON.stringify({
             name: "hk",
-            status: "ready",
+            url: `https://127.0.0.1:${hkSrv.port}`,
+            tokenEnv: "HK_TOKEN",
             permission: "full",
-            docsStatus: "loaded",
-            availableOperations: 3,
-          },
+            ssh: `wafadmin@127.0.0.1:${bastion.port}`,
+            sshKey: bastion.clientPrivateKeyPath,
+            sshFingerprint: bastion.hostFingerprint,
+            insecure: true,
+          }),
         ],
+        env: {
+          ...isolated.env,
+          LOCAL_TOKEN: "local-secret-token-111",
+          HK_TOKEN: "hk-secret-token-222",
+        },
+        stderr: "pipe",
+        cwd: isolated.homeDir,
       });
 
-      const localSearch = await client.callTool({
-        name: "search",
-        arguments: {
-          instance: "local",
-          code: `
+      const stderrChunks: string[] = [];
+      transport.stderr?.on("data", (chunk: Buffer) => {
+        stderrChunks.push(chunk.toString("utf8"));
+      });
+
+      const client = new Client(
+        { name: "e2e-stdio-client", version: "1.0.0" },
+        negotiation === "auto" ? { versionNegotiation: { mode: "auto" } } : {},
+      );
+
+      try {
+        await client.connect(transport);
+        expect(client.getNegotiatedProtocolVersion()).toBe(
+          negotiation === "auto" ? "2026-07-28" : "2025-11-25",
+        );
+
+        const toolsList = await client.listTools();
+        expect(toolsList.tools.map((t) => t.name).sort()).toEqual([
+          "execute",
+          "instances",
+          "search",
+        ]);
+
+        const instancesResult = await client.callTool({ name: "instances", arguments: {} });
+        expect(instancesResult.structuredContent).toEqual({
+          instances: [
+            {
+              name: "local",
+              status: "ready",
+              permission: "readonly",
+              docsStatus: "loaded",
+              availableOperations: 2,
+            },
+            {
+              name: "hk",
+              status: "ready",
+              permission: "full",
+              docsStatus: "loaded",
+              availableOperations: 3,
+            },
+          ],
+        });
+
+        const localSearch = await client.callTool({
+          name: "search",
+          arguments: {
+            instance: "local",
+            code: `
             const cat = await safeline.catalog();
             const op = await safeline.operation("GET", "/api/open/events");
             const s = await safeline.schema();
@@ -263,146 +278,160 @@ describe("MCP STDIO end-to-end", () => {
               schemaPaths: s.operations.map(o => o.method + ' ' + o.path),
             };
           `,
-        },
-      });
-      expect(localSearch.structuredContent).toMatchObject({
-        ok: true,
-        value: {
-          catalogPaths: ["GET /api/open/events", "GET /api/open/site"],
-          hasEventOp: true,
-          schemaPaths: ["GET /api/open/events", "GET /api/open/site"],
-        },
-      });
+          },
+        });
+        expect(localSearch.structuredContent).toMatchObject({
+          ok: true,
+          value: {
+            catalogPaths: ["GET /api/open/events", "GET /api/open/site"],
+            hasEventOp: true,
+            schemaPaths: ["GET /api/open/events", "GET /api/open/site"],
+          },
+        });
 
-      // Spoofing X-SLCE-API-TOKEN inside execute is rejected by RequestGuard
-      const spoofedHeader = await client.callTool({
-        name: "execute",
-        arguments: {
-          instance: "local",
-          code: `return await safeline.request({ method: "GET", path: "/api/open/events", headers: { "X-SLCE-API-TOKEN": "spoof" } });`,
-        },
-      });
-      expect(spoofedHeader.isError).toBe(true);
-      expect(localSrv.seenTokens).not.toContain("spoof");
+        // Spoofing X-SLCE-API-TOKEN inside execute is rejected by RequestGuard
+        const spoofedHeader = await client.callTool({
+          name: "execute",
+          arguments: {
+            instance: "local",
+            code: `return await safeline.request({ method: "GET", path: "/api/open/events", headers: { "X-SLCE-API-TOKEN": "spoof" } });`,
+          },
+        });
+        expect(spoofedHeader.isError).toBe(true);
+        expect(localSrv.seenTokens).not.toContain("spoof");
 
-      // Readonly instance allows GET events and injects real host token
-      const localExec = await client.callTool({
-        name: "execute",
-        arguments: {
-          instance: "local",
-          code: `
+        // Readonly instance allows GET events and injects real host token
+        const localExec = await client.callTool({
+          name: "execute",
+          arguments: {
+            instance: "local",
+            code: `
             const events = await safeline.request({ method: "GET", path: "/api/open/events", query: { page: 1 } });
             return events.data;
           `,
-        },
-      });
-      expect(localExec.isError).not.toBe(true);
-      expect(localExec.structuredContent).toMatchObject({
-        ok: true,
-        value: { data: { nodes: [{ id: 101 }], total: 1 }, err: null },
-      });
-      expect(localSrv.seenTokens).toContain("local-secret-token-111");
+          },
+        });
+        expect(localExec.isError).not.toBe(true);
+        expect(localExec.structuredContent).toMatchObject({
+          ok: true,
+          value: { data: { nodes: [{ id: 101 }], total: 1 }, err: null },
+        });
+        expect(localSrv.seenTokens).toContain("local-secret-token-111");
 
-      const localWriteBlocked = await client.callTool({
-        name: "execute",
-        arguments: {
-          instance: "local",
-          code: `return await safeline.request({ method: "POST", path: "/api/open/site", body: { domain: "evil.test" } });`,
-        },
-      });
-      expect(localWriteBlocked.isError).toBe(true);
+        const localWriteBlocked = await client.callTool({
+          name: "execute",
+          arguments: {
+            instance: "local",
+            code: `return await safeline.request({ method: "POST", path: "/api/open/site", body: { domain: "evil.test" } });`,
+          },
+        });
+        expect(localWriteBlocked.isError).toBe(true);
 
-      // Full instance over SSH + HTTPS executes Promise.all read+write and still denies /api/open/auth/token
-      const hkExec = await client.callTool({
-        name: "execute",
-        arguments: {
-          instance: "hk",
-          code: `
+        // Full instance over SSH + HTTPS executes Promise.all read+write and still denies /api/open/auth/token
+        const hkExec = await client.callTool({
+          name: "execute",
+          arguments: {
+            instance: "hk",
+            code: `
             const [sites, created] = await Promise.all([
               safeline.request({ method: "GET", path: "/api/open/site" }),
               safeline.request({ method: "POST", path: "/api/open/site", body: { domain: "new.hk.test" } }),
             ]);
             return { sites: sites.data, created: created.data };
           `,
+          },
+        });
+        expect(hkExec.isError).not.toBe(true);
+        expect(hkExec.structuredContent).toMatchObject({
+          ok: true,
+          value: {
+            sites: { data: [{ id: 1, domain: "hk.example.com" }], err: null },
+            created: { data: { created: "new.hk.test" }, msg: "ok", err: null },
+          },
+        });
+        expect(hkSrv.seenTokens).toContain("hk-secret-token-222");
+
+        const tokenDenied = await client.callTool({
+          name: "execute",
+          arguments: {
+            instance: "hk",
+            code: `return await safeline.request({ method: "GET", path: "/api/open/auth/token" });`,
+          },
+        });
+        expect(tokenDenied.isError).toBe(true);
+
+        // Warnings go to stderr only, never polluting stdout JSON-RPC
+        expect(stderrChunks.join("")).toContain("--insecure");
+      } finally {
+        await client.close();
+        await bastion.close();
+        await localSrv.close();
+        await hkSrv.close();
+        await isolated.cleanup();
+      }
+    },
+  );
+
+  it.each(["legacy", "auto"] as const)(
+    "serves conventional tools over STDIO (%s)",
+    async (negotiation) => {
+      const localSrv = await startMockSafeLineHttp();
+      const isolated = await createIsolatedChildEnv("sdk-client-conventional");
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [
+          CLI_ENTRY,
+          "--codemode=false",
+          "--url",
+          `http://127.0.0.1:${localSrv.port}`,
+          "--name",
+          "local",
+          "--permission",
+          "readonly",
+        ],
+        env: {
+          ...isolated.env,
+          SAFELINE_TOKEN: "local-fdpan-hrevx-927",
         },
+        stderr: "pipe",
+        cwd: isolated.homeDir,
       });
-      expect(hkExec.isError).not.toBe(true);
-      expect(hkExec.structuredContent).toMatchObject({
-        ok: true,
-        value: {
-          sites: { data: [{ id: 1, domain: "hk.example.com" }], err: null },
-          created: { data: { created: "new.hk.test" }, msg: "ok", err: null },
-        },
-      });
-      expect(hkSrv.seenTokens).toContain("hk-secret-token-222");
-
-      const tokenDenied = await client.callTool({
-        name: "execute",
-        arguments: {
-          instance: "hk",
-          code: `return await safeline.request({ method: "GET", path: "/api/open/auth/token" });`,
-        },
-      });
-      expect(tokenDenied.isError).toBe(true);
-
-      // Warnings go to stderr only, never polluting stdout JSON-RPC
-      expect(stderrChunks.join("")).toContain("--insecure");
-    } finally {
-      await client.close();
-      await bastion.close();
-      await localSrv.close();
-      await hkSrv.close();
-    }
-  });
-
-  it("serves conventional tools over STDIO when --codemode=false", async () => {
-    const localSrv = await startMockSafeLineHttp();
-    const transport = new StdioClientTransport({
-      command: process.execPath,
-      args: [
-        CLI_ENTRY,
-        "--codemode=false",
-        "--url",
-        `http://127.0.0.1:${localSrv.port}`,
-        "--name",
-        "local",
-        "--permission",
-        "readonly",
-      ],
-      env: {
-        ...(process.env as Record<string, string>),
-        SAFELINE_TOKEN: "local-fdpan-hrevx-927",
-      },
-      stderr: "pipe",
-    });
-    const client = new Client({ name: "e2e-conventional-client", version: "1.0.0" });
-
-    try {
-      await client.connect(transport);
-      const list = await client.listTools();
-      expect(list.tools.map((tool) => tool.name)).not.toContain("search");
-      expect(list.tools.map((tool) => tool.name)).not.toContain("execute");
-      expect(list.tools).toHaveLength(3);
-
-      const eventsTool = list.tools.find((tool) =>
-        tool.description?.includes("GET /api/open/events"),
+      const client = new Client(
+        { name: "e2e-conventional-client", version: "1.0.0" },
+        negotiation === "auto" ? { versionNegotiation: { mode: "auto" } } : {},
       );
-      expect(eventsTool).toBeDefined();
-      const result = await client.callTool({
-        name: eventsTool?.name ?? "",
-        arguments: { query: { page: 1 } },
-      });
-      expect(result.isError).not.toBe(true);
-      expect(result.structuredContent).toMatchObject({
-        instance: "local",
-        mode: "tool",
-        ok: true,
-        requestCount: 1,
-      });
-      expect(localSrv.seenTokens).toEqual(["local-fdpan-hrevx-927"]);
-    } finally {
-      await client.close();
-      await localSrv.close();
-    }
-  });
+
+      try {
+        await client.connect(transport);
+        expect(client.getNegotiatedProtocolVersion()).toBe(
+          negotiation === "auto" ? "2026-07-28" : "2025-11-25",
+        );
+        const list = await client.listTools();
+        expect(list.tools.map((tool) => tool.name)).not.toContain("search");
+        expect(list.tools.map((tool) => tool.name)).not.toContain("execute");
+        expect(list.tools).toHaveLength(3);
+
+        const eventsTool = list.tools.find((tool) =>
+          tool.description?.includes("GET /api/open/events"),
+        );
+        expect(eventsTool).toBeDefined();
+        const result = await client.callTool({
+          name: eventsTool?.name ?? "",
+          arguments: { query: { page: 1 } },
+        });
+        expect(result.isError).not.toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          instance: "local",
+          mode: "tool",
+          ok: true,
+          requestCount: 1,
+        });
+        expect(localSrv.seenTokens).toEqual(["local-fdpan-hrevx-927"]);
+      } finally {
+        await client.close();
+        await localSrv.close();
+        await isolated.cleanup();
+      }
+    },
+  );
 });

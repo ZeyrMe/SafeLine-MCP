@@ -1,5 +1,4 @@
-import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, type Server } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import {
   getExecuteDeclarations,
@@ -84,6 +83,9 @@ export function createSafeLineMcpServer(
     },
     {
       instructions: buildServerInstructions(manager),
+      openTelemetry: false,
+      // Optional debug diagnostics are discarded; SDK arguments may contain untrusted data.
+      logger: { warn: () => process.stderr.write("[safeline-mcp] SDK warning\n") },
     },
   );
 
@@ -97,7 +99,7 @@ export function createSafeLineMcpServer(
       title: "List SafeLine Instances",
       description:
         "List configured SafeLine WAF instances with connection status, permission level (readonly|full), OpenAPI doc status, available operation count, and sanitized error message. Never exposes tokens or internal host addresses.",
-      inputSchema: {},
+      inputSchema: z.object({}),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -128,7 +130,7 @@ export function createSafeLineMcpServer(
         "",
         searchDeclarations,
       ].join("\n"),
-      inputSchema: {
+      inputSchema: z.object({
         instance: z
           .string()
           .optional()
@@ -143,7 +145,7 @@ export function createSafeLineMcpServer(
           .boolean()
           .optional()
           .describe("Whether to apply default structured output limits (default true)."),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -151,9 +153,9 @@ export function createSafeLineMcpServer(
         openWorldHint: false,
       },
     },
-    async (args, extra) => {
+    async (args, ctx) => {
       try {
-        const searchContext = await manager.getSearchContext(args.instance, extra.signal);
+        const searchContext = await manager.getSearchContext(args.instance, ctx.mcpReq.signal);
         const result = await runSearchSandbox({
           instanceName: searchContext.instanceName,
           schemaDocument: searchContext.schemaDocument,
@@ -161,7 +163,7 @@ export function createSafeLineMcpServer(
           operation: searchContext.operation,
           code: args.code,
           ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
-          ...(extra.signal === undefined ? {} : { signal: extra.signal }),
+          signal: ctx.mcpReq.signal,
           ...(options.workerPool === undefined ? {} : { workerPool: options.workerPool }),
           secrets: manager.secrets,
         });
@@ -191,7 +193,7 @@ export function createSafeLineMcpServer(
         "",
         executeDeclarations,
       ].join("\n"),
-      inputSchema: {
+      inputSchema: z.object({
         instance: z
           .string()
           .optional()
@@ -206,7 +208,7 @@ export function createSafeLineMcpServer(
           .boolean()
           .optional()
           .describe("Whether to apply structured ~24k-char output truncation (default true)."),
-      },
+      }),
       annotations: {
         readOnlyHint: allReadonly,
         destructiveHint: !allReadonly,
@@ -214,7 +216,7 @@ export function createSafeLineMcpServer(
         openWorldHint: true,
       },
     },
-    async (args, extra) => {
+    async (args, ctx) => {
       let resolvedInstance: string;
       try {
         resolvedInstance = manager.resolveInstanceName(args.instance);
@@ -235,7 +237,7 @@ export function createSafeLineMcpServer(
               onHttpAttempt,
             ),
           ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
-          ...(extra.signal === undefined ? {} : { signal: extra.signal }),
+          signal: ctx.mcpReq.signal,
           ...(options.workerPool === undefined ? {} : { workerPool: options.workerPool }),
           secrets: manager.secrets,
         });

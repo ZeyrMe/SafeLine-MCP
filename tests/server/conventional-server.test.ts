@@ -1,5 +1,5 @@
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Client } from "@modelcontextprotocol/client";
+import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { describe, expect, it } from "vitest";
 
@@ -679,7 +679,6 @@ describe("conventional MCP server", () => {
       const controller = new AbortController();
       const cancelled = ctx.client.callTool(
         { name: eventsName, arguments: { query: { page: 4 } } },
-        undefined,
         { signal: controller.signal },
       );
       await expect.poll(() => pending.length).toBe(3);

@@ -20,7 +20,7 @@ Run before every commit or handoff:
 - **QuickJS WASM execution boundary**: Run all model-supplied JS exclusively through `@earendil-works/pi-codemode` (`CodemodeSandbox` with bounded `WorkerPool.reserve()`, `acquireWorker()`, and `onWorkerStarted()` exit tracking), keeping executions stateless and bounded rather than evaluating JS on the Node host.
 - **Conventional tools reuse the host pipeline**: Generate conventional tools only from each initialized instance's authorized `OpenApiIndex`; keep aggregation in `src/conventional/tools.ts`, execute through `InstanceManager.executeOperation()`, and never bypass the whitelist, request guard, target-instance validation, redaction, output caps, or bounded concurrency.
 - **SSH agent fallback**: Keep `isAgentSocketReachable()` + ordered `authHandler` fallback in `src/transport/ssh-tunnel.ts` so active `SSH_AUTH_SOCK` environments (such as macOS `launchd` with unrelated keys or stale sockets) still fall back cleanly to default private keys.
-- **Strict TypeScript SDK shim**: Keep `src/types/mcp-sdk-compat.d.ts` to provide global `HeadersInit` for `@modelcontextprotocol/sdk` under `skipLibCheck: false`.
+- **Dual-era STDIO ownership**: Use official `serveStdio`; its factory may create a disposable modern probe before a legacy instance. Keep discovery and `InstanceManager` process-owned; only wire closure or process shutdown closes shared clients. Keep SDK diagnostics on controlled `stderr` and OpenTelemetry disabled.
 - **Clean repository hygiene**: Keep raw proprietary Swagger dumps, real API tokens, SSH private keys, and built/packed outputs out of git commits and npm tarballs.
 
 ## Reference Pointers

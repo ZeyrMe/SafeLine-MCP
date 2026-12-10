@@ -13,6 +13,12 @@
 
 **SafeLine MCP** 通过标准 **MCP STDIO** 将 AI 编码助手连接到任意数量的雷池 WAF 实例，支持公网 HTTPS 直连、回环地址 HTTP 以及进程内 SSH 隧道。默认使用 **Code Mode**，仅暴露 **3 个工具（`instances`、`search`、`execute`）**，模型代码运行在隔离的 **QuickJS WebAssembly** 沙箱（`@earendil-works/pi-codemode`）中；传入 `--codemode=false` 可改为传统 MCP 工具模式。
 
+两种工具模式均通过官方 MCP SDK STDIO serving 入口，自动兼容使用 `initialize` 的旧协议客户端
+（`2024-11-05`、`2025-03-26`、`2025-06-18`、`2025-11-25`），以及使用 discovery 和逐请求
+envelope 的 `2026-07-28` 客户端。现有启动命令和 CLI 配置无需调整。协议测试覆盖独立 raw 客户端与
+SDK 客户端，并不代表所有助手应用均已实测。OpenTelemetry 保持关闭，SDK 诊断仅使用受控 stderr
+出口；未启用遥测导出或本地日志存储。
+
 ## 为什么采用 Code Mode？
 
 如果把雷池白名单中的 `162` 个接口逐一注册为 MCP 工具，仅 `tools/list` 元数据就会膨胀到 **`54,320` 字节（约 `13,580` tokens）**，且像 `GET /api/open/site` 这样的接口会返回约 `130 KB+` 的应用图标 Base64 数据。SafeLine MCP 将 `tools/list` 压缩到 **`3,668` 字节（约 `917` tokens，上下文开销降低 93.25%）**，并让模型在无网络、无状态切换的 QuickJS WASM Worker 中完成过滤与字段裁剪后再返回精简结果。

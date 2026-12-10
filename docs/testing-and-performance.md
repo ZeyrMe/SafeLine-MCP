@@ -26,8 +26,7 @@ The repository does not consume the JavaScript TypeScript Compiler API. Knip 6 u
 parsing and resolution; Vitest/Vite and Biome do not use the project's compiler for their analysis.
 Check actual imports and call sites when adding tools: TypeScript 7's `unstable/*` APIs are not
 compatible replacements for the old `typescript` API. Do not introduce a second compiler solely
-to satisfy a new tool without reviewing its maintenance cost. The SDK v2 migration remains a
-separate task and has no TypeScript 7 prerequisite. See the official
+to satisfy a new tool without reviewing its maintenance cost. See the official
 [TypeScript 6 transition notes](https://devblogs.microsoft.com/typescript/announcing-typescript-6-0/)
 and [TypeScript 7 announcement](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/).
 
@@ -55,17 +54,31 @@ GitHub Actions supports `cooldown.default-days`; see the
 
 The `test`, `test:coverage`, and `test:e2e` scripts build the CLI before running Vitest, so the STDIO E2E tests work from a fresh checkout and exercise current build output.
 
+The independent raw STDIO suites exercise both tool modes without importing an MCP SDK client:
+legacy revisions `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, and modern
+`2026-07-28` discovery/envelopes. Synthetic loopback fixtures count actual HTTP requests and use
+barriers for cancellation and EOF during discovery. Child environments contain synthetic tokens and
+fresh temporary homes; set `TMPDIR` to choose the evidence volume. POSIX signal tests are skipped
+on Windows, whose child termination API does not deliver those signals. EOF coverage runs everywhere.
+The SDK-client HTTP/HTTPS/SSH E2E cases run with default legacy and explicit auto negotiation and
+assert the actual revision. The pack verifier invokes both modes in both eras from the installed archive.
+
+SDK v2's split packages are pinned at `2.5.0`; the client is development-only, core and the OTel API
+are transitive dependencies. Their presence does not enable telemetry. Strict compilation and
+declaration emission no longer require the v1 HeadersInit ambient shim. Production installs must
+still pass the unchanged release-age and other workspace policies, including frozen lockfile checks.
+
 `corepack pnpm run check` also runs `test:performance` after the coverage suite exits. This builds the CLI and runs `scripts/benchmark-output.mjs` and `scripts/benchmark-conventional-tools.mjs` in separate Node processes against compiled output, without coverage instrumentation or concurrent Vitest workers. The three truncation fixtures retain the P95 `< 20 ms` gate and the linear-scaling check (four times the input must take less than six times the median plus 1 ms), using 40 samples after 10 warmups. The conventional benchmark checks union deduplication, unique stable names, lower union payload than duplicated per-instance registration, and a generation median below 250 ms. Run `corepack pnpm run test:performance` to repeat these gates independently.
 
-| Command                           | Scope                                                                 | Pass Criteria                                                                                                                                                                             |
-| --------------------------------- | --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `corepack pnpm run format:check`  | Biome 2.6.9 formatting                                                | Zero diffs (`LF`, 2 spaces, width 100)                                                                                                                                                    |
-| `corepack pnpm run lint`          | Biome 2.6.9 lint                                                      | Zero errors/warnings                                                                                                                                                                      |
-| `corepack pnpm run typecheck`     | `tsc -p tsconfig.json --noEmit`                                       | Zero errors under strict TS (`skipLibCheck: false`, `exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`)                                                                 |
-| `corepack pnpm run knip`          | Unused files, deps, exports                                           | Zero unused exports/dependencies                                                                                                                                                          |
-| `corepack pnpm run test:coverage` | All unit/integration/E2E and artifact-integrity suites                | Global `lines >= 85%`, `statements >= 85%`, `functions >= 85%`, `branches >= 80%`; `src/security/**/*.ts` `branches >= 95%`. Current counts and results are emitted by Vitest.            |
-| `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2                              | Full Code Mode flow plus conventional `--codemode=false` tool discovery and invocation                                                                                                    |
-| `corepack pnpm run verify:pack`   | Exact `pnpm pack` tarball -> clean temp consumer install -> STDIO MCP | Required/forbidden files, LF shebang, executable bin, three-tool default, QuickJS discovery and request execution, conventional invocation, clean EOF shutdown, unchanged archive digest. |
+| Command                           | Scope                                                                 | Pass Criteria                                                                                                                                                                                           |
+| --------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `corepack pnpm run format:check`  | Biome 2.6.9 formatting                                                | Zero diffs (`LF`, 2 spaces, width 100)                                                                                                                                                                  |
+| `corepack pnpm run lint`          | Biome 2.6.9 lint                                                      | Zero errors/warnings                                                                                                                                                                                    |
+| `corepack pnpm run typecheck`     | `tsc -p tsconfig.json --noEmit`                                       | Zero errors under strict TS (`skipLibCheck: false`, `exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`)                                                                               |
+| `corepack pnpm run knip`          | Unused files, deps, exports                                           | Zero unused exports/dependencies                                                                                                                                                                        |
+| `corepack pnpm run test:coverage` | All unit/integration/E2E and artifact-integrity suites                | Global `lines >= 85%`, `statements >= 85%`, `functions >= 85%`, `branches >= 80%`; `src/security/**/*.ts` `branches >= 95%`. Current counts and results are emitted by Vitest.                          |
+| `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2                              | Full Code Mode flow plus conventional `--codemode=false` tool discovery and invocation                                                                                                                  |
+| `corepack pnpm run verify:pack`   | Exact `pnpm pack` tarball -> clean temp consumer install -> STDIO MCP | Required/forbidden files, LF shebang, executable bin, both modes and protocol eras, QuickJS discovery and request execution, text/structured equivalence, clean EOF shutdown, unchanged archive digest. |
 
 ## Release Procedure
 
@@ -95,8 +108,8 @@ Workflow fixes merged after a release tag do not change that tag's workflow. Re-
 - **Workspace policy (`pnpm-workspace.yaml`)**: `minimumReleaseAge: 10080` (7 days), `minimumReleaseAgeStrict: true`, `minimumReleaseAgeIgnoreMissingTime: false`, `trustPolicy: no-downgrade`, `trustLockfile: false`, `blockExoticSubdeps: true`, `strictDepBuilds: true`, `allowBuilds: { ssh2: false, cpu-features: false }`, `verifyStoreIntegrity: true`, `strictPeerDependencies: true`, `saveExact: true`; CI uses frozen lockfiles.
 - **Audits**:
   - `corepack pnpm audit --prod --registry=https://registry.npmjs.org` — 0 known vulnerabilities.
-  - `corepack pnpm audit signatures --registry=https://registry.npmjs.org` — 333 packages with verified registry signatures.
-  - `corepack pnpm licenses list --prod --json` — 142 production package entries (`117 MIT`, `10 BSD-3-Clause`, `12 ISC`, `2 BSD-2-Clause`, `1 Unlicense`); zero copyleft dependencies.
+  - `corepack pnpm audit signatures --registry=https://registry.npmjs.org` — 262 packages with verified registry signatures.
+  - `corepack pnpm licenses list --prod --json` — 61 production package entries (`42 MIT`, `3 Apache-2.0`, `9 BSD-3-Clause`, `5 ISC`, `1 BSD-2-Clause`, `1 Unlicense`); zero copyleft dependencies. The MCP packages' distributed LICENSE files describe retained MIT contributions during their Apache transition; see NOTICE.
 - **SBOM**: Generated in `.github/workflows/release.yml` via `anchore/sbom-action` (`spdx-json`) alongside SHA-256 manifests (`syft`/`cdxgen` are not pre-installed in the local dev container).
 - **CI secret scanning**: Gitleaks `8.24.3` is downloaded with a pinned SHA-256 checksum and scans the complete history reachable from the checked-out commit, including the root commit, on both pushes and pull requests. `.gitleaksignore` identifies reviewed synthetic redaction-test findings by commit, file, rule, and line. Redacted SARIF reports are retained as workflow artifacts for 7 days; detected secrets or scanner errors fail the job.
 - **CodeQL**: The CI workflow uses workflow-based (advanced) setup and uploads analysis results to GitHub Code scanning with `security-events: write`. Code scanning is available for this public repository; private repositories require an eligible GitHub Code Security plan.

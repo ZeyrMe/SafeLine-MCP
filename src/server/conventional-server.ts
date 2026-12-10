@@ -1,12 +1,11 @@
 import { Buffer } from "node:buffer";
 
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
-  CallToolRequestSchema,
   type CallToolResult,
-  ListToolsRequestSchema,
+  Server,
+  specTypeSchemas,
   type Tool,
-} from "@modelcontextprotocol/sdk/types.js";
+} from "@modelcontextprotocol/server";
 
 import { formatAndTruncateOutput } from "../codemode/output.js";
 import { buildConventionalTools, type ConventionalToolDefinition } from "../conventional/tools.js";
@@ -60,6 +59,7 @@ export function createConventionalMcpServer(
   options: CreateConventionalMcpServerOptions = {},
 ): Server {
   const tools = buildConventionalTools(manager.getOperationSnapshots(), manager.secrets);
+  const publishedTools = [INSTANCES_TOOL, ...tools.map(toMcpTool)];
   const toolDefinitions = new Map<string, ConventionalToolDefinition>();
   for (const definition of tools) {
     toolDefinitions.set(definition.name, definition);
@@ -76,6 +76,7 @@ export function createConventionalMcpServer(
       version: options.version ?? PACKAGE_VERSION,
     },
     {
+      openTelemetry: false,
       capabilities: {
         tools: {},
       },
@@ -83,11 +84,11 @@ export function createConventionalMcpServer(
     },
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [INSTANCES_TOOL, ...tools.map(toMcpTool)],
+  server.setRequestHandler("tools/list", async () => ({
+    tools: publishedTools,
   }));
 
-  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+  server.setRequestHandler("tools/call", async (request, ctx) => {
     const name = request.params.name;
     if (name === "instances") {
       const structured = { instances: manager.getStatuses() };
@@ -106,7 +107,7 @@ export function createConventionalMcpServer(
     try {
       const args = parseToolArguments(request.params.arguments);
       resolvedInstance = manager.resolveInstanceName(args.instance);
-      const result = await limiter.run(extra.signal, () =>
+      const result = await limiter.run(ctx.mcpReq.signal, () =>
         manager.executeOperation(
           resolvedInstance,
           definition.operationKey,
@@ -117,7 +118,7 @@ export function createConventionalMcpServer(
             bodyProvided: args.bodyProvided,
             ...(args.bodyProvided ? { body: args.body } : {}),
           },
-          extra.signal,
+          ctx.mcpReq.signal,
         ),
       );
       const formatted = formatAndTruncateOutput({
@@ -161,7 +162,7 @@ function buildConventionalInstructions(manager: InstanceManager, toolCount: numb
 }
 
 function toMcpTool(definition: ConventionalToolDefinition): Tool {
-  return {
+  const result = specTypeSchemas.Tool["~standard"].validate({
     name: definition.name,
     title: definition.title,
     description: definition.description,
@@ -180,7 +181,11 @@ function toMcpTool(definition: ConventionalToolDefinition): Tool {
       idempotentHint: definition.annotations.idempotentHint,
       openWorldHint: definition.annotations.openWorldHint,
     },
-  };
+  });
+  if (result.issues !== undefined) {
+    throw new Error("Invalid generated conventional tool definition");
+  }
+  return result.value;
 }
 
 function parseToolArguments(raw: unknown): ParsedToolArguments {

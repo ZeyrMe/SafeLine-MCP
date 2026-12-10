@@ -9,7 +9,8 @@ This project uses the Code Mode architectural pattern (search + execute)
 inspired by Cloudflare MCP / Cloudflare Agents Code Mode, implemented
 independently on Node.js using the following open-source libraries:
 
-- @modelcontextprotocol/sdk (MIT License)
+- @modelcontextprotocol/server and @modelcontextprotocol/core (Apache-2.0;
+  retained MIT contributions as described in their distributed LICENSE files)
 - @earendil-works/pi-codemode (MIT License)
 - ssh2 (MIT License)
 - swagger2openapi (BSD-3-Clause License)
