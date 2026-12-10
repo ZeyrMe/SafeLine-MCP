@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Bounded Code Mode Runtime & Execution Facts**: Adds execute-only `runtime.sleep()` and `runtime.budget()` with monotonic deadline accounting, concurrent wait reservations, bounded host calls, and cancellation cleanup. API calls beyond four now use a per-execution FIFO queue without increasing HTTP concurrency. Every execution reports frozen partial-completion, not-dispatched, unknown, and unsettled facts; no automatic pacing, write replay, background scheduling, or dependency changes are introduced. Refs #23.
 - **OpenAPI Request & Response Fidelity**: Preserves parameter descriptions, examples, defaults, serialization metadata, JSON parameter content, request media types, and response status/header/schema declarations across Swagger 2.0 and OpenAPI 3.x. Shared request serialization supports declared query, path, simple-header styles, and JSON content headers, with safe percent/Unicode encoding and deterministic rejection of unsupported forms. Refs #22.
 - **SDK-Independent Execution Semantics**: Both MCP modes now report bounded source, stage, dispatch, outcome, HTTP diagnostics, and retry/replay guidance. `httpAttempts` distinguishes real transport attempts from the existing host-call `requestCount`; Code Mode retains `{ data }` and conventional tools retain `value` for successful upstream bodies. Refs #22.
 
