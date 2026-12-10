@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 
+import { redactCredentialPatterns, redactSecretsInValue } from "../security/redact.js";
 import type {
   ApiOperation,
   HttpMethod,
@@ -49,6 +50,8 @@ interface ParameterVariant {
 }
 
 const SCHEMA_MERGE_KEYS: ReadonlySet<string> = new Set([
+  "default",
+  "example",
   "type",
   "enum",
   "const",
@@ -76,8 +79,11 @@ const SCHEMA_MERGE_KEYS: ReadonlySet<string> = new Set([
   "oneOf",
 ]);
 
+const TOOL_METADATA_ANNOTATION_KEYS = new Set(["default", "example"]);
+
 export function buildConventionalTools(
   snapshots: readonly InstanceOperationSnapshot[],
+  secrets: readonly string[] = [],
 ): readonly ConventionalToolDefinition[] {
   const instanceNames = snapshots.map((snapshot) => snapshot.name);
   const loadedNames = snapshots
@@ -106,7 +112,54 @@ export function buildConventionalTools(
       }),
     );
   }
-  return tools;
+  return tools.map((tool) => redactToolMetadata(tool, secrets));
+}
+
+function redactToolMetadata(
+  tool: ConventionalToolDefinition,
+  secrets: readonly string[],
+): ConventionalToolDefinition {
+  const redact = (value: unknown): unknown =>
+    redactSecretsInValue(value, secrets, redactPublicationText);
+  const properties = Object.fromEntries(
+    Object.entries(tool.inputSchema.properties).map(([key, value]) => {
+      if (key === "body") {
+        return [key, redact(value) as JsonObject];
+      }
+      const nested = value["properties"];
+      if (typeof nested !== "object" || nested === null || Array.isArray(nested)) {
+        return [key, redact(value) as JsonObject];
+      }
+      const schemaProperties = Object.fromEntries(
+        Object.entries(nested).map(([name, schema]) => {
+          if (typeof schema !== "object" || schema === null || Array.isArray(schema)) {
+            return [name, redact(schema)];
+          }
+          const annotations = Object.fromEntries(
+            Object.entries(schema).filter(([annotation]) =>
+              TOOL_METADATA_ANNOTATION_KEYS.has(annotation),
+            ),
+          );
+          return [
+            name,
+            redact({ ...schema, ...(redact(annotations) as JsonObject) }) as JsonObject,
+          ];
+        }),
+      );
+      return [key, { ...value, properties: schemaProperties }];
+    }),
+  );
+  return {
+    ...tool,
+    title: redact(tool.title) as string,
+    description: redact(tool.description) as string,
+    inputSchema: { ...tool.inputSchema, properties },
+    annotations: { ...tool.annotations, title: redact(tool.annotations.title) as string },
+  };
+}
+
+function redactPublicationText(text: string): string {
+  return redactCredentialPatterns(text, "[REDACTED]");
 }
 
 export function mergeJsonSchemas(schemas: readonly JsonSchema[]): JsonSchema {
@@ -389,7 +442,12 @@ function buildParameterGroup(
     if (commonDescription !== undefined) {
       notes.unshift(clipText(commonDescription, 160));
     }
+    const serialization = commonSerializationMetadata(variants);
+    if (serialization !== undefined) {
+      notes.push(clipText(`Serialization: ${canonicalJson(serialization)}.`, 200));
+    }
     properties[name] = withDescription(merged, notes.join(" "));
+    addSharedExample(properties[name] ?? {}, variants);
 
     const declaredOnAllInstances = supportingNames.every((instanceName) =>
       presentNames.includes(instanceName),
@@ -422,6 +480,16 @@ function buildParameterGroup(
     },
     required: required.length > 0,
   };
+}
+
+function addSharedExample(schema: JsonObject, variants: readonly ParameterVariant[]): void {
+  const examples = variants.map((variant) => variant.parameter.example);
+  if (examples.some((example) => example === undefined)) return;
+  const first = canonicalJson(examples[0]);
+  if (first === undefined || Buffer.byteLength(first, "utf8") > 256) return;
+  if (examples.every((example) => canonicalJson(example) === first)) {
+    schema["example"] = cloneJson(examples[0]);
+  }
 }
 
 function buildBody(
@@ -475,6 +543,34 @@ function withDescription(schema: JsonSchema, description: string): JsonObject {
     object["description"] = description;
   }
   return object;
+}
+
+function commonSerializationMetadata(
+  variants: readonly ParameterVariant[],
+): Record<string, string | boolean> | undefined {
+  const observed = variants.map((variant) => {
+    const parameter = variant.parameter;
+    const defaultStyle = parameter.in === "query" ? "form" : "simple";
+    const style = parameter.style ?? defaultStyle;
+    const explode = parameter.explode ?? (style === "form" || style === "deepObject");
+    return { style, explode, allowReserved: parameter.allowReserved === true };
+  });
+  const first = observed[0];
+  if (
+    first === undefined ||
+    !observed.every((value) => canonicalJson(value) === canonicalJson(first))
+  ) {
+    return undefined;
+  }
+  const metadata: Record<string, string | boolean> = {};
+  if (first.style !== (variants[0]?.parameter.in === "query" ? "form" : "simple")) {
+    metadata["style"] = first.style;
+  }
+  if (first.explode !== (first.style === "form" || first.style === "deepObject")) {
+    metadata["explode"] = first.explode;
+  }
+  if (first.allowReserved) metadata["allowReserved"] = true;
+  return Object.keys(metadata).length === 0 ? undefined : metadata;
 }
 
 function pickSummary(operation: ApiOperation): string {

@@ -168,7 +168,7 @@ describe("SafeLine MCP server", () => {
           instance: "prod-ro",
           method: "GET",
           path: "/api/open/events",
-          query: { page: 2 },
+          query: { page: ["2"] },
         },
       });
 
@@ -180,6 +180,18 @@ describe("SafeLine MCP server", () => {
         },
       });
       expect(execDenied.isError).toBe(true);
+      expect(execDenied.structuredContent).toMatchObject({
+        ok: false,
+        error: {
+          kind: "permission_denied",
+          detail: {
+            source: "local",
+            instance: "prod-ro",
+            dispatch: "not-dispatched",
+            outcome: "failure",
+          },
+        },
+      });
     } finally {
       await ctx.cleanup();
     }

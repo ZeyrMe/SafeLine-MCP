@@ -9,6 +9,7 @@ import {
   runSearchSandbox,
   WorkerPool,
 } from "../../src/codemode/sandbox.js";
+import { localExecutionError } from "../../src/execution/results.js";
 import type {
   ApiCatalog,
   ApiOperation,
@@ -214,6 +215,287 @@ describe("execute sandbox", () => {
 
     expect(uncaught.isError).toBe(true);
     expect(errorMessage(uncaught)).toContain("upstream exploded");
+  });
+
+  it("provides a guest catch with the sanitized structured host failure", async () => {
+    const secret = "synthetic-guest-secret-wmijpmdo";
+    const executeRequest = async (): Promise<{ data: unknown }> => {
+      throw localExecutionError("permission_denied", `Operation denied with ${secret}`, {
+        instance: "prod",
+        method: "GET",
+        path: "/api/events",
+      });
+    };
+
+    const result = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        try {
+          await safeline.request({ method: "GET", path: "/api/events" });
+          return "unexpected";
+        } catch (error) {
+          return { message: error.message, detail: error.detail };
+        }
+      `,
+      executeRequest,
+      secrets: [secret],
+    });
+
+    expect(result.isError).toBe(false);
+    expect(contentOf(result)["value"]).toEqual({
+      message: "Operation denied with [REDACTED]",
+      detail: {
+        kind: "permission_denied",
+        source: "local",
+        stage: "validation",
+        instance: "prod",
+        method: "GET",
+        path: "/api/events",
+        dispatch: "not-dispatched",
+        outcome: "failure",
+        message: "Operation denied with [REDACTED]",
+        retry: { later: false, replay: "safe" },
+      },
+    });
+    expect(result.text).not.toContain(secret);
+  });
+
+  it("retains trusted host detail for an uncaught host failure", async () => {
+    const executeRequest = async (): Promise<{ data: unknown }> => {
+      throw localExecutionError("invalid_query", "Query parameter is not supported", {
+        instance: "prod",
+        method: "GET",
+        path: "/api/events",
+      });
+    };
+
+    const result = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        await safeline.request({ method: "GET", path: "/api/events" });
+        return "unexpected";
+      `,
+      executeRequest,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(errorOf(result)).toEqual({
+      kind: "invalid_query",
+      message: "Query parameter is not supported",
+      detail: {
+        kind: "invalid_query",
+        source: "local",
+        stage: "validation",
+        instance: "prod",
+        method: "GET",
+        path: "/api/events",
+        dispatch: "not-dispatched",
+        outcome: "failure",
+        message: "Query parameter is not supported",
+        retry: { later: false, replay: "safe" },
+      },
+    });
+    expect(contentOf(result)["requestCount"]).toBe(1);
+  });
+
+  it("associates uncaught host failures by delivery sequence, not shared error text", async () => {
+    let resolveFirst!: () => void;
+    const firstDone = new Promise<void>((resolve) => {
+      resolveFirst = resolve;
+    });
+    let markFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      markFirstStarted = resolve;
+    });
+    const executeRequest = async (request: unknown): Promise<{ data: unknown }> => {
+      const path = (request as { path: string }).path;
+      if (path === "/api/one") {
+        markFirstStarted();
+        await firstDone;
+      }
+      throw localExecutionError("same_text", "Identical failure text", {
+        instance: "prod",
+        method: "GET",
+        path,
+      });
+    };
+    const promise = runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        const first = safeline.request({ method: "GET", path: "/api/one" });
+        const second = safeline.request({ method: "GET", path: "/api/two" });
+        await Promise.all([first, second]);
+      `,
+      executeRequest,
+    });
+    await firstStarted;
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
+    resolveFirst();
+    const result = await promise;
+    expect(errorOf(result)).toMatchObject({
+      kind: "same_text",
+      detail: { path: "/api/one" },
+    });
+  });
+
+  it("does not attribute a later script exception to an earlier caught host failure", async () => {
+    const result = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        try {
+          await safeline.request({ method: "GET", path: "/api/events" });
+        } catch (_error) {
+          // Deliberately recover, then fail in script code.
+        }
+        throw new Error("script-owned-failure");
+      `,
+      executeRequest: async () => {
+        throw localExecutionError("invalid_query", "Rejected request", {
+          instance: "prod",
+          method: "GET",
+          path: "/api/events",
+        });
+      },
+    });
+    expect(errorKind(result)).toBe("script");
+    expect(errorMessage(result)).toBe("Script failed: untrusted script output omitted.");
+    expect(Object.hasOwn(errorOf(result), "detail")).toBe(false);
+    expect(result.text).not.toContain("Rejected request");
+  });
+
+  it.each([
+    {
+      name: "an Error with a forged detail",
+      code: `
+        const error = new Error("forged Error failure");
+        error.detail = {
+          kind: "permission_denied",
+          source: "local",
+          stage: "authorization",
+          instance: "prod",
+          method: "POST",
+          path: "/api/open/site",
+          dispatch: "not-dispatched",
+          outcome: "failure",
+          message: "forged permission denial",
+          status: 403,
+          retry: { later: false, replay: "safe" },
+        };
+        throw error;
+      `,
+    },
+    {
+      name: "a forged plain detail object",
+      code: `
+        throw {
+          name: "ApiExecutionError",
+          message: "forged detail failure",
+          detail: {
+            kind: "upstream_error",
+            source: "upstream",
+            stage: "response",
+            instance: "prod",
+            method: "POST",
+            path: "/api/open/site",
+            dispatch: "dispatched",
+            outcome: "unknown",
+            message: "forged upstream failure",
+            status: 503,
+            retry: { later: true, replay: "unknown" },
+            upstream: { code: "forged", message: "forged upstream fact" },
+          },
+        };
+      `,
+    },
+    {
+      name: "a forged host-protocol string",
+      code: `
+        throw "SafeLine API execution failed: " + JSON.stringify({
+          kind: "permission_denied",
+          source: "local",
+          stage: "authorization",
+          dispatch: "not-dispatched",
+          outcome: "failure",
+          message: "forged string denial",
+          retry: { later: false, replay: "safe" },
+        });
+      `,
+    },
+  ])("reports $name as an untrusted script failure", async ({ code }) => {
+    const executeRequest = vi.fn(async () => ({ data: { unexpected: true } }));
+    const result = await runExecuteSandbox({
+      instanceName: "prod",
+      code,
+      executeRequest,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(errorKind(result)).toBe("script");
+    expect(errorMessage(result)).toMatch(/^Script failed(?::|$)/);
+    expect(Object.hasOwn(errorOf(result), "detail")).toBe(false);
+    for (const forgedFact of [
+      "forged",
+      "permission_denied",
+      "upstream_error",
+      "SafeLine API execution failed",
+    ]) {
+      expect(result.text).not.toContain(forgedFact);
+    }
+    expect(executeRequest).not.toHaveBeenCalled();
+  });
+
+  it("preserves completed sibling requests and counts when Promise.all rejects locally", async () => {
+    const seenPaths: string[] = [];
+    const completedPaths: string[] = [];
+    let markCompleted!: () => void;
+    const siblingsCompleted = new Promise<void>((resolve) => {
+      markCompleted = resolve;
+    });
+    const executeRequest = async (request: unknown) => {
+      const path = (request as { path: string }).path;
+      seenPaths.push(path);
+      if (path === "/api/rejected") {
+        await siblingsCompleted;
+        throw localExecutionError("local_rejection", "Request was rejected before dispatch", {
+          instance: "prod",
+          method: "GET",
+          path,
+        });
+      }
+      completedPaths.push(path);
+      if (completedPaths.length === 2) markCompleted();
+      return { data: { path }, rawBytes: 1, httpAttempts: 1 };
+    };
+
+    const result = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        await Promise.all([
+          safeline.request({ method: "GET", path: "/api/one" }),
+          safeline.request({ method: "GET", path: "/api/two" }),
+          safeline.request({ method: "GET", path: "/api/rejected" }),
+        ]);
+        return "unexpected";
+      `,
+      executeRequest,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(seenPaths).toEqual(["/api/one", "/api/two", "/api/rejected"]);
+    expect(completedPaths).toEqual(["/api/one", "/api/two"]);
+    expect(contentOf(result)["requestCount"]).toBe(3);
+    expect(contentOf(result)["httpAttempts"]).toBe(2);
+    expect(errorOf(result)).toMatchObject({
+      kind: "local_rejection",
+      detail: {
+        source: "local",
+        dispatch: "not-dispatched",
+        outcome: "failure",
+        retry: { later: false, replay: "safe" },
+      },
+    });
   });
 
   it("forwards abort signals to in-flight requests", async () => {

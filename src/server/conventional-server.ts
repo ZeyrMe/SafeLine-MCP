@@ -10,8 +10,8 @@ import {
 
 import { formatAndTruncateOutput } from "../codemode/output.js";
 import { buildConventionalTools, type ConventionalToolDefinition } from "../conventional/tools.js";
+import { executionFailurePayload } from "../execution/results.js";
 import type { InstanceManager } from "../instances/manager.js";
-import { formatSafeError } from "../security/redact.js";
 import { PACKAGE_VERSION } from "../version.js";
 
 const MAX_CONCURRENT_TOOL_CALLS = 4;
@@ -59,7 +59,7 @@ export function createConventionalMcpServer(
   manager: InstanceManager,
   options: CreateConventionalMcpServerOptions = {},
 ): Server {
-  const tools = buildConventionalTools(manager.getOperationSnapshots());
+  const tools = buildConventionalTools(manager.getOperationSnapshots(), manager.secrets);
   const toolDefinitions = new Map<string, ConventionalToolDefinition>();
   for (const definition of tools) {
     toolDefinitions.set(definition.name, definition);
@@ -99,7 +99,7 @@ export function createConventionalMcpServer(
 
     const definition = toolDefinitions.get(name);
     if (definition === undefined) {
-      return buildToolErrorResult(undefined, `Unknown tool "${name}"`);
+      return buildToolErrorResult(undefined, `Unknown tool "${name}"`, manager.secrets);
     }
 
     let resolvedInstance: string | undefined;
@@ -127,6 +127,7 @@ export function createConventionalMcpServer(
         value: result.data,
         logs: [],
         requestCount: 1,
+        httpAttempts: result.httpAttempts,
         ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
         secrets: manager.secrets,
       });
@@ -135,7 +136,7 @@ export function createConventionalMcpServer(
         structuredContent: formatted.structuredContent,
       };
     } catch (error) {
-      return buildToolErrorResult(resolvedInstance, formatSafeError(error, manager.secrets));
+      return buildToolErrorResult(resolvedInstance, error, manager.secrets);
     }
   });
 
@@ -154,6 +155,7 @@ function buildConventionalInstructions(manager: InstanceManager, toolCount: numb
     "Operation tools bind their HTTP method and path. Supply path parameters as path.{name}, query parameters as query.{name}, declared request headers as headers.{name}, and JSON requests as body.",
     "Availability notes only consider instances whose OpenAPI documents loaded successfully; use instances to inspect failed or pending instances.",
     "Shared schemas are discovery aids. The selected instance validates the final request, so instance-specific schema differences can produce correctable validation errors.",
+    "Successful calls return the upstream body as value. Empty arrays/null are success; truncated:true means local output was cut. Errors include source/stage/dispatch/outcome/retry. requestCount counts host calls; httpAttempts counts HTTP attempts. Do not replay a write when outcome is unknown.",
     "Readonly instances allow only audited non-mutating operations. Unknown, denied, and unauthorized operations are not exposed.",
   ].join("\n");
 }
@@ -238,15 +240,20 @@ function objectArgument(value: unknown, field: string): Record<string, unknown> 
   return value as Record<string, unknown>;
 }
 
-function buildToolErrorResult(instanceName: string | undefined, message: string): CallToolResult {
+function buildToolErrorResult(
+  instanceName: string | undefined,
+  error: unknown,
+  secrets: readonly string[],
+): CallToolResult {
+  const failure = executionFailurePayload(error, secrets);
   const clippedMessage =
-    message.length > MAX_TOOL_ERROR_CHARS
-      ? `${message.slice(0, MAX_TOOL_ERROR_CHARS - 1)}…`
-      : message;
+    failure.message.length > MAX_TOOL_ERROR_CHARS
+      ? `${failure.message.slice(0, MAX_TOOL_ERROR_CHARS - 1)}…`
+      : failure.message;
   const payload = {
     ...(instanceName === undefined ? {} : { instance: instanceName }),
     ok: false,
-    error: { message: clippedMessage },
+    error: { ...failure, message: clippedMessage },
   };
   return {
     isError: true,

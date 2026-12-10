@@ -1,12 +1,19 @@
 import { Buffer } from "node:buffer";
 import {
   type CodemodeExecuteOptions,
+  type CodemodeOutcome,
   type CodemodeOutputItem,
   type CodemodeResult,
+  type CodemodeRun,
   CodemodeSandbox,
   type CodemodeTool,
   renderDeclarations,
 } from "@earendil-works/pi-codemode";
+import {
+  type ApiExecutionFailure,
+  executionFailurePayload,
+  localExecutionError,
+} from "../execution/results.js";
 import type {
   ApiCatalog,
   ApiCatalogFilter,
@@ -34,7 +41,7 @@ const CATALOG_SIGNATURE =
 const OPERATION_SIGNATURE = "(method: string, path: string): Promise<ApiOperation | null>";
 const SCHEMA_SIGNATURE = "(): Promise<SanitizedSchemaDocument>";
 const EXECUTE_SIGNATURE =
-  "(request: { method: string; path: string; query?: Record<string, unknown>; body?: unknown; headers?: Record<string, string> }): Promise<{ data: unknown }>";
+  "(request: { method: string; path: string; query?: Record<string, unknown>; body?: unknown; headers?: Record<string, string> }): Promise<{ data: unknown }>; // Rejected requests throw Error with a sanitized `detail` object: kind/source/stage/dispatch/outcome/retry, plus HTTP/upstream facts when observed.";
 
 export interface WorkerPoolOptions {
   readonly maxQueueLength?: number;
@@ -349,6 +356,7 @@ interface ExecuteRequestResponse {
   readonly data: unknown;
   readonly rawBytes?: number;
   readonly wireBytes?: number;
+  readonly httpAttempts?: number;
 }
 
 export interface RunSearchSandboxOptions {
@@ -371,6 +379,7 @@ export interface RunExecuteSandboxOptions {
     request: unknown,
     signal: AbortSignal,
     onResponseBytes?: (deltaBytes: number) => void,
+    onHttpAttempt?: (attempt: number) => void,
   ) => Promise<ExecuteRequestResponse>;
   readonly truncate?: boolean;
   readonly signal?: AbortSignal;
@@ -388,6 +397,7 @@ interface RequestState {
   cumulativeBytes: number;
   budgetExceeded: boolean;
   finished: boolean;
+  httpAttempts: number;
 }
 
 export async function runSearchSandbox(options: RunSearchSandboxOptions): Promise<FormattedOutput> {
@@ -446,6 +456,7 @@ export async function runExecuteSandbox(
     cumulativeBytes: 0,
     budgetExceeded: false,
     finished: false,
+    httpAttempts: 0,
   };
   const budgetController = new AbortController();
   const executionController = new AbortController();
@@ -461,31 +472,44 @@ export async function runExecuteSandbox(
     reservation = await pool.reserve(
       options.signal === undefined ? {} : { signal: options.signal },
     );
-    sandbox = createSandbox(reservation, options.timeoutMs, [
-      createExecuteGlobal(
-        options.executeRequest,
-        state,
-        executionController,
-        maxRequests,
-        maxConcurrency,
-        maxCumulativeBytes,
-        budgetController,
-      ),
-    ]);
-
-    const result = await sandbox.execute(options.code, executeOptions(effectiveSignal));
+    sandbox = createSandbox(reservation, options.timeoutMs, []);
+    const executeGlobal = createExecuteGlobal(
+      options.executeRequest,
+      state,
+      executionController,
+      maxRequests,
+      maxConcurrency,
+      maxCumulativeBytes,
+      budgetController,
+    );
+    const result = await executeStructuredSandbox(sandbox, options.code, {
+      signal: effectiveSignal,
+      timeoutMs: options.timeoutMs ?? SANDBOX_TIMEOUT_MS,
+      ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
+      globals: [
+        {
+          name: EXECUTE_GLOBAL_NAME,
+          execute: (request, context) =>
+            executeGlobal.execute(request, context) as Promise<unknown>,
+        },
+      ],
+    });
     state.finished = true;
     executionController.abort();
 
     return formatResult("execute", options.instanceName, result, {
       requestCount: state.count,
+      httpAttempts: state.httpAttempts,
       ...(options.truncate === undefined ? {} : { truncate: options.truncate }),
       ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
     });
   } catch (error) {
     state.finished = true;
     executionController.abort();
-    return formatUnexpectedError("execute", options.instanceName, error, options, state.count);
+    return formatUnexpectedError("execute", options.instanceName, error, options, {
+      requestCount: state.count,
+      httpAttempts: state.httpAttempts,
+    });
   } finally {
     state.finished = true;
     executionController.abort();
@@ -612,19 +636,30 @@ function createExecuteGlobal(
     signature: EXECUTE_SIGNATURE,
     execute: async (request, context) => {
       if (state.budgetExceeded) {
-        throw new Error(
+        throw localExecutionError(
+          "response_budget_exceeded",
           `Cumulative response size limit exceeded: maximum ${maxCumulativeBytes} bytes`,
+          { source: "budget", stage: "budget", dispatch: "unknown", outcome: "unknown" },
         );
       }
       if (state.finished || context.signal.aborted || budgetController.signal.aborted) {
-        throw new Error("Execution has already finished; request rejected");
+        throw localExecutionError(
+          "execution_finished",
+          "Execution has already finished; request rejected",
+        );
       }
       if (state.count >= maxRequests) {
-        throw new Error(`Request limit exceeded: maximum ${maxRequests} requests per execution`);
+        throw localExecutionError(
+          "request_limit_exceeded",
+          `Request limit exceeded: maximum ${maxRequests} requests per execution`,
+          { source: "budget", stage: "budget" },
+        );
       }
       if (state.inFlight >= maxConcurrency) {
-        throw new Error(
+        throw localExecutionError(
+          "concurrency_limit_exceeded",
           `Concurrent request limit exceeded: maximum ${maxConcurrency} in-flight requests`,
+          { source: "budget", stage: "budget" },
         );
       }
 
@@ -638,6 +673,11 @@ function createExecuteGlobal(
       ]);
 
       let streamedBytes = 0;
+      let observedAttempts = 0;
+      const onHttpAttempt = (_attempt: number): void => {
+        observedAttempts += 1;
+        state.httpAttempts += 1;
+      };
       const onResponseBytes = (deltaBytes: number): void => {
         if (deltaBytes <= 0 || !Number.isFinite(deltaBytes)) {
           return;
@@ -649,8 +689,10 @@ function createExecuteGlobal(
         state.cumulativeBytes += deltaBytes;
         if (state.cumulativeBytes > maxCumulativeBytes) {
           state.budgetExceeded = true;
-          const budgetError = new Error(
+          const budgetError = localExecutionError(
+            "response_budget_exceeded",
             `Cumulative response size limit exceeded: maximum ${maxCumulativeBytes} bytes`,
+            { source: "budget", stage: "budget", dispatch: "unknown", outcome: "unknown" },
           );
           budgetController.abort(budgetError);
           throw budgetError;
@@ -658,7 +700,15 @@ function createExecuteGlobal(
       };
 
       try {
-        const response = await executeRequest(request, requestSignal, onResponseBytes);
+        const response = await executeRequest(
+          request,
+          requestSignal,
+          onResponseBytes,
+          onHttpAttempt,
+        );
+        if (observedAttempts === 0) {
+          state.httpAttempts += response.httpAttempts ?? 0;
+        }
         if (!state.finished) {
           const totalResponseBytes = responseBytes(response);
           const unchargedBytes = Math.max(0, totalResponseBytes - streamedBytes);
@@ -666,15 +716,26 @@ function createExecuteGlobal(
 
           if (state.cumulativeBytes > maxCumulativeBytes) {
             state.budgetExceeded = true;
-            const budgetError = new Error(
+            const budgetError = localExecutionError(
+              "response_budget_exceeded",
               `Cumulative response size limit exceeded: maximum ${maxCumulativeBytes} bytes`,
+              { source: "budget", stage: "budget", dispatch: "unknown", outcome: "unknown" },
             );
             budgetController.abort(budgetError);
             throw budgetError;
           }
         }
         if (requestSignal.aborted) {
-          throw new Error("Execution aborted; request rejected");
+          throw localExecutionError(
+            "cancelled",
+            "Execution aborted; completed request data is unavailable to this script",
+            {
+              source: "cancellation",
+              stage: "request",
+              dispatch: "unknown",
+              outcome: "unknown",
+            },
+          );
         }
 
         return { data: response.data };
@@ -683,6 +744,167 @@ function createExecuteGlobal(
       }
     },
   };
+}
+
+interface StructuredGlobal {
+  readonly name: string;
+  readonly execute: CodemodeTool["execute"];
+}
+
+type StructuredSandboxResult = CodemodeResult & { readonly hostFailure?: ApiExecutionFailure };
+
+async function executeStructuredSandbox(
+  sandbox: CodemodeSandbox,
+  code: string,
+  options: {
+    readonly signal: AbortSignal;
+    readonly timeoutMs: number;
+    readonly secrets?: readonly string[];
+    readonly globals: readonly StructuredGlobal[];
+  },
+): Promise<StructuredSandboxResult> {
+  const globals = new Map(options.globals.map((global) => [global.name, global]));
+  const pending = new Map<number, { readonly controller: AbortController }>();
+  const delivered = new Map<
+    number,
+    {
+      readonly id: number;
+      readonly outcome: CodemodeOutcome;
+      readonly detail?: ApiExecutionFailure;
+    }
+  >();
+  const hostFailures = new Map<number, ApiExecutionFailure>();
+  const deliveryOrder: number[] = [];
+  let run: CodemodeRun;
+  let deliveredSequence = 0;
+  let issuedSequence = 0;
+
+  const deliverNext = (): void => {
+    const first = deliveryOrder[0];
+    if (first === undefined || first !== deliveredSequence + 1) return;
+    const outcome = delivered.get(first);
+    if (outcome === undefined) return;
+    deliveryOrder.shift();
+    delivered.delete(first);
+    if (outcome.detail !== undefined) hostFailures.set(first, outcome.detail);
+    deliveredSequence = first;
+    run.deliver(first, Date.now(), outcome.id, outcome.outcome);
+  };
+
+  const fail = (
+    error: unknown,
+    controller: AbortController,
+  ): { readonly outcome: CodemodeOutcome; readonly detail?: ApiExecutionFailure } => {
+    if (controller.signal.aborted) {
+      return {
+        outcome: { ok: false, message: "Execution aborted; request result is unavailable" },
+      };
+    }
+    const failure = executionFailurePayload(error, options.secrets);
+    return {
+      outcome: {
+        ok: false,
+        message: failure.message,
+        properties: { detail: failure.detail },
+      },
+      detail: failure.detail,
+    };
+  };
+
+  run = sandbox.start(code, {
+    startedAt: Date.now(),
+    seed: 0,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+    globals: options.globals.map(({ name }) => ({ name })),
+    onCall: (call) => {
+      const controller = new AbortController();
+      pending.set(call.id, { controller });
+      const currentSequence = ++issuedSequence;
+      deliveryOrder.push(currentSequence);
+      const onAbort = (): void => controller.abort(options.signal.reason);
+      options.signal.addEventListener("abort", onAbort, { once: true });
+      const global = globals.get(call.name);
+      if (global === undefined) {
+        delivered.set(currentSequence, {
+          id: call.id,
+          outcome: { ok: false, message: `Unknown host global "${call.name}"` },
+        });
+        deliverNext();
+        return;
+      }
+      void Promise.resolve()
+        .then(() => global.execute(call.args, { signal: controller.signal }))
+        .then(
+          (value) => {
+            if (pending.delete(call.id) === undefined) return;
+            options.signal.removeEventListener("abort", onAbort);
+            delivered.set(currentSequence, { id: call.id, outcome: { ok: true, value } });
+            deliverNext();
+          },
+          (error: unknown) => {
+            if (pending.delete(call.id) === undefined) return;
+            options.signal.removeEventListener("abort", onAbort);
+            const { outcome, detail } = fail(error, controller);
+            if (detail !== undefined) {
+              delivered.set(currentSequence, { id: call.id, outcome, detail });
+            } else {
+              delivered.set(currentSequence, { id: call.id, outcome });
+            }
+            deliverNext();
+          },
+        );
+    },
+    onIdle: (seq) => {
+      deliveredSequence = seq;
+      deliverNext();
+    },
+  });
+  const result = await run.result;
+  if (!result.ok && result.error.kind === "script") {
+    const detail = result.during === undefined ? undefined : hostFailures.get(result.during.seq);
+    if (
+      detail !== undefined &&
+      result.error.name === "Error" &&
+      result.error.message === detail.message
+    ) {
+      return {
+        ...result,
+        error: { kind: "script", message: detail.message },
+        hostFailure: detail,
+      };
+    }
+  }
+  return result;
+}
+
+function scriptErrorPayload(result: Extract<StructuredSandboxResult, { ok: false }>): {
+  readonly kind: string;
+  readonly message: string;
+  readonly detail?: ApiExecutionFailure;
+} {
+  const detail = result.hostFailure;
+  if (detail !== undefined) {
+    return { kind: detail.kind, message: detail.message, detail };
+  }
+  return {
+    kind: result.error.kind,
+    message:
+      result.error.kind === "script"
+        ? sanitizeScriptError(result.error.message)
+        : result.error.message,
+  };
+}
+
+function sanitizeScriptError(message: string): string {
+  const firstLine = message.split(/[\r\n]/, 1)[0] ?? "Script failed";
+  if (
+    !/^(?:[A-Za-z_$][\w$]* is not defined|.*out of memory.*)$/i.test(firstLine) &&
+    !/^Script failed: (?:[A-Za-z_$][\w$]* is not defined|.*out of memory.*)$/i.test(firstLine)
+  ) {
+    return "Script failed: untrusted script output omitted.";
+  }
+  return `Script failed: ${firstLine.slice(0, 500)}`;
 }
 
 function declarationTool(name: string, description: string, signature: string): CodemodeTool {
@@ -702,6 +924,7 @@ function formatResult(
   result: CodemodeResult,
   extras: {
     readonly requestCount?: number;
+    readonly httpAttempts?: number;
     readonly truncate?: boolean;
     readonly secrets?: readonly string[];
   },
@@ -712,8 +935,9 @@ function formatResult(
     ok: result.ok,
     ...(result.ok && result.value !== undefined ? { value: result.value } : {}),
     logs: collectLogs(result.output),
-    ...(result.ok ? {} : { error: { kind: result.error.kind, message: result.error.message } }),
+    ...(result.ok ? {} : { error: scriptErrorPayload(result) }),
     ...(extras.requestCount === undefined ? {} : { requestCount: extras.requestCount }),
+    ...(extras.httpAttempts === undefined ? {} : { httpAttempts: extras.httpAttempts }),
     ...(extras.truncate === undefined ? {} : { truncate: extras.truncate }),
     ...(extras.secrets === undefined ? {} : { secrets: extras.secrets }),
   });
@@ -727,7 +951,7 @@ function formatUnexpectedError(
     readonly truncate?: boolean;
     readonly secrets?: readonly string[];
   },
-  requestCount?: number,
+  counts?: { readonly requestCount: number; readonly httpAttempts: number },
 ): FormattedOutput {
   return formatAndTruncateOutput({
     instance: instanceName,
@@ -735,7 +959,7 @@ function formatUnexpectedError(
     ok: false,
     logs: [],
     error: { kind: "sandbox", message: safeErrorMessage(error) },
-    ...(requestCount === undefined ? {} : { requestCount }),
+    ...(counts === undefined ? {} : counts),
     ...(options.truncate === undefined ? {} : { truncate: options.truncate }),
     ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
   });

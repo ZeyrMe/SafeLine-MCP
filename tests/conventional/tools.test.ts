@@ -313,6 +313,124 @@ describe("conventional tool aggregation", () => {
     expect(merged).toMatchObject({ type: "object", properties: { value: {} } });
   });
 
+  it("publishes bounded shared examples and defaults without changing validation", () => {
+    const parameter = {
+      ...query("page", { type: "integer", default: 1 }),
+      example: 2,
+    };
+    const [tool] = buildConventionalTools([
+      snapshot("a", [operation({ parameters: [parameter] })]),
+    ]);
+    const querySchema = tool?.inputSchema.properties["query"] as {
+      properties: Record<string, Record<string, unknown>>;
+    };
+    expect(querySchema.properties["page"]).toMatchObject({ default: 1, example: 2 });
+  });
+
+  it("redacts credentials in shared examples, defaults, and nested schemas", () => {
+    const secret = "synthetic-schema-secret-gwnq9x";
+    const [tool] = buildConventionalTools(
+      [
+        snapshot("a", [
+          operation({
+            description: `Metadata ${secret}`,
+            parameters: [
+              {
+                ...query("value", { type: "string", default: `prefix-${secret}` }),
+                example: secret,
+                description: `Use ${secret}`,
+              },
+            ],
+            requestBodySchema: { type: "string", example: `nested-${secret}` },
+          }),
+        ]),
+      ],
+      [secret],
+    );
+    const serialized = JSON.stringify(tool);
+    expect(serialized).not.toContain(secret);
+    expect(tool?.inputSchema.properties["query"]?.["properties"]).toMatchObject({
+      value: { default: "prefix-[REDACTED]", example: "[REDACTED]" },
+    });
+    expect(tool?.inputSchema.properties["body"]).toMatchObject({ example: "nested-[REDACTED]" });
+    const nested = buildConventionalTools(
+      [
+        snapshot("a", [
+          operation({
+            parameters: [
+              query("count", { type: "integer", minimum: 0 }),
+              {
+                ...query("settings", {
+                  type: "object",
+                  properties: { enabled: { type: "boolean" } },
+                  example: { token: secret },
+                }),
+                description: `Use ${secret}`,
+              },
+            ],
+          }),
+        ]),
+      ],
+      [secret],
+    );
+    expect(nested[0]?.inputSchema.properties["query"]).toMatchObject({
+      properties: {
+        count: { type: "integer", minimum: 0 },
+        settings: {
+          type: "object",
+          properties: { enabled: { type: "boolean" } },
+          example: { token: "[REDACTED]" },
+        },
+      },
+    });
+    expect(JSON.stringify(nested)).not.toContain(secret);
+    const bearer = "synthetic-upstream-secret";
+    const [credentialTool] = buildConventionalTools([
+      snapshot("a", [
+        operation({
+          parameters: [
+            {
+              ...query("credential", { type: "string", default: `Bearer ${bearer}` }),
+              example: `Bearer ${bearer}`,
+            },
+          ],
+        }),
+      ]),
+    ]);
+    expect(JSON.stringify(credentialTool)).not.toContain(bearer);
+    expect(credentialTool?.inputSchema.properties["query"]?.["properties"]).toMatchObject({
+      credential: { default: "Bearer [REDACTED]", example: "Bearer [REDACTED]" },
+    });
+  });
+
+  it("publishes only shared non-default serialization hints", () => {
+    const [tool] = buildConventionalTools([
+      snapshot("a", [
+        operation({
+          parameters: [
+            {
+              ...query("ids", {
+                type: "array",
+                items: { type: "string" },
+              }),
+              style: "form",
+              explode: false,
+              allowReserved: true,
+            },
+            { ...query("plain", { type: "string" }), style: "form", explode: true },
+          ],
+        }),
+      ]),
+    ]);
+    const properties = tool?.inputSchema.properties["query"]?.["properties"] as
+      | Record<string, Record<string, unknown>>
+      | undefined;
+    expect(properties?.["ids"]?.["description"]).toContain(
+      'Serialization: {"allowReserved":true,"explode":false}.',
+    );
+    expect(properties?.["plain"]?.["description"]).toBeUndefined();
+  });
+
   it("publishes recursive JSON Schema 2020-12 compatible definitions", () => {
     const [tool] = buildConventionalTools([
       snapshot("a", [

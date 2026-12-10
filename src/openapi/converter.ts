@@ -1,12 +1,15 @@
 import { convertObj } from "swagger2openapi";
+import { redactSecrets, redactSecretsInValue } from "../security/redact.js";
 import type {
   ApiCatalog,
   ApiCatalogEntry,
   ApiCatalogFilter,
   ApiOperation,
   HttpMethod,
+  NormalizedMediaType,
   NormalizedOperation,
   NormalizedParameter,
+  NormalizedResponse,
   OpenApiIndex,
   PermissionLevel,
   SanitizedSchemaDocument,
@@ -139,18 +142,33 @@ export async function buildOpenApiIndex(
   let skippedOperations = 0;
   const warnings = [...documentWarnings];
 
-  for (const [rawPath, rawPathItem] of Object.entries(paths)) {
-    if (!isPlainObject(rawPathItem)) {
+  const rawPaths =
+    swaggerVersion === "2.0" && isPlainObject(rawDoc["paths"]) ? rawDoc["paths"] : undefined;
+
+  for (const [rawPath, rawPathItemCandidate] of Object.entries(paths)) {
+    let pathItem: JsonObject | undefined;
+    try {
+      pathItem = resolveReferenceObject(rawPathItemCandidate, document);
+    } catch (error) {
+      warnings.push(
+        sanitizeUntrustedText(
+          `Skipped path ${rawPath}: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      );
       continue;
     }
+    if (pathItem === undefined) {
+      continue;
+    }
+
     const normalizedPath = normalizeApiPath(basePath, rawPath);
-    const pathParameters = Array.isArray(rawPathItem["parameters"])
-      ? rawPathItem["parameters"]
-      : [];
+    const pathParameters = Array.isArray(pathItem["parameters"]) ? pathItem["parameters"] : [];
+    const sourcePathItem =
+      rawPaths === undefined ? undefined : safeResolveReferenceObject(rawPaths[rawPath], rawDoc);
 
     for (const method of HTTP_METHODS) {
-      const operation = rawPathItem[method.toLowerCase()];
-      if (!isPlainObject(operation)) {
+      const operationCandidate = pathItem[method.toLowerCase()];
+      if (!isPlainObject(operationCandidate)) {
         continue;
       }
       totalDiscovered += 1;
@@ -170,14 +188,20 @@ export async function buildOpenApiIndex(
         continue;
       }
       try {
+        const operation = resolveReferenceObject(operationCandidate, document);
+        if (operation === undefined) {
+          throw new Error("Unable to resolve operation object");
+        }
         const normalizedOperation = normalizeOperation(
           document,
           method,
           normalizedPath,
           operation,
           pathParameters,
+          buildSwaggerParameterSource(rawDoc, sourcePathItem, method),
           resolution,
           budget,
+          warnings,
         );
         operations.push(normalizedOperation);
         byKey.set(normalizedOperation.operationKey, normalizedOperation);
@@ -224,6 +248,7 @@ export function toApiCatalog(
   permission: PermissionLevel,
   index: OpenApiIndex,
   filter: ApiCatalogFilter = {},
+  secrets: readonly string[] = [],
 ): ApiCatalog {
   for (const key of Object.keys(filter)) {
     if (!CATALOG_FILTER_KEYS.includes(key)) {
@@ -240,28 +265,26 @@ export function toApiCatalog(
   const method = filter.method?.trim().toUpperCase();
 
   const matched = getVisibleOperations(index, permission).filter((operation) => {
+    const entry = toRedactedCatalogEntry(operation, secrets);
     if (method !== undefined && operation.method !== method) {
       return false;
     }
     if (filter.tier !== undefined && operation.tier !== filter.tier) {
       return false;
     }
-    if (category !== undefined && operation.category.toLowerCase() !== category) {
+    if (category !== undefined && entry.category.toLowerCase() !== category) {
       return false;
     }
-    if (tag !== undefined && !operation.tags.some((entry) => entry.toLowerCase() === tag)) {
+    if (tag !== undefined && !entry.tags.some((tagEntry) => tagEntry.toLowerCase() === tag)) {
       return false;
     }
-    if (pathFragment !== undefined && !operation.path.toLowerCase().includes(pathFragment)) {
+    if (pathFragment !== undefined && !entry.path.toLowerCase().includes(pathFragment)) {
       return false;
     }
     if (query !== undefined) {
-      const haystack = [
-        operation.path,
-        operation.summary ?? "",
-        operation.category,
-        ...operation.tags,
-      ].join("\u0000");
+      const haystack = [entry.path, entry.summary ?? "", entry.category, ...entry.tags].join(
+        "\u0000",
+      );
       if (!haystack.toLowerCase().includes(query)) {
         return false;
       }
@@ -280,7 +303,7 @@ export function toApiCatalog(
     offset,
     limit: limitValue,
     hasMore: offset + limitValue < matched.length,
-    operations: page.map(toApiCatalogEntry),
+    operations: page.map((operation) => toRedactedCatalogEntry(operation, secrets)),
   };
 }
 
@@ -289,6 +312,7 @@ export function getApiOperation(
   index: OpenApiIndex,
   method: string,
   path: string,
+  secrets: readonly string[] = [],
 ): ApiOperation | null {
   const operationKey = `${method.trim().toUpperCase()} ${normalizeApiPath("", path)}`;
   const operation = index.byKey.get(operationKey);
@@ -298,22 +322,27 @@ export function getApiOperation(
   if (permission === "readonly" && operation.tier !== "readonly") {
     return null;
   }
-  return toApiOperation(operation);
+  return redactSecretsInValue(toApiOperation(operation), secrets, redactSchemaText) as ApiOperation;
 }
 
 export function toSanitizedSchemaDocument(
   instanceName: string,
   permission: PermissionLevel,
   index: OpenApiIndex,
+  secrets: readonly string[] = [],
 ): SanitizedSchemaDocument {
   const operations = getVisibleOperations(index, permission).map(toApiOperation);
 
-  return {
-    instance: instanceName,
-    permission,
-    totalOperations: operations.length,
-    operations,
-  };
+  return redactSecretsInValue(
+    {
+      instance: instanceName,
+      permission,
+      totalOperations: operations.length,
+      operations,
+    },
+    secrets,
+    redactSchemaText,
+  ) as SanitizedSchemaDocument;
 }
 
 function toApiOperation(operation: NormalizedOperation): ApiOperation {
@@ -339,24 +368,38 @@ function toApiOperation(operation: NormalizedOperation): ApiOperation {
       : {}),
     requestBodyRequired: operation.requestBodyRequired,
     ...(operation.contentType !== undefined ? { contentType: operation.contentType } : {}),
+    ...(operation.contentTypes !== undefined ? { contentTypes: [...operation.contentTypes] } : {}),
     ...(operation.responseSchema !== undefined
       ? { responseSchema: sanitizeSchemaValue(operation.responseSchema) }
+      : {}),
+    ...(operation.requestContent !== undefined
+      ? { requestContent: sanitizeMediaTypes(operation.requestContent) }
+      : {}),
+    ...(operation.responses !== undefined
+      ? { responses: sanitizeResponses(operation.responses) }
       : {}),
   };
 }
 
-function toApiCatalogEntry(operation: NormalizedOperation): ApiCatalogEntry {
-  return {
-    method: operation.method,
-    path: operation.path,
-    ...(operation.summary !== undefined
-      ? { summary: sanitizeUntrustedText(operation.summary) }
-      : {}),
-    category: operation.category,
-    tags: operation.tags.map(sanitizeUntrustedText),
-    tier: operation.tier,
-    ...(operation.deprecated !== undefined ? { deprecated: operation.deprecated } : {}),
-  };
+function toRedactedCatalogEntry(
+  operation: NormalizedOperation,
+  secrets: readonly string[],
+): ApiCatalogEntry {
+  return redactSecretsInValue(
+    {
+      method: operation.method,
+      path: operation.path,
+      ...(operation.summary !== undefined
+        ? { summary: sanitizeUntrustedText(operation.summary) }
+        : {}),
+      category: operation.category,
+      tags: operation.tags.map(sanitizeUntrustedText),
+      tier: operation.tier,
+      ...(operation.deprecated !== undefined ? { deprecated: operation.deprecated } : {}),
+    },
+    secrets,
+    redactSchemaText,
+  ) as ApiCatalogEntry;
 }
 
 function normalizeCatalogOffset(value: number | undefined): number {
@@ -384,8 +427,10 @@ function normalizeOperation(
   path: string,
   operation: JsonObject,
   pathParameters: readonly unknown[],
+  swaggerParameterSource: SwaggerParameterSource | undefined,
   resolution: Extract<TierResolution, { readonly allowed: true }>,
   budget: ExpansionBudget,
+  warnings: string[],
 ): NormalizedOperation {
   const summary = typeof operation["summary"] === "string" ? operation["summary"] : undefined;
   const description =
@@ -403,9 +448,14 @@ function normalizeOperation(
     pathParameters,
     Array.isArray(operation["parameters"]) ? operation["parameters"] : [],
     budget,
+    method,
+    path,
+    swaggerParameterSource,
+    warnings,
   );
   const requestBody = normalizeRequestBody(document, operation["requestBody"], budget);
-  const responseSchema = normalizeResponseSchema(document, operation["responses"], budget);
+  const responses = normalizeResponses(document, operation["responses"], budget);
+  const responseSchema = compatibilityResponseSchema(responses);
 
   return {
     method,
@@ -420,7 +470,12 @@ function normalizeOperation(
     ...(requestBody?.schema !== undefined ? { requestBodySchema: requestBody.schema } : {}),
     requestBodyRequired: requestBody?.required ?? false,
     ...(requestBody?.contentType !== undefined ? { contentType: requestBody.contentType } : {}),
+    ...(requestBody?.content !== undefined
+      ? { contentTypes: requestBody.content.map((media) => media.contentType) }
+      : {}),
     ...(responseSchema !== undefined ? { responseSchema } : {}),
+    ...(requestBody?.content !== undefined ? { requestContent: requestBody.content } : {}),
+    ...(responses.length > 0 ? { responses } : {}),
     tier: resolution.tier,
     category: resolution.category,
     ...(resolution.redactResponseFields !== undefined
@@ -434,10 +489,14 @@ function normalizeParameters(
   pathParameters: readonly unknown[],
   operationParameters: readonly unknown[],
   budget: ExpansionBudget,
+  method: HttpMethod,
+  path: string,
+  swaggerParameterSource: SwaggerParameterSource | undefined,
+  warnings: string[],
 ): readonly NormalizedParameter[] {
   const merged = new Map<string, NormalizedParameter>();
 
-  for (const candidate of [...pathParameters, ...operationParameters]) {
+  for (const [index, candidate] of [...pathParameters, ...operationParameters].entries()) {
     const parameter = resolveReferenceObject(candidate, document);
     if (parameter === undefined) {
       continue;
@@ -445,6 +504,14 @@ function normalizeParameters(
 
     const location = parameter["in"];
     const name = parameter["name"];
+    if (location === "cookie" && typeof name === "string" && name !== "") {
+      warnings.push(
+        sanitizeUntrustedText(
+          `Unsupported parameter location "cookie" for parameter "${name}" on ${method} ${path}; cookie parameters are not supported`,
+        ),
+      );
+      continue;
+    }
     if (
       (location !== "path" && location !== "query" && location !== "header") ||
       typeof name !== "string" ||
@@ -456,21 +523,160 @@ function normalizeParameters(
     const description =
       typeof parameter["description"] === "string" ? parameter["description"] : undefined;
     const rawSchema = parameter["schema"];
+    const fromPathLevel = index < pathParameters.length;
+    const sourceParameter =
+      swaggerParameterSource === undefined
+        ? undefined
+        : findSourceParameter(swaggerParameterSource, parameter, fromPathLevel);
+    const selectedContent = selectContent(document, parameter["content"], budget);
     const schema =
-      rawSchema !== undefined
-        ? expandSchema(rawSchema, document, 0, 0, [], budget)
-        : buildSchemaFromParameter(parameter);
+      selectedContent?.schema !== undefined
+        ? selectedContent.schema
+        : rawSchema !== undefined
+          ? expandSchema(rawSchema, document, 0, 0, [], budget)
+          : buildSchemaFromParameter(parameter);
+    const example =
+      parameter["example"] !== undefined ? parameter["example"] : selectedContent?.example;
+    const examples = isPlainObject(parameter["examples"])
+      ? parameter["examples"]
+      : selectedContent?.examples;
+    const explicitStyle = typeof parameter["style"] === "string" ? parameter["style"] : undefined;
+    const collectionFormat =
+      typeof sourceParameter?.["collectionFormat"] === "string"
+        ? sourceParameter["collectionFormat"]
+        : undefined;
+    const collectionMapping =
+      sourceParameter === undefined
+        ? undefined
+        : swaggerCollectionMapping(location, collectionFormat ?? "csv");
+    const convertedExplode =
+      typeof parameter["explode"] === "boolean" ? parameter["explode"] : undefined;
+    const style =
+      (selectedContent === undefined ? collectionMapping?.style : undefined) ??
+      explicitStyle ??
+      (selectedContent === undefined
+        ? defaultParameterStyle(location, swaggerParameterSource !== undefined)
+        : undefined);
+    const explode =
+      selectedContent !== undefined
+        ? undefined
+        : (collectionMapping?.explode ??
+          convertedExplode ??
+          (style === "form" && swaggerParameterSource === undefined));
+    const allowReserved =
+      location === "query"
+        ? typeof parameter["allowReserved"] === "boolean"
+          ? parameter["allowReserved"]
+          : false
+        : undefined;
 
     merged.set(`${location}\u0000${name}`, {
       name,
       in: location,
       required: location === "path" ? true : parameter["required"] === true,
       ...(description !== undefined ? { description } : {}),
+      ...(typeof parameter["deprecated"] === "boolean"
+        ? { deprecated: parameter["deprecated"] }
+        : {}),
+      ...(example !== undefined ? { example } : {}),
+      ...(examples !== undefined ? { examples } : {}),
+      ...(style !== undefined ? { style } : {}),
+      ...(explode !== undefined ? { explode } : {}),
+      ...(allowReserved !== undefined ? { allowReserved } : {}),
+      ...(selectedContent?.contentType !== undefined
+        ? { parameterMediaType: selectedContent.contentType }
+        : {}),
       schema,
     });
   }
 
   return [...merged.values()];
+}
+
+interface SwaggerParameterSource {
+  readonly document: JsonObject;
+  readonly pathParameters: readonly unknown[];
+  readonly operationParameters: readonly unknown[];
+}
+
+function buildSwaggerParameterSource(
+  rawDoc: JsonObject,
+  rawPathItem: JsonObject | undefined,
+  method: HttpMethod,
+): SwaggerParameterSource | undefined {
+  if (rawPathItem === undefined) {
+    return undefined;
+  }
+  const rawOperation = safeResolveReferenceObject(rawPathItem[method.toLowerCase()], rawDoc);
+  return {
+    document: rawDoc,
+    pathParameters: Array.isArray(rawPathItem["parameters"]) ? rawPathItem["parameters"] : [],
+    operationParameters:
+      rawOperation !== undefined && Array.isArray(rawOperation["parameters"])
+        ? rawOperation["parameters"]
+        : [],
+  };
+}
+
+function findSourceParameter(
+  source: SwaggerParameterSource,
+  normalized: JsonObject,
+  fromPathLevel: boolean,
+): JsonObject | undefined {
+  const candidates = fromPathLevel ? source.pathParameters : source.operationParameters;
+  for (let index = candidates.length - 1; index >= 0; index -= 1) {
+    const candidate = safeResolveReferenceObject(candidates[index], source.document);
+    if (
+      candidate !== undefined &&
+      candidate["name"] === normalized["name"] &&
+      candidate["in"] === normalized["in"]
+    ) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function swaggerCollectionMapping(
+  location: string,
+  collectionFormat: string,
+): { readonly style?: string; readonly explode?: boolean } | undefined {
+  if (collectionFormat === "multi") {
+    return location === "query"
+      ? { style: "form", explode: true }
+      : { style: "unsupported-collection-multi" };
+  }
+  if (collectionFormat === "csv") {
+    return location === "query"
+      ? { style: "form", explode: false }
+      : { style: "simple", explode: false };
+  }
+  if (collectionFormat === "ssv") {
+    return location === "query"
+      ? { style: "spaceDelimited", explode: false }
+      : { style: "unsupported-collection-ssv" };
+  }
+  if (collectionFormat === "tsv") {
+    return location === "query"
+      ? { style: "tabDelimited", explode: false }
+      : { style: "unsupported-collection-tsv" };
+  }
+  if (collectionFormat === "pipes") {
+    return location === "query"
+      ? { style: "pipeDelimited", explode: false }
+      : { style: "unsupported-collection-pipes" };
+  }
+  return undefined;
+}
+
+function defaultParameterStyle(location: string, swaggerSource: boolean): string {
+  if (location === "query") {
+    return "form";
+  }
+  if (location === "path" || location === "header") {
+    return "simple";
+  }
+  return swaggerSource ? "simple" : "form";
 }
 
 function collectS2oWarnings(document: JsonObject, warnings: string[]): void {
@@ -528,6 +734,7 @@ interface NormalizedRequestBody {
   readonly schema?: JsonSchemaValue;
   readonly required: boolean;
   readonly contentType?: string;
+  readonly content?: readonly NormalizedMediaType[];
 }
 
 function normalizeRequestBody(
@@ -540,48 +747,83 @@ function normalizeRequestBody(
     return undefined;
   }
 
-  const selected = selectContent(document, requestBody["content"], budget);
+  const content = selectAllContent(document, requestBody["content"], budget);
+  const selected = content[0];
   return {
     ...(selected?.schema !== undefined ? { schema: selected.schema } : {}),
     required: requestBody["required"] === true,
     ...(selected?.contentType !== undefined ? { contentType: selected.contentType } : {}),
+    ...(content.length > 0 ? { content } : {}),
   };
 }
 
 const PRIORITY_2XX_STATUSES: readonly string[] = ["200", "201", "202", "203", "204", "206"];
 
-function normalizeResponseSchema(
+function compatibilityResponseSchema(
+  responses: readonly NormalizedResponse[],
+): JsonSchemaValue | undefined {
+  const statuses = new Map(responses.map((response) => [response.status, response]));
+  const other2xx = [...statuses.keys()]
+    .filter((status) => /^2\d{2}$/.test(status) && !PRIORITY_2XX_STATUSES.includes(status))
+    .sort();
+  for (const status of [...PRIORITY_2XX_STATUSES, ...other2xx, "2XX", "default"]) {
+    const response = statuses.get(status);
+    if (response === undefined) continue;
+    if (status === "204") return undefined;
+    const selected =
+      response.content.find((media) => media.contentType === "application/json") ??
+      response.content.find((media) => media.contentType.toLowerCase().endsWith("+json")) ??
+      response.content.find((media) => media.contentType === "*/*") ??
+      response.content[0];
+    if (selected?.schema !== undefined) return selected.schema;
+  }
+  return undefined;
+}
+
+function normalizeResponses(
   document: JsonObject,
   rawResponses: unknown,
   budget: ExpansionBudget,
-): JsonSchemaValue | undefined {
-  if (!isPlainObject(rawResponses)) {
-    return undefined;
+): readonly NormalizedResponse[] {
+  if (!isPlainObject(rawResponses)) return [];
+  const result: NormalizedResponse[] = [];
+  for (const [status, rawResponse] of Object.entries(rawResponses)) {
+    if (!/^(?:[1-5](?:\d\d|[xX]{2})|default)$/.test(status)) continue;
+    const response = resolveReferenceObject(rawResponse, document);
+    if (response === undefined) continue;
+    const description =
+      typeof response["description"] === "string" ? response["description"] : undefined;
+    const headers: Record<string, JsonSchemaValue> = {};
+    if (isPlainObject(response["headers"])) {
+      for (const [name, rawHeader] of Object.entries(response["headers"])) {
+        const header = resolveReferenceObject(rawHeader, document);
+        if (header === undefined) {
+          continue;
+        }
+        const selectedContent = selectContent(document, header["content"], budget);
+        headers[name] =
+          header["schema"] !== undefined
+            ? expandSchema(header["schema"], document, 0, 0, [], budget)
+            : selectedContent?.schema !== undefined
+              ? selectedContent.schema
+              : buildSchemaFromParameter(header);
+      }
+    }
+    result.push({
+      status: status.length === 3 ? status.toUpperCase() : status,
+      ...(description !== undefined ? { description } : {}),
+      content: selectAllContent(document, response["content"], budget),
+      headers,
+    });
   }
-
-  const other2xx = Object.keys(rawResponses)
-    .filter((status) => /^2\d{2}$/.test(status) && !PRIORITY_2XX_STATUSES.includes(status))
-    .sort();
-  const statuses = [...PRIORITY_2XX_STATUSES, ...other2xx, "2XX", "2xx", "default"];
-  for (const status of statuses) {
-    const response = resolveReferenceObject(rawResponses[status], document);
-    if (response === undefined) {
-      continue;
-    }
-    if (status === "204") {
-      return undefined;
-    }
-    const selected = selectContent(document, response["content"], budget);
-    if (selected?.schema !== undefined) {
-      return selected.schema;
-    }
-  }
-  return undefined;
+  return result;
 }
 
 interface SelectedContent {
   readonly contentType: string;
   readonly schema?: JsonSchemaValue;
+  readonly example?: unknown;
+  readonly examples?: Readonly<Record<string, unknown>>;
 }
 
 function selectContent(
@@ -606,25 +848,77 @@ function selectContent(
   if (!isPlainObject(mediaType)) {
     return { contentType };
   }
+  const example = Object.hasOwn(mediaType, "example") ? mediaType["example"] : undefined;
+  const examples = isPlainObject(mediaType["examples"]) ? mediaType["examples"] : undefined;
   const rawSchema = mediaType["schema"];
   if (rawSchema === undefined || (typeof rawSchema !== "boolean" && !isPlainObject(rawSchema))) {
-    return { contentType };
+    return {
+      contentType,
+      ...(example !== undefined ? { example } : {}),
+      ...(examples !== undefined ? { examples } : {}),
+    };
   }
 
   return {
     contentType,
+    ...(example !== undefined ? { example } : {}),
+    ...(examples !== undefined ? { examples } : {}),
     schema: expandSchema(rawSchema, document, 0, 0, [], budget),
   };
 }
 
+function selectAllContent(
+  document: JsonObject,
+  rawContent: unknown,
+  budget: ExpansionBudget,
+): readonly NormalizedMediaType[] {
+  if (!isPlainObject(rawContent)) return [];
+  const keys = Object.keys(rawContent).sort((left, right) => {
+    const rank = (key: string): number =>
+      key === "application/json"
+        ? 0
+        : key.toLowerCase().endsWith("+json")
+          ? 1
+          : key === "*/*"
+            ? 2
+            : 3;
+    return rank(left) - rank(right) || left.localeCompare(right);
+  });
+  const result: NormalizedMediaType[] = [];
+  for (const contentType of keys) {
+    const rawMediaType = rawContent[contentType];
+    if (!isPlainObject(rawMediaType)) {
+      result.push({ contentType });
+      continue;
+    }
+    const rawSchema = rawMediaType["schema"];
+    const example = rawMediaType["example"];
+    const examples = isPlainObject(rawMediaType["examples"]) ? rawMediaType["examples"] : undefined;
+    result.push({
+      contentType,
+      ...(rawSchema !== undefined && (typeof rawSchema === "boolean" || isPlainObject(rawSchema))
+        ? { schema: expandSchema(rawSchema, document, 0, 0, [], budget) }
+        : {}),
+      ...(example !== undefined ? { example } : {}),
+      ...(examples !== undefined ? { examples } : {}),
+    });
+  }
+  return result;
+}
+
 function resolveReferenceObject(rawValue: unknown, document: JsonObject): JsonObject | undefined {
   let current = rawValue;
+  const siblingOverrides: JsonObject[] = [];
   const seen = new Set<string>();
 
   while (isPlainObject(current)) {
     const reference = current["$ref"];
     if (reference === undefined) {
-      return current;
+      let resolved = current;
+      for (let index = siblingOverrides.length - 1; index >= 0; index -= 1) {
+        resolved = mergeReferencedObject(resolved, siblingOverrides[index] ?? {});
+      }
+      return resolved;
     }
     if (typeof reference !== "string" || !reference.startsWith("#/")) {
       throw new Error(`Unsupported non-local $ref: ${String(reference)}`);
@@ -633,15 +927,40 @@ function resolveReferenceObject(rawValue: unknown, document: JsonObject): JsonOb
       return undefined;
     }
     seen.add(reference);
-
-    const resolved = lookupJsonPointer(document, reference);
-    if (resolved === undefined) {
+    const siblingEntries = Object.entries(current).filter(([key]) => key !== "$ref");
+    if (siblingEntries.length > 0) {
+      siblingOverrides.push(Object.fromEntries(siblingEntries));
+    }
+    const target = lookupJsonPointer(document, reference);
+    if (target === undefined) {
       throw new Error(`Unable to resolve local $ref: ${reference}`);
     }
-    current = resolved;
+    current = target;
   }
 
   return undefined;
+}
+
+function safeResolveReferenceObject(
+  rawValue: unknown,
+  document: JsonObject,
+): JsonObject | undefined {
+  try {
+    return resolveReferenceObject(rawValue, document);
+  } catch {
+    return undefined;
+  }
+}
+
+function mergeReferencedObject(target: JsonObject, siblings: JsonObject): JsonObject {
+  const merged: JsonObject = { ...target, ...siblings };
+  if (Array.isArray(target["parameters"]) || Array.isArray(siblings["parameters"])) {
+    merged["parameters"] = [
+      ...(Array.isArray(target["parameters"]) ? target["parameters"] : []),
+      ...(Array.isArray(siblings["parameters"]) ? siblings["parameters"] : []),
+    ];
+  }
+  return merged;
 }
 
 function expandSchema(
@@ -867,8 +1186,47 @@ function sanitizeParameter(parameter: NormalizedParameter): NormalizedParameter 
     ...(parameter.description !== undefined
       ? { description: sanitizeUntrustedText(parameter.description) }
       : {}),
+    ...(parameter.deprecated !== undefined ? { deprecated: parameter.deprecated } : {}),
+    ...(parameter.example !== undefined ? { example: sanitizeValue(parameter.example) } : {}),
+    ...(parameter.examples !== undefined
+      ? { examples: sanitizeValue(parameter.examples) as Record<string, unknown> }
+      : {}),
+    ...(parameter.style !== undefined ? { style: sanitizeUntrustedText(parameter.style) } : {}),
+    ...(parameter.explode !== undefined ? { explode: parameter.explode } : {}),
+    ...(parameter.allowReserved !== undefined ? { allowReserved: parameter.allowReserved } : {}),
+    ...(parameter.parameterMediaType !== undefined
+      ? { parameterMediaType: sanitizeUntrustedText(parameter.parameterMediaType) }
+      : {}),
     schema: sanitizeSchemaValue(parameter.schema),
   };
+}
+
+function sanitizeMediaTypes(
+  content: readonly NormalizedMediaType[],
+): readonly NormalizedMediaType[] {
+  return content.map((media) => ({
+    contentType: sanitizeUntrustedText(media.contentType),
+    ...(media.schema !== undefined ? { schema: sanitizeSchemaValue(media.schema) } : {}),
+    ...(media.example !== undefined ? { example: sanitizeValue(media.example) } : {}),
+    ...(media.examples !== undefined
+      ? { examples: sanitizeValue(media.examples) as Record<string, unknown> }
+      : {}),
+  }));
+}
+
+function sanitizeResponses(
+  responses: readonly NormalizedResponse[],
+): readonly NormalizedResponse[] {
+  return responses.map((response) => ({
+    status: response.status,
+    ...(response.description !== undefined
+      ? { description: sanitizeUntrustedText(response.description) }
+      : {}),
+    content: sanitizeMediaTypes(response.content),
+    headers: Object.fromEntries(
+      Object.entries(response.headers).map(([name, schema]) => [name, sanitizeSchemaValue(schema)]),
+    ),
+  }));
 }
 
 function sanitizeSchemaValue(value: unknown): JsonSchemaValue {
@@ -906,6 +1264,10 @@ function sanitizeUntrustedText(value: string): string {
     }
   }
   return sanitized;
+}
+
+function redactSchemaText(value: string): string {
+  return redactSecrets(value);
 }
 
 function isDangerousControlCodePoint(codePoint: number): boolean {
