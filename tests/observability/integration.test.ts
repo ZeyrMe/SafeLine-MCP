@@ -192,8 +192,7 @@ describe("runtime event integration", () => {
       setup.recorder.record({
         eventName: "process.end",
         reason: "eof",
-        flushed: true,
-        flushTimedOut: false,
+        sinkState: "memory",
       }),
     ).toBeUndefined();
     expect(setup.memory.snapshot()).toEqual([]);

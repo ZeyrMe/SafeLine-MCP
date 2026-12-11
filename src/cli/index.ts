@@ -51,7 +51,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   const observability = await setupObservability(config.log);
-  recordProcessStart(observability.recorder, {
+  const processStartEventId = recordProcessStart(observability.recorder, {
     appVersion: PACKAGE_VERSION,
     nodeMajor: Number.parseInt(process.versions.node.split(".", 1)[0] ?? "0", 10),
     platform: process.platform,
@@ -79,12 +79,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       shutdownController.abort(new Error("Shutting down"));
       process.stdin.pause();
       startupChunks.length = 0;
-      // This is the last event; `flushed`/`flushTimedOut` describe the drain that
-      // the close below performs for everything already queued.
+      // This is the last event, so it is recorded before the final drain and can
+      // only state what was already true. Whether the drain succeeded is reported
+      // on stderr below, never claimed here.
       recordProcessEnd(observability.recorder, {
         reason: endReason,
-        flushed: true,
-        flushTimedOut: false,
+        sinkState: observability.sinkState(),
       });
       let flushTimedOut = false;
       try {
@@ -192,6 +192,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         return createSafeLineMcpServer(manager, {
           version: PACKAGE_VERSION,
           codemode: config.codemode,
+          ...(processStartEventId === undefined ? {} : { processStartEventId }),
         });
       },
       {

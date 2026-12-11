@@ -68,11 +68,25 @@ function recordTextOutput(call: ObservedCall, text: string, truncated: boolean):
   });
 }
 
+/** An error result is a real delivered output: record it before ending the call. */
+function failCall(
+  call: ObservedCall,
+  outcome: "failure" | "cancelled",
+  result: CallToolResult,
+): CallToolResult {
+  const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+  recordTextOutput(call, text, false);
+  finishCall(call, outcome, true);
+  return result;
+}
+
 export interface CreateConventionalMcpServerOptions {
   readonly version?: string;
   readonly maxConcurrentCalls?: number;
   readonly maxQueuedCalls?: number;
   readonly queueWaitTimeoutMs?: number;
+  /** Event id of this process's `process.start`, used as the session's causal parent. */
+  readonly processStartEventId?: string;
 }
 
 interface ParsedToolArguments {
@@ -132,7 +146,12 @@ export function createConventionalMcpServer(
       instructions: buildConventionalInstructions(manager, tools.length),
     },
   );
-  const session = startSession(manager.recorder, { toolMode: "conventional" });
+  const session = startSession(manager.recorder, {
+    toolMode: "conventional",
+    ...(options.processStartEventId === undefined
+      ? {}
+      : { processStartEventId: options.processStartEventId }),
+  });
 
   server.setRequestHandler("tools/list", async () => ({
     tools: publishedTools,
@@ -155,8 +174,11 @@ export function createConventionalMcpServer(
     const definition = toolDefinitions.get(name);
     if (definition === undefined) {
       const call = beginCall(session, name);
-      finishCall(call, "failure", true);
-      return buildToolErrorResult(undefined, `Unknown tool "${name}"`, manager.secrets);
+      return failCall(
+        call,
+        "failure",
+        buildToolErrorResult(undefined, `Unknown tool "${name}"`, manager.secrets),
+      );
     }
 
     const call = beginCall(session, name);
@@ -198,8 +220,11 @@ export function createConventionalMcpServer(
         structuredContent: formatted.structuredContent,
       };
     } catch (error) {
-      finishCall(call, ctx.mcpReq.signal.aborted ? "cancelled" : "failure", true);
-      return buildToolErrorResult(resolvedInstance, error, manager.secrets);
+      return failCall(
+        call,
+        ctx.mcpReq.signal.aborted ? "cancelled" : "failure",
+        buildToolErrorResult(resolvedInstance, error, manager.secrets),
+      );
     }
   });
 

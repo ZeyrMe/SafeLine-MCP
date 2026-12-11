@@ -63,6 +63,59 @@ function codedError(code: string): Error {
   return error;
 }
 
+describe("JsonlSink persistence health", () => {
+  it("reports healthy until a write fails, then reports disabled", async () => {
+    const directory = await scratchDirectory();
+    const base = createNodeFileSystemPort();
+    let failWrites = false;
+    const faulting: FileSystemPort = {
+      ...base,
+      async openExclusive(path, mode) {
+        const handle = await base.openExclusive(path, mode);
+        return {
+          async write(buffer) {
+            if (failWrites) throw codedError("ENOSPC");
+            return await handle.write(buffer);
+          },
+          close: () => handle.close(),
+          sync: () => handle.sync(),
+        };
+      },
+    };
+    const sink = new JsonlSink({ directory, processId: "health", fs: faulting });
+    expect(sink.disabled).toBe(false);
+    expect(sink.failureCount).toBe(0);
+
+    sink.push(makeEvent(1, 0, "health"));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(sink.disabled).toBe(false);
+    expect(sink.stats.written).toBe(1);
+
+    failWrites = true;
+    sink.push(makeEvent(2, 0, "health"));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    // A failed write disables the sink for the rest of the process.
+    expect(sink.disabled).toBe(true);
+    expect(sink.failureCount).toBeGreaterThan(0);
+    await sink.close(500);
+  });
+
+  it("counts oversized events as rejected so they cannot be assumed persisted", async () => {
+    const directory = await scratchDirectory();
+    const sink = new JsonlSink({
+      directory,
+      processId: "oversize",
+      // A bare event is ~206 bytes; padded with a 500-char id it is ~721.
+      maxEventBytes: 256,
+    });
+    sink.push(makeEvent(1, 0, "oversize"));
+    sink.push(makeEvent(2, 500, "oversize"));
+    await sink.close(2_000);
+    expect(sink.stats.droppedSize).toBe(1);
+    expect(sink.stats.written).toBe(1);
+  });
+});
+
 function segmentFiles(names: readonly string[]): string[] {
   return names.filter((name) => name.endsWith(".jsonl")).sort();
 }

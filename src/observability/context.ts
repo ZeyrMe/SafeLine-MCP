@@ -108,6 +108,7 @@ export function startSession(
   fields: {
     readonly toolMode: "codemode" | "conventional";
     readonly protocolRevision?: string;
+    readonly processStartEventId?: string;
   },
 ): SessionScope {
   const sessionId = recorder.newId();
@@ -115,6 +116,7 @@ export function startSession(
     eventName: "session.negotiated",
     sessionId,
     toolMode: fields.toolMode,
+    ...(fields.processStartEventId === undefined ? {} : { parentId: fields.processStartEventId }),
     ...(fields.protocolRevision === undefined ? {} : { protocolRevision: fields.protocolRevision }),
   });
   return { recorder, sessionId, sessionEventId, toolMode: fields.toolMode };
@@ -325,8 +327,8 @@ export function endDiscovery(
 export function recordProcessStart(
   recorder: EventRecorder,
   fields: Omit<Extract<RuntimeEventInput, { eventName: "process.start" }>, "eventName">,
-): void {
-  recorder.record({ eventName: "process.start", ...fields } satisfies RuntimeEventInput);
+): string | undefined {
+  return recorder.record({ eventName: "process.start", ...fields } satisfies RuntimeEventInput);
 }
 
 export function recordProcessEnd(

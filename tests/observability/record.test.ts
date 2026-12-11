@@ -36,7 +36,7 @@ function callStart(): RuntimeEventInput {
 }
 
 function processEnd(): RuntimeEventInput {
-  return { eventName: "process.end", reason: "eof", flushed: true, flushTimedOut: false };
+  return { eventName: "process.end", reason: "eof", sinkState: "memory" };
 }
 
 describe("EventRecorder", () => {

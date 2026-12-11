@@ -28,7 +28,7 @@ const PAYLOADS: Readonly<Record<EventName, Readonly<Record<string, unknown>>>> =
     instanceCount: 2,
     sdkVersion: "2.5.0",
   },
-  "process.end": { reason: "eof", flushed: true, flushTimedOut: false },
+  "process.end": { reason: "eof", sinkState: "memory" },
   "session.negotiated": { protocolRevision: "2026-06-18", toolMode: "conventional" },
   "discovery.start": { instanceId: "inst01" },
   "discovery.end": {
@@ -133,17 +133,16 @@ describe("validateRuntimeEvent", () => {
       eventName: "process.end",
       reason: "eof",
       exitCode: 0,
-      flushed: true,
-      flushTimedOut: false,
+      sinkState: "memory",
     });
     for (const reason of ["eof", "signal", "close", "error", "complete"] as const) {
       expect(validateRuntimeEvent(full("process.end", { reason }))).not.toBeNull();
     }
     expect(validateRuntimeEvent(full("process.end", { exitCode: -255 }))).not.toBeNull();
     expect(validateRuntimeEvent(full("process.end", { exitCode: 255 }))).not.toBeNull();
-    expect(
-      validateRuntimeEvent(full("process.end", { flushed: false, flushTimedOut: true })),
-    ).not.toBeNull();
+    for (const sinkState of ["off", "memory", "file", "degraded"] as const) {
+      expect(validateRuntimeEvent(full("process.end", { sinkState }))).not.toBeNull();
+    }
   });
 
   it("rejects malformed process.end shutdown facts", () => {
@@ -156,15 +155,15 @@ describe("validateRuntimeEvent", () => {
       full("process.end", { exitCode: 1.5 }),
       full("process.end", { exitCode: Number.NaN }),
       full("process.end", { exitCode: "1" }),
-      full("process.end", { flushed: "true" }),
-      full("process.end", { flushed: 1 }),
-      full("process.end", { flushTimedOut: "false" }),
-      full("process.end", { flushTimedOut: null }),
+      full("process.end", { sinkState: "unknown" }),
+      full("process.end", { sinkState: "" }),
+      full("process.end", { sinkState: 1 }),
+      full("process.end", { sinkState: null }),
       full("process.end", { note: "extra" }),
     ];
     for (const event of cases) expect(validateRuntimeEvent(event)).toBeNull();
 
-    for (const field of ["reason", "flushed", "flushTimedOut"] as const) {
+    for (const field of ["reason", "sinkState"] as const) {
       const missing = { ...(full("process.end") as Record<string, unknown>) };
       delete missing[field];
       expect(validateRuntimeEvent(missing)).toBeNull();

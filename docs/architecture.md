@@ -89,11 +89,14 @@ route through it. The policy distinguishes two contexts that never convert into 
 
 Known-secret matching covers exact values plus bounded standard variants (Base64, base64url with
 and without padding, hex, JSON escaping, single/double URL encoding, and full percent encoding).
-Short values are only matched in keyed contexts. Structure traversal is descriptor-based (getters,
-`toJSON`, and proxies are never executed), clone-only, cycle-safe, and bounded by node, depth, text,
-and variant budgets. Exceeding a budget fails closed to a fixed marker; no path returns the raw
-object on failure. Business paths use a text budget aligned with the 4 MiB transport response cap so
-large legitimate responses are narrowed by the caller's output truncation instead of collapsing.
+Short values are only matched in keyed contexts. Structure traversal is descriptor-based (getters
+and `toJSON` are never executed), clone-only, cycle-safe, and bounded by node, depth, text, and
+variant budgets. Exceeding a budget fails closed to a fixed marker; no path returns the raw object
+on failure. Business paths use a text budget aligned with the 4 MiB transport response cap so large
+legitimate responses are narrowed by the caller's output truncation instead of collapsing. A
+`Proxy` cannot be detected without running its traps; sandbox results are JSON round-tripped before
+they reach the host and upstream bodies are `JSON.parse`d, so no proxy can legitimately reach these
+paths.
 
 `src/observability/` owns the SDK-independent event contract, recorder, bounded memory buffer, JSONL
 sink, and platform log-directory resolution. The recorder and buffers are process-owned; call,
@@ -107,7 +110,19 @@ means the host began an attempt (socket allocation is not proven); a `dispatched
 response bytes or a request `finish` event were observed and never proves upstream receipt or
 execution. One logical operation emits at most one terminal event, and one HTTP attempt emits at
 most one end event, including across GET retries, output failures, and protocol cancellation.
+`attemptNo` is assigned by the retry loop, so a retried GET records attempts `1` and `2` and the
+per-attempt records always agree with `operation.end.httpAttempts`. Every call that returns a
+result, including error results, records exactly one `output.end` whose byte count is the text
+actually delivered.
 Discovery traffic is counted only as `discovery.*`, never as an operation or attempt.
+`session.negotiated` is parented to the `process.start` event of the same process.
+
+`process.end` is the last event of a process, so it is recorded before the final drain and cannot
+report whether that drain succeeded. Its `sinkState` field therefore only states what was already
+true when it was recorded: `off` (optional retention disabled), `memory` (no persistence
+configured), `file` (the JSONL sink had lost nothing), or `degraded` (the sink had already dropped
+or failed to write events). The outcome of the final flush is reported on stderr, never claimed in
+the event.
 
 The default `--log=memory` keeps a bounded in-process buffer. `--log=file` adds a per-process JSONL
 sink with exclusive segment creation, private file modes, rotation, retention, and a best-effort

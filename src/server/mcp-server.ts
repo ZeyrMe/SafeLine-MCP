@@ -30,6 +30,8 @@ export interface CreateSafeLineMcpServerOptions {
   readonly maxConcurrentCalls?: number;
   readonly maxQueuedCalls?: number;
   readonly queueWaitTimeoutMs?: number;
+  /** Event id of this process's `process.start`, used as the session's causal parent. */
+  readonly processStartEventId?: string;
 }
 
 function buildServerInstructions(manager: InstanceManager): string {
@@ -100,6 +102,28 @@ function finishCall(
   });
 }
 
+/** An error result is a real delivered output: record it before ending the call. */
+function recordErrorOutput(
+  call: ObservedCall,
+  result: { readonly content: readonly { readonly text: string }[] },
+): void {
+  recordOutput(call.scope, {
+    truncated: false,
+    dropped: false,
+    outputBytes: Buffer.byteLength(result.content[0]?.text ?? "", "utf8"),
+    outputChars: result.content[0]?.text.length ?? 0,
+  });
+}
+
+function failCall(
+  call: ObservedCall,
+  outcome: "failure" | "cancelled",
+  result: { readonly content: readonly { readonly text: string }[] },
+): void {
+  recordErrorOutput(call, result);
+  finishCall(call, outcome, true);
+}
+
 export function createSafeLineMcpServer(
   manager: InstanceManager,
   options: CreateSafeLineMcpServerOptions = {},
@@ -114,6 +138,9 @@ export function createSafeLineMcpServer(
       ...(options.queueWaitTimeoutMs === undefined
         ? {}
         : { queueWaitTimeoutMs: options.queueWaitTimeoutMs }),
+      ...(options.processStartEventId === undefined
+        ? {}
+        : { processStartEventId: options.processStartEventId }),
     });
   }
 
@@ -129,7 +156,12 @@ export function createSafeLineMcpServer(
       logger: { warn: () => process.stderr.write("[safeline-mcp] SDK warning\n") },
     },
   );
-  const session = startSession(manager.recorder, { toolMode: "codemode" });
+  const session = startSession(manager.recorder, {
+    toolMode: "codemode",
+    ...(options.processStartEventId === undefined
+      ? {}
+      : { processStartEventId: options.processStartEventId }),
+  });
 
   const allReadonly = manager.instanceNames.every(
     (name) => manager.getPermission(name) === "readonly",
@@ -232,8 +264,9 @@ export function createSafeLineMcpServer(
           structuredContent: result.structuredContent,
         };
       } catch (error) {
-        finishCall(call, ctx.mcpReq.signal.aborted ? "cancelled" : "failure", true);
-        return buildToolErrorResult(args.instance, error, manager);
+        const result = buildToolErrorResult(args.instance, error, manager);
+        failCall(call, ctx.mcpReq.signal.aborted ? "cancelled" : "failure", result);
+        return result;
       }
     },
   );
@@ -282,8 +315,9 @@ export function createSafeLineMcpServer(
       try {
         resolvedInstance = manager.resolveInstanceName(args.instance);
       } catch (error) {
-        finishCall(call, "failure", true);
-        return buildToolErrorResult(args.instance, error, manager);
+        const result = buildToolErrorResult(args.instance, error, manager);
+        failCall(call, "failure", result);
+        return result;
       }
 
       try {
@@ -317,8 +351,9 @@ export function createSafeLineMcpServer(
           structuredContent: result.structuredContent,
         };
       } catch (error) {
-        finishCall(call, ctx.mcpReq.signal.aborted ? "cancelled" : "failure", true);
-        return buildToolErrorResult(resolvedInstance, error, manager);
+        const result = buildToolErrorResult(resolvedInstance, error, manager);
+        failCall(call, ctx.mcpReq.signal.aborted ? "cancelled" : "failure", result);
+        return result;
       }
     },
   );

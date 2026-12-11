@@ -303,6 +303,7 @@ class SafeLineClientImplementation implements SafeLineClient {
       if (this.#closed) {
         throw closedClientError(this.#config, input.method, input.path);
       }
+      const attemptNo = attempts + 1;
       try {
         return await this.#requestOnce(
           requestPath,
@@ -314,6 +315,7 @@ class SafeLineClientImplementation implements SafeLineClient {
             },
           },
           combinedSignal,
+          attemptNo,
         );
       } catch (error: unknown) {
         const shouldRetry =
@@ -343,6 +345,7 @@ class SafeLineClientImplementation implements SafeLineClient {
     requestPath: string,
     input: Parameters<SafeLineClient["request"]>[0],
     requestSignal: AbortSignal,
+    attemptNo: number,
   ): Promise<InternalResponse> {
     const controller = new AbortController();
     let timedOut = false;
@@ -369,6 +372,7 @@ class SafeLineClientImplementation implements SafeLineClient {
         controller.signal,
         () => timedOut,
         () => this.#closed,
+        attemptNo,
       );
     } finally {
       clearTimeout(timeout);
@@ -382,6 +386,7 @@ class SafeLineClientImplementation implements SafeLineClient {
     signal: AbortSignal,
     didTimeout: () => boolean,
     isClosed: () => boolean,
+    attemptNo: number,
   ): Promise<InternalResponse> {
     let serialized: ReturnType<typeof serializeBody>;
     try {
@@ -440,15 +445,15 @@ class SafeLineClientImplementation implements SafeLineClient {
       const countAttempt = (): void => {
         if (attemptCounted) return;
         attemptCounted = true;
-        input.observation?.onAttemptStart?.(1);
-        input.onAttempt?.(1);
+        input.observation?.onAttemptStart?.(attemptNo);
+        input.onAttempt?.(attemptNo);
       };
 
       const observeEnd = (dispatch: DispatchState, errorKind?: string): void => {
         if (observedEnd) return;
         observedEnd = true;
         input.observation?.onAttemptEnd?.({
-          attemptNo: 1,
+          attemptNo,
           dispatch,
           ...(observedStatus === undefined ? {} : { status: observedStatus }),
           ...(dispatch === "not-dispatched" ? {} : { responseBytes: observedRawBytes }),

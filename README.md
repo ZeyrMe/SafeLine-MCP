@@ -316,7 +316,11 @@ output, stack traces, instance addresses, and credentials are never recorded. Ev
 correlated with explicit host-generated IDs and per-process sequence numbers; sequence gaps
 show dropped events. `dispatch: "dispatched"` means response bytes or a request `finish` event
 were observed and never proves upstream receipt or execution. Local `write` success never means
-the client or model read a result.
+the client or model read a result. Each tool call that returns a result, including an
+error result, records exactly one `output.end`; the attempts of a retried GET are
+numbered `1`, `2`, and so on. The final `process.end` event reports the persistence
+state observed at shutdown (`off`, `memory`, `file`, or `degraded`); whether the last
+flush succeeded is printed to `stderr`, because the event is written before that flush.
 
 Redaction is applied before model-visible data crosses a trust boundary (QuickJS host bridge,
 tool results, protocol errors) and again defensively at each output boundary. It masks known

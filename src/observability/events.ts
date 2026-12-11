@@ -9,6 +9,23 @@ export type ToolMode = "codemode" | "conventional";
 export type CallOutcome = "success" | "failure" | "cancelled";
 export type OperationOutcome = "success" | "failure" | "unknown";
 export type ProcessEndReason = "eof" | "signal" | "close" | "error" | "complete";
+/**
+ * State of the optional persistence layer when this process ended.
+ *
+ * `process.end` is recorded before the final drain, because it has to be part of
+ * that drain. It therefore cannot report whether the drain succeeded: that
+ * outcome is reported on stderr. `sinkState` only states what was already true
+ * when the event was recorded.
+ */
+export type SinkState =
+  /** Optional retention was disabled (`--log=off`). */
+  | "off"
+  /** No persistence was configured; events were only kept in memory. */
+  | "memory"
+  /** The JSONL sink had accepted every event handed to it so far. */
+  | "file"
+  /** The JSONL sink had already dropped or lost events. */
+  | "degraded";
 
 export const EVENT_NAMES = [
   "process.start",
@@ -66,8 +83,7 @@ export interface ProcessEndEvent extends EventEnvelope {
   readonly eventName: "process.end";
   readonly reason: ProcessEndReason;
   readonly exitCode?: number;
-  readonly flushed: boolean;
-  readonly flushTimedOut: boolean;
+  readonly sinkState: SinkState;
 }
 
 export interface SessionNegotiatedEvent extends EventEnvelope {
@@ -262,6 +278,7 @@ const PROCESS_END_REASON_SET: ReadonlySet<string> = new Set<string>([
   "error",
   "complete",
 ]);
+const SINK_STATE_SET: ReadonlySet<string> = new Set<string>(["off", "memory", "file", "degraded"]);
 const SOURCE_SET: ReadonlySet<string> = new Set<string>([
   "local",
   "instance",
@@ -381,6 +398,7 @@ const isDispatch = isEnumOf(DISPATCH_SET);
 const isDiagnostic = isEnumOf(DIAGNOSTIC_SET);
 const isGap = isEnumOf(GAP_SET);
 const isProcessEndReason = isEnumOf(PROCESS_END_REASON_SET);
+const isSinkState = isEnumOf(SINK_STATE_SET);
 const isSource = isEnumOf(SOURCE_SET);
 const isStage = isEnumOf(STAGE_SET);
 
@@ -417,8 +435,7 @@ const EVENT_SHAPES: Readonly<Record<EventName, EventShape>> = {
   "process.end": {
     required: {
       reason: isProcessEndReason,
-      flushed: isBoolean,
-      flushTimedOut: isBoolean,
+      sinkState: isSinkState,
     },
     optional: { exitCode: (value) => isIntegerInRange(value, -255, 255) },
   },
