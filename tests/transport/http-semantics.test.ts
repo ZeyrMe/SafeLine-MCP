@@ -1,5 +1,6 @@
 import http from "node:http";
-import { describe, expect, it } from "vitest";
+import { Socket } from "node:net";
+import { describe, expect, it, vi } from "vitest";
 import { createSafeLineClient, SafeLineHttpError } from "../../src/transport/http-client.js";
 import type { InstanceConfig } from "../../src/types/contracts.js";
 
@@ -314,15 +315,21 @@ describe("HTTP response/error semantics", () => {
     }
   });
 
-  it("reports not-dispatched on connection refusal and retains success statuses", async () => {
-    const closed = await startHttpServer((_req, res) => {
-      res.writeHead(200);
-      res.end();
-    });
-    const refusedPort = closed.port;
-    await closed.close();
-
-    const refusedClient = createSafeLineClient(makeConfig(refusedPort));
+  it("reports not-dispatched on connection refusal across retries", async () => {
+    // A released ephemeral port can be reused by another parallel test before
+    // the retry. Fail at the Agent boundary so both attempts observe refusal.
+    const connect = vi
+      .spyOn(http.Agent.prototype, "createConnection")
+      .mockImplementation((_options, callback) => {
+        queueMicrotask(() => {
+          callback?.(
+            Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
+            new Socket().destroy(),
+          );
+        });
+        return undefined;
+      });
+    const refusedClient = createSafeLineClient(makeConfig(80));
     try {
       let observedAttempts = 0;
       const refused = await captureError(
@@ -338,16 +345,21 @@ describe("HTTP response/error semantics", () => {
       expect(refused.code).toBe("CONNECTION");
       expect(refused.retryable).toBe(true);
       expect(refused.detail).toMatchObject({
+        stage: "dispatch",
         dispatch: "not-dispatched",
         outcome: "failure",
         retry: { later: true, replay: "safe" },
         attempts: 2,
       });
       expect(observedAttempts).toBe(2);
+      expect(connect).toHaveBeenCalledTimes(2);
     } finally {
+      connect.mockRestore();
       await refusedClient.close();
     }
+  });
 
+  it("retains success statuses", async () => {
     const srv = await startHttpServer((req, res) => {
       if (req.url === "/created") {
         res.writeHead(201, { "content-type": "application/json" });
