@@ -70,6 +70,7 @@ const PAYLOADS: Readonly<Record<EventName, Readonly<Record<string, unknown>>>> =
     errorKind: "socket_error",
   },
   "output.end": { truncated: true, dropped: false, outputBytes: 900, outputChars: 880 },
+  "resource.activity": { action: "read", outcome: "success", bytes: 1024, count: 1, kind: "json" },
   "host.diagnostic": { diagnostic: "sdk.warning", level: "warn" },
   "sink.gap": { gap: "queue", dropped: 3 },
 };
@@ -125,6 +126,24 @@ describe("validateRuntimeEvent", () => {
     expect(
       validateRuntimeEvent(full("sink.gap", { payload: { gap: "queue", dropped: 1 } })),
     ).toBeNull();
+  });
+
+  it("keeps resource facts closed and excludes content and capability identifiers", () => {
+    for (const key of ["uri", "resourceId", "path", "data", "payload", "hash", "reason"]) {
+      expect(validateRuntimeEvent(full("resource.activity", { [key]: "untrusted" }))).toBeNull();
+    }
+    for (const invalid of [
+      { action: "fetch" },
+      { outcome: "replayed" },
+      { kind: "image" },
+      { bytes: -1 },
+      { count: Number.NaN },
+      { bytes: Number.MAX_SAFE_INTEGER + 1 },
+    ]) {
+      expect(validateRuntimeEvent(full("resource.activity", invalid))).toBeNull();
+    }
+    expect(validateRuntimeEvent(full("call.start", { tool: "artifacts_read" }))).not.toBeNull();
+    expect(validateRuntimeEvent(full("call.start", { tool: "resources_read" }))).not.toBeNull();
   });
 
   it("validates process.end shutdown facts", () => {

@@ -70,7 +70,59 @@ arguments are not written. The public wire transport sanitizes JSON-RPC error me
 the existing redaction core while preserving their RPC codes. This covers errors produced by
 both the serving entry and SDK Server; it leaves negotiation, validation and normal results to
 the SDK and the existing business pipeline. No protocol middleware is installed.
-There are no extensions, approval callbacks, resources, exporters or event storage registered here.
+Resources use the shared service described below. Approval extensions and telemetry exporters remain disabled.
+
+### Output Resources (#13)
+
+`InstanceManager.resourceStore` owns the process-wide in-memory quota. Each SDK factory invocation
+creates its own `ResourceSession`; closing a disposable discovery probe releases only that session.
+Every admission and read rechecks the stored instance against the open manager and its loaded
+index. Instance configuration is immutable for a manager; changing credentials or permissions
+requires a restart, which invalidates all resources. Code Mode binds requests and reads to the
+selected instance, so an execution cannot borrow another instance's resource scope.
+
+The processing order is authorized response → business redaction → guest projection (Code Mode)
+→ bounded normalization and media checks → reservation and output selection → final serialization
+and atomic commit. Guest `safeline.request()` still receives original business types. Only the final
+projection may be offloaded, and rejected/unsafe decoded bytes never enter the store. Text decoding
+uses the existing redactor on the complete content; PNG requires a bounded structural subset and
+checks complete compressed and reconstructed pixel representations. No image renderer or external
+fetcher is installed. Unknown hidden/encrypted secrets remain outside the policy's guarantees.
+
+The store charges payload plus a fixed metadata allowance, including pending reservations, against
+4 MiB per entry, 16 MiB per session, 32 MiB / 256 entries per process. Unpublished reservations
+expire after 60 seconds; committed content expires within 15 minutes. Lazy sweeping creates no
+per-entry timers. Capacity pressure refuses new entries rather than evicting live published
+references. Admission copies bytes; synchronous read snapshots return independent Base64 strings.
+No external mutable view is retained or exposed. Accounting is a logical bound, not a claim about
+V8 RSS or the process peak: normalized trees, decode buffers, encoding temporaries and in-flight
+protocol frames also use bounded working memory.
+
+`resources` is an envelope side table with exact RFC 6901 source paths. It never overwrites an
+upstream field. Only references whose complete marker/path survives the body selection are
+committed; metadata has an independent bounded allowance and cannot be silently clipped. Large
+text/JSON snapshots are considered only when a preview needs clipping. Normalization loss remains
+explicit and cannot be undone by a snapshot. Recovery means the stored safe representation, not
+original HTTP bytes, secrets or script-discarded values.
+
+`artifact.read` in execute, conventional `artifacts_read`, and native `resources/read` share one
+service. Cursors count stored bytes and advance by exactly the decoded bytes delivered. Chunks are
+at most 1,024 bytes and independently Base64 encoded, so splitting a Unicode code point is lossless.
+Reassembly precedes UTF-8 decoding/JSON parsing. Zero-length reads are accepted only at EOF;
+non-finite, unsafe, negative or out-of-range offsets/lengths fail explicitly. Reads do not offload
+themselves, dispatch HTTP, or change API-operation counts. Code Mode retains its host-call,
+cancellation, wall-time and cumulative-byte budgets; conventional reads retain the call limiter.
+
+Native lists/templates deliberately enumerate no private dynamic content. Standard reads return
+whole resources only up to the chunk bound and otherwise require the compatible reader; standard
+request parameters are unchanged. Capability/SDK wire tests do not establish real assistant UI,
+link following or rendering support. Dynamic resource identity is a random opaque URI checked by
+a single strict grammar, independent of URL normalization or filesystem paths. Unknown, expired,
+closed and unauthorized references share the same public unavailable result.
+
+The additive `resource.activity` event carries only closed action/outcome/kind enums and byte/count
+facts with the existing session/call parent. It never includes content, URI, id, source path or
+hash, and it is not an HTTP attempt or business operation. Logging failure cannot affect a read.
 
 ### Shared Redaction and Local Diagnostics (#9 / #12)
 

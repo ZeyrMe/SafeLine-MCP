@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import type { ResourceFact } from "../resources/contracts.js";
 import type { HttpMethod } from "../types/contracts.js";
 import type {
   CallOutcome,
@@ -55,7 +56,8 @@ export interface SessionScope {
 }
 
 const MAX_TOOL_NAME_CHARS = 120;
-const TOOL_NAME_PATTERN = /^(?:instances|search|execute|safeline_[a-z0-9_]{1,54}_[a-f0-9]{12,64})$/;
+const TOOL_NAME_PATTERN =
+  /^(?:instances|search|execute|artifacts_read|resources_read|safeline_[a-z0-9_]{1,54}_[a-f0-9]{12,64})$/;
 const ERROR_KIND_PATTERN = /^[a-z0-9][a-z0-9_]{0,63}$/;
 const FALLBACK_ERROR_KIND = "unclassified";
 const TERMINATION_FALLBACK_KIND = "unclassified";
@@ -298,6 +300,21 @@ export function recordOutput(
     ...(scope.callStartEventId === undefined ? {} : { parentId: scope.callStartEventId }),
     ...fields,
   } satisfies RuntimeEventInput);
+}
+
+/** Closed facts only: resource identities and contents never enter diagnostics. */
+export function recordResource(scope: CallScope, fact: ResourceFact): void {
+  scope.recorder.record({
+    eventName: "resource.activity",
+    callId: scope.callId,
+    ...(scope.sessionId === undefined ? {} : { sessionId: scope.sessionId }),
+    ...(scope.callStartEventId === undefined ? {} : { parentId: scope.callStartEventId }),
+    action: fact.action,
+    outcome: fact.outcome,
+    bytes: fact.bytes,
+    count: fact.count,
+    ...(fact.kind === undefined ? {} : { kind: fact.kind }),
+  });
 }
 
 export function startDiscovery(

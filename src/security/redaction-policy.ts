@@ -155,6 +155,13 @@ const DEFAULT_SENSITIVE_FIELDS: readonly string[] = [
   "jwt",
 ];
 
+const DEFAULT_SENSITIVE_FIELD_SET = buildSensitiveFieldSet(undefined);
+
+/** Shared field policy for descriptor-based output normalization. */
+export function isSensitiveFieldName(key: string): boolean {
+  return isSensitiveKey(key, DEFAULT_SENSITIVE_FIELD_SET);
+}
+
 export function redactText(
   text: string,
   context: RedactionContext,
@@ -217,7 +224,10 @@ export function redactValueDetailed(
   if (prepared === null) {
     return { value: budgetFailure(state, "variant budget exceeded"), truncated: true };
   }
-  const sensitiveFields = buildSensitiveFieldSet(options.sensitiveFields);
+  const sensitiveFields =
+    options.sensitiveFields === undefined
+      ? DEFAULT_SENSITIVE_FIELD_SET
+      : buildSensitiveFieldSet(options.sensitiveFields);
   const result = redactValueInternal(
     value,
     context,

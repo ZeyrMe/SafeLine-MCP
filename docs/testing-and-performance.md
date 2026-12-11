@@ -189,3 +189,31 @@ Measured on **macOS `darwin/arm64`** (`40` runs after `10` warmups for truncatio
 | Sites payload gzip wire bytes                                  |           `259,716 B` |           `2,742 B` | **98.94% reduction** |
 | Readonly `catalog()` vs full `schema()` (`approx_chars_div_4`) |       `34,564` tokens |      `3,654` tokens | **89.43% reduction** |
 | Full `catalog()` vs full `schema()` (`approx_chars_div_4`)     |       `86,043` tokens |      `7,318` tokens | **91.50% reduction** |
+
+### Output Resource Verification
+
+`tests/resources-store.test.ts`, `tests/resources-detect.test.ts`,
+`tests/output-resources.test.ts`, and `tests/e2e/output-resources.test.ts` cover the shared
+store, decoded-data safety, atomic output selection and real STDIO readers. The protocol suite
+covers both tool modes with all four legacy revisions and modern `2026-07-28`. Native resource
+links are gated at `2025-06-18`; earlier clients retain the independent text/structured fallback.
+`resources/read` does not invent a range extension: whole reads above 1,024 bytes return an
+explicit fallback error. EOF, one-byte Base64 chunks, Unicode reassembly, unknown references,
+foreign sessions/instances, expiry, cancellation and probe disposal have targeted regressions.
+Code Mode batches whose final read projection cannot fit return a controlled error rather than
+partially formatted payload/cursor objects. One Code Mode-only batch test is deliberately skipped
+in conventional mode; both modes run the encoded-secret rejection case.
+
+The isolated performance gate also includes 2,000 colliding redacted keys, retaining the existing
+P95 and linear-scaling limits. Broader comparisons must use the same runtime, source baseline,
+fixtures and budgets; report media record retention together with output size and read accuracy.
+The checks do not claim model billing/token savings, real assistant link following, or upstream
+bandwidth reduction. Resource handling happens after the upstream response and guest projection.
+
+SDK 2.5.0 dependency acceptance still depends on the unchanged frozen-install supply-chain policy.
+Development evidence obtained from a separate source-identical copy with only a release-age
+policy difference is not formal CI or merge acceptance. Re-run frozen install and the full gates
+when the release-age policy permits the locked packages, followed by the existing Linux, macOS,
+Windows and minimum-Node CI matrix. No runtime dependencies or package version change is required
+for resources. Node 24's consumed-input `inflateSync({ info: true })` behavior is self-tested before
+PNG admission; the declared type of a newer option alone is not treated as runtime proof.

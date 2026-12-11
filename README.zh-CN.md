@@ -35,7 +35,7 @@ MCP 客户端（STDIO JSON-RPC）
 ## 核心特性
 
 - **默认 Code Mode**：仅暴露 `instances`、`search`、`execute`（`stdout` 严格保留给 JSON-RPC）。
-- **可选传统工具模式**：`--codemode=false` 按授权操作动态注册原生 JSON Schema 工具，多实例自动去重，并保留 `instances`。
+- **可选传统工具模式**：`--codemode=false` 按授权操作动态注册原生 JSON Schema 工具，多实例自动去重，并保留 `instances` 与固定读取工具 `artifacts_read`。
 - **默认只读**：所有实例默认 `--permission readonly`；变更类接口必须显式开启 `--permission full`。
 - **256 项逐条审查白名单**：`93` 个只读、`83` 个 `full` 写操作、`80` 个全模式拒绝（详见 [docs/api-audit.md](docs/api-audit.md)），任何模式下均禁止访问鉴权、Token、用户、TOTP、许可证、私钥证书、SSRF 及原始二进制下载端点。
 - **跨版本兼容**：`256` 是跨 SafeLine 版本的累计审计总数（`v9.4.7` 的 `236` 项 + `20` 项历史接口）。实例只暴露自身实时 Swagger 文档与白名单的交集，因此 `v9.4.7` 实例最多仍只暴露 `162` 项；不做版本检测、路径别名或 Method 转换。
@@ -260,6 +260,47 @@ npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443 --codemode=false
 - Cookie 参数、不支持位置的 Swagger 集合格式、不支持媒体类型的参数 content、以及无法安全表达的嵌套序列化都会确定性地本地拒绝，不会静默转成字符串。两种模式都拒绝未知 query/header 键，包括没有声明参数时的任意键。`null` 必须符合声明 Schema，并使用空查询值；空数组在验证后省略。
 
 兼容性说明：依赖任意未知 query 键、标量声明同时接受数组、`"001"`/`"1e3"`/`"0x10"` 数值转换，或对象/数组 `String(value)` 强制转换的旧调用，须改为声明要求的输入形状。现有成功响应包装与工具名称不变。此前第五个并发 API 调用会导致 `Promise.all()` 批次失败，现在改为排队；并发调用仍不构成事务或有序写入保证。
+
+---
+
+## 有界输出资源
+
+较大的授权结果可包含信封级 `resources` 表，与上游字段（包括同名 `artifacts` 字段）分离。
+只有宿主生成的表项才是资源引用。媒体值替换为 `[Resource]` 后，由 RFC 6901 `path` 指明位置；
+`/value` 快照可恢复裁剪预览背后的安全文本或 JSON。小结果保持原有结构。
+`truncate: false` 仍受 120,000 字符 / 262,144 字节硬上限约束。
+
+在同一连接、同一实例中按需读取：
+
+```js
+// Code Mode 保持三个 MCP 工具，通过 execute 内的接口读取。
+return await artifact.read({ uri: "<resources 中的 uri>", offset: 0, length: 1024 });
+```
+
+传统模式提供 `artifacts_read({ instance?, uri, offset?, length? })`。响应包含
+`encoding: "base64"`、`data`、`offset`、`nextOffset`、`total`、`eof`。每块独立解码后拼接字节，
+最后再按 UTF-8 解码或解析 JSON。游标计量保存的字节；即使块边界位于 Unicode 字符中间，也能精确重组。
+以实际返回的 `nextOffset` 前进；每次最多读取 1,024 字节，不会重新请求上游。
+Code Mode 读取消耗宿主调用及累计响应预算，不计为业务 API 请求。
+
+`truncated` 表示本地损失或不完整预览；`recovery: "complete"` 表示预览与资源合计可恢复完整安全表示，
+`partial`、`unavailable` 明确表示仍有损失。
+能恢复的是获准保存的归一化安全表示，不能恢复脱敏前秘密、不支持的对象或脚本已投影丢弃的字段。
+传输层已将响应转换成文本时，也不能据此恢复原始 HTTP 二进制字节。
+
+资源仅驻留内存，最长 15 分钟，并随连接、实例或进程关闭失效。单资源 4 MiB、每连接 16 MiB、
+进程 32 MiB / 256 项，元数据和预留也计入配额。容量不足拒绝新准入，不为新资源淘汰有效旧引用。
+有效期从预留时起算，默认提交至少剩余 14 分钟。没有持久化文件、远程资源服务或 URL 抓取。未知、过期、无权读取统一返回不可用；资源读取失败不会重放
+业务操作，是否重新查询由模型或用户显式决定。
+
+媒体识别仅依据完整值的编码和结构。支持的文本 data URL 经完整解码、脱敏后保存；HTML/XML/SVG
+作为惰性纯文本。PNG 支持保守子集：有界、非交错、检查 chunk/CRC/解压、不含附加元数据或尾随数据，
+并检查完整压缩内容及还原像素中的秘密。不支持或不安全媒体明确省略。签名不是渲染安全认证，也不能发现
+未知密文或隐写秘密；默认不发送原生 image 内容。
+
+原生 MCP Resources 复用同一存储和授权，不枚举动态私有资源。标准 `resources/read` 仅完整返回不超过
+1,024 字节的资源；较大资源明确引导使用分块读取工具，不扩展标准 range 参数。SDK/wire 兼容不代表
+真实助手会跟随引用或渲染媒体；Codex/PI/Zed 资源 UI 与模型主动读取尚未验证。
 
 ---
 

@@ -45,6 +45,12 @@ const performanceFixtures = [
       })),
     }),
   },
+  {
+    name: "2000-colliding-redacted-keys fixture",
+    count: 2_000,
+    make: (count) =>
+      Object.fromEntries(Array.from({ length: count }, (_, id) => [`token=ccttyj-${id}`, id])),
+  },
 ];
 
 for (const { name, count, make } of performanceFixtures) {

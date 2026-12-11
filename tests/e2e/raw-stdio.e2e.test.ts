@@ -303,7 +303,8 @@ describe("raw STDIO legacy protocol matrix", () => {
               if (mode === "codemode") {
                 expect(names).toEqual(["execute", "instances", "search"]);
               } else {
-                expect(names).toHaveLength(4);
+                expect(names).toHaveLength(5);
+                expect(names).toContain("artifacts_read");
                 expect(names).toContain("instances");
               }
               for (const tool of tools) {

@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeEvent } from "../../src/observability/events.js";
 import {
   createNodeFileSystemPort,
@@ -87,13 +87,13 @@ describe("JsonlSink persistence health", () => {
     expect(sink.failureCount).toBe(0);
 
     sink.push(makeEvent(1, 0, "health"));
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await vi.waitFor(() => expect(sink.stats.written).toBe(1));
     expect(sink.disabled).toBe(false);
     expect(sink.stats.written).toBe(1);
 
     failWrites = true;
     sink.push(makeEvent(2, 0, "health"));
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await vi.waitFor(() => expect(sink.disabled).toBe(true));
     // A failed write disables the sink for the rest of the process.
     expect(sink.disabled).toBe(true);
     expect(sink.failureCount).toBeGreaterThan(0);

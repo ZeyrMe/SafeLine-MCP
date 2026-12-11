@@ -38,7 +38,7 @@ MCP Client (STDIO JSON-RPC)
 ## Key Capabilities
 
 - **Code Mode by Default**: `instances`, `search`, and `execute` over STDIO (`stdout` strictly JSON-RPC).
-- **Optional Conventional Tools**: `--codemode=false` registers one native JSON Schema tool per authorized operation, deduplicated across instances, while keeping `instances` available.
+- **Optional Conventional Tools**: `--codemode=false` registers one native JSON Schema tool per authorized operation, deduplicated across instances, while keeping `instances` and the fixed `artifacts_read` reader available.
 - **Read-Only by Default**: Every instance defaults to `readonly`; mutating operations require explicit `--permission full`.
 - **256-Operation Audited Whitelist**: `93 readonly`, `83 full`, `80 denied` ([docs/api-audit.md](docs/api-audit.md)). Auth, tokens, users, TOTP, licenses, private-key certificates, SSRF, and raw binary downloads are blocked in all modes.
 - **Cross-Version Compatibility**: `256` is the cumulative audit total across SafeLine versions (`236` from `v9.4.7` plus `20` historical operations). An instance only exposes the intersection of its own live Swagger document and the whitelist, so a `v9.4.7` instance still exposes at most `162` operations. No version detection, path aliases, or method translation is involved.
@@ -263,6 +263,57 @@ Shared schemas can accept arguments that only some instances support, so a call 
 - Cookie parameters, unsupported Swagger collection locations, parameter content with unsupported media types, and unsafe or ambiguous nested serializations are rejected with a deterministic local error rather than silently stringified. Unknown query/header keys, including keys on operations with no declarations, are rejected in both modes. `null` must satisfy the declared schema and uses an empty query value; empty arrays are omitted after validation.
 
 Compatibility note: callers that previously relied on arbitrary unknown query keys, scalar-or-array coercion for a scalar declaration, `"001"`/`"1e3"`/`"0x10"` numeric conversion, or `String(value)` object/array coercion must supply the declared shape instead. Existing successful response wrapping and tool names are unchanged. A `Promise.all()` batch that previously failed on its fifth concurrent API call now queues it; concurrent calls are still not a transaction or ordered-write guarantee.
+
+---
+
+## Bounded Output Resources
+
+Large permitted results can include an envelope `resources` table. It is separate from upstream
+fields (including a field named `artifacts`). Only entries in this host-generated table are resource
+references. A media value replaced with `[Resource]` is located by its RFC 6901 `path`; a snapshot
+at `/value` lets you recover the safe text or JSON behind a truncated preview. Small results keep
+the existing shape. `truncate: false` still has the 120,000-character / 262,144-byte hard ceiling.
+
+Use the compatible reader in the same connection and instance:
+
+```js
+// Code Mode: no additional MCP tool is required.
+return await artifact.read({ uri: "<uri from resources>", offset: 0, length: 1024 });
+```
+
+Conventional mode provides `artifacts_read({ instance?, uri, offset?, length? })`. Each response
+has `encoding: "base64"`, `data`, `offset`, `nextOffset`, `total`, and `eof`. Decode each block
+independently and concatenate the bytes; decode UTF-8 or parse JSON only after reassembly. Offsets
+count stored bytes, including when a block divides a Unicode character. Advance using the delivered
+`nextOffset`. Reads are capped at 1,024 bytes and never repeat the upstream request. In Code Mode,
+reads consume host-call and cumulative response budgets, rather than API-request counts.
+
+`truncated` records local loss or a partial preview. `recovery: "complete"` means the complete safe
+representation is available across the returned preview and resources; `partial` and `unavailable`
+explicitly mark remaining loss. Recovery returns the permitted normalized representation;
+it cannot restore redacted secrets, unsupported values, or fields already discarded by the script.
+The original HTTP binary bytes are unavailable when transport already decoded a response as text.
+
+Resources stay in memory for at most 15 minutes and expire on connection/instance/process closure.
+The store refuses new admissions when full: 4 MiB per resource, 16 MiB per connection, 32 MiB and
+256 entries per process, with metadata and reservations charged. No files, remote resource server,
+URL fetching, or live-entry capacity eviction are used. Resource expiry is anchored at reservation; a default commit has at least 14 minutes left.
+Unknown, expired, and unauthorized references
+all return the same unavailable result. Retry a query only when you explicitly choose to; a failed
+resource read never replays an API operation.
+
+Media recognition uses complete values and objective encoding/structure checks. Supported text data
+URLs are decoded and redacted as whole content; HTML/XML/SVG remain inert plain text. PNG support
+is deliberately narrow: bounded non-interlaced images, checked chunks/CRC and decompression, no
+ancillary/trailing data, and complete compressed/pixel secret checks. Unsupported or unsafe media
+is explicitly omitted. Signatures do not certify rendering safety, and unknown encrypted or hidden
+secrets are outside detection coverage. Native image content is not emitted.
+
+MCP Resources uses the same store and authorization. Private dynamic resources are not listed.
+Native `resources/read` serves only a complete resource of at most 1,024 bytes; larger values return
+an explicit instruction to use the chunk reader. There is no custom range parameter on the standard
+method. SDK/wire compatibility does not prove that an assistant follows links or renders media;
+real Codex/PI/Zed resource UI and model-driven retrieval have not been verified.
 
 ---
 

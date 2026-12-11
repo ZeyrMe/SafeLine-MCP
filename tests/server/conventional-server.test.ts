@@ -286,7 +286,8 @@ describe("conventional MCP server", () => {
     try {
       const list = await ctx.client.listTools();
       expect(list.tools.map((tool) => tool.name)).toContain("instances");
-      expect(list.tools).toHaveLength(4);
+      expect(list.tools).toHaveLength(5);
+      expect(list.tools.map((tool) => tool.name)).toContain("artifacts_read");
       expect(list.tools.some((tool) => tool.description?.includes("POST /api/open/site"))).toBe(
         false,
       );
@@ -464,7 +465,8 @@ describe("conventional MCP server", () => {
     ]);
     try {
       const list = await ctx.client.listTools();
-      expect(list.tools).toHaveLength(5);
+      expect(list.tools).toHaveLength(6);
+      expect(list.tools.map((tool) => tool.name)).toContain("artifacts_read");
       const postName = await ctx.operationName("POST /api/open/site");
       const postTool = list.tools.find((tool) => tool.name === postName);
       expect(postTool?.inputSchema.required).toContain("instance");
@@ -749,7 +751,8 @@ describe("conventional MCP server", () => {
     );
     try {
       const list = await ctx.client.listTools();
-      expect(list.tools).toHaveLength(4);
+      expect(list.tools).toHaveLength(5);
+      expect(list.tools.map((tool) => tool.name)).toContain("artifacts_read");
       for (const tool of list.tools.slice(1)) {
         expect(tool.description).not.toContain("broken");
         expect(tool.description).not.toContain("Unavailable on: broken");
