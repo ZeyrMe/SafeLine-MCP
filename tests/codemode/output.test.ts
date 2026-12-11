@@ -462,7 +462,7 @@ describe("generic structured output budgets", () => {
     expect(truncationInfoOf(result.structuredContent).originalChars).toBeGreaterThan(value.length);
   });
 
-  it("normalizes bigint, toJSON, circular references, shared values, unsupported values, and excessive depth", () => {
+  it("normalizes circular references, shared values, unsupported values, and excessive depth", () => {
     let calls = 0;
     const shared = { count: 1n };
     const cycle: Record<string, unknown> = { id: 1 };
@@ -482,8 +482,8 @@ describe("generic structured output budgets", () => {
       nothing: undefined,
       fn: () => 1,
       bad: [undefined, Number.NaN, Number.POSITIVE_INFINITY],
-      date: new Date("2026-01-01T00:00:00Z"),
       custom: {
+        kept: 7,
         toJSON: () => {
           calls += 1;
           return { bigint: 3n };
@@ -496,11 +496,13 @@ describe("generic structured output budgets", () => {
       again: { count: "1" },
       cycle: { id: 1, self: "[Circular]" },
       bad: [null, null, null],
-      date: "2026-01-01T00:00:00.000Z",
-      custom: { bigint: "3" },
     });
     expect(result.text).toContain("[MaxDepth]");
-    expect(calls).toBe(1);
+    // `toJSON` is model-supplied logic and is never run by the host formatter.
+    expect(calls).toBe(0);
+    expect((result.structuredContent["value"] as Record<string, unknown>)["custom"]).toEqual({
+      kept: 7,
+    });
     expect(
       (result.structuredContent["value"] as Record<string, unknown>)["nothing"],
     ).toBeUndefined();
@@ -534,14 +536,14 @@ describe("generic structured output budgets", () => {
     expect(objectCut?.omittedKeys?.length).toBeLessThanOrEqual(20);
   });
 
-  it("redacts pattern secrets and values returned by toJSON before sizing or recording cuts", () => {
+  it("redacts pattern secrets in a large value before sizing or recording cuts", () => {
     const secret = "fixture-explicit-secret";
     const result = formatValue(
       {
-        toJSON: () => ({
+        content: {
           [secret]: "x".repeat(70_000),
           content: `Bearer abcdef123 token=abcdef456 api_key=abcdef789 ${secret}`,
-        }),
+        },
       },
       { secrets: [secret] },
     );
@@ -549,6 +551,41 @@ describe("generic structured output budgets", () => {
     for (const sensitive of [secret, "abcdef123", "abcdef456", "abcdef789"])
       expect(result.text).not.toContain(sensitive);
     expect(result.text).toContain("[REDACTED]");
+  });
+
+  it("never runs accessors or toJSON while sizing a value", () => {
+    let ran = 0;
+    const secret = "fixture-accessor-secret";
+    const withAccessor: Record<string, unknown> = {};
+    Object.defineProperty(withAccessor, "leak", {
+      enumerable: true,
+      get() {
+        ran += 1;
+        return secret;
+      },
+    });
+    const withToJSON = {
+      toJSON() {
+        ran += 1;
+        return { via: secret };
+      },
+    };
+    class Branded {
+      public value = secret;
+    }
+    const result = formatValue(
+      { withAccessor, withToJSON, branded: new Branded(), kept: { plain: 1 } },
+      { secrets: [secret] },
+    );
+    expectBudget(result);
+    expect(ran).toBe(0);
+    expect(result.text).not.toContain(secret);
+    const value = result.structuredContent["value"] as Record<string, unknown>;
+    expect(value["withAccessor"]).toEqual({ leak: "[REDACTED]" });
+    // The method is dropped like any other function value; sibling data survives.
+    expect(value["withToJSON"]).toEqual({});
+    expect(value["branded"]).toBe("[REDACTED]");
+    expect(value["kept"]).toEqual({ plain: 1 });
   });
 
   it("reserves envelope, error, log, and diagnostic space when they crowd out the value", () => {

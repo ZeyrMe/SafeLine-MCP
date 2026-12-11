@@ -1,6 +1,10 @@
 import type { ApiExecutionFailure } from "../execution/results.js";
 import type { ExecutionSummary, ExecutionTermination } from "./runtime.js";
-import { redactTextDetailed, type SecretRef } from "../security/redaction-policy.js";
+import {
+  REDACTED_MARKER,
+  redactTextDetailed,
+  type SecretRef,
+} from "../security/redaction-policy.js";
 import type { TruncationCut, TruncationInfo } from "../types/contracts.js";
 
 export const DEFAULT_OUTPUT_MAX_CHARS = 24_000;
@@ -110,7 +114,7 @@ export function formatAndTruncateOutput(input: FormatAndTruncateOutputInput): Fo
   if (logs.truncated) envelope["logsTruncated"] = true;
 
   // Normalize exactly once. All later allocations share immutable, already-sized subtrees.
-  const root = normalize(envelope, "", new WeakSet(), 0, input.secrets);
+  const root = normalize(envelope, new WeakSet(), 0, input.secrets);
   if (root?.kind !== "object") throw new Error("Output envelope must be an object");
   const maxChars = input.truncate === false ? HARD_OUTPUT_MAX_CHARS : DEFAULT_OUTPUT_MAX_CHARS;
   const maxBytes = input.truncate === false ? HARD_OUTPUT_MAX_BYTES : DEFAULT_OUTPUT_MAX_BYTES;
@@ -164,18 +168,14 @@ function safeString(value: string, secrets: readonly string[] | undefined): stri
 
 function normalize(
   raw: unknown,
-  key: string,
   ancestors: WeakSet<object>,
   depth: number,
   secrets: readonly string[] | undefined,
 ): SizeNode | undefined {
-  let value = raw;
-  if (typeof value === "object" && value !== null && "toJSON" in value) {
-    const toJSON: unknown = value.toJSON;
-    if (typeof toJSON === "function") value = toJSON.call(value, key);
-  }
-  if (typeof value === "bigint") value = value.toString();
+  const value = raw;
   if (typeof value === "string") return stringNode(safeString(value, secrets));
+  // A bigint is a primitive: converting it runs no model-supplied logic.
+  if (typeof value === "bigint") return stringNode(value.toString());
   if (value === null || typeof value === "boolean" || typeof value === "number") {
     const scalar = typeof value === "number" && !Number.isFinite(value) ? null : value;
     const chars = String(scalar).length;
@@ -184,28 +184,64 @@ function normalize(
   if (typeof value !== "object") return undefined;
   if (ancestors.has(value)) return stringNode("[Circular]");
   if (depth >= MAX_DEPTH) return stringNode("[MaxDepth]");
-  ancestors.add(value);
-  let node: SizeNode;
-  if (Array.isArray(value)) {
-    const children: SizeNode[] = [];
-    for (let index = 0; index < value.length; index += 1) {
-      children.push(
-        normalize(value[index], String(index), ancestors, depth + 1, secrets) ?? scalarNull(),
-      );
+  // Never run model-supplied logic here: read property descriptors instead of
+  // invoking accessors or `toJSON`. Anything that is not plain JSON data is
+  // replaced by the fixed marker rather than inspected. Sandbox results are
+  // JSON-parsed before they reach the host, so no Proxy can legitimately
+  // arrive here; detecting one would itself require running its traps.
+  try {
+    const descriptors = Object.getOwnPropertyDescriptors(value);
+    const prototype: unknown = Object.getPrototypeOf(value);
+    const isArray = Array.isArray(value) && prototype === Array.prototype;
+    if (!isArray && prototype !== Object.prototype && prototype !== null) {
+      return stringNode(REDACTED_MARKER);
     }
-    node = arrayNode(children);
-  } else {
-    const entries = new Map<string, Entry>();
-    for (const [rawKey, child] of Object.entries(value)) {
-      const normalized = normalize(child, rawKey, ancestors, depth + 1, secrets);
-      if (normalized === undefined) continue;
-      const safeKey = safeString(rawKey, secrets);
-      entries.set(safeKey, { key: safeKey, keySize: stringSize(safeKey), node: normalized });
+    ancestors.add(value);
+    let node: SizeNode;
+    if (isArray) {
+      const children: SizeNode[] = [];
+      const lengthDescriptor = descriptors["length"];
+      const length =
+        lengthDescriptor !== undefined &&
+        "value" in lengthDescriptor &&
+        typeof lengthDescriptor.value === "number"
+          ? lengthDescriptor.value
+          : 0;
+      for (let index = 0; index < length; index += 1) {
+        children.push(
+          normalizeDescriptor(descriptors[String(index)], ancestors, depth, secrets) ??
+            scalarNull(),
+        );
+      }
+      node = arrayNode(children);
+    } else {
+      const entries = new Map<string, Entry>();
+      for (const [rawKey, descriptor] of Object.entries(descriptors)) {
+        if (!descriptor.enumerable) continue;
+        const safeKey = safeString(rawKey, secrets);
+        const child = normalizeDescriptor(descriptor, ancestors, depth, secrets);
+        if (child === undefined) continue;
+        entries.set(safeKey, { key: safeKey, keySize: stringSize(safeKey), node: child });
+      }
+      node = objectNode([...entries.values()]);
     }
-    node = objectNode([...entries.values()]);
+    ancestors.delete(value);
+    return node;
+  } catch {
+    return stringNode(REDACTED_MARKER);
   }
-  ancestors.delete(value);
-  return node;
+}
+
+/** Reads one already-fetched descriptor; an accessor is never invoked. */
+function normalizeDescriptor(
+  descriptor: PropertyDescriptor | undefined,
+  ancestors: WeakSet<object>,
+  depth: number,
+  secrets: readonly string[] | undefined,
+): SizeNode | undefined {
+  if (descriptor === undefined) return scalarNull();
+  if (!("value" in descriptor)) return stringNode(REDACTED_MARKER);
+  return normalize(descriptor.value, ancestors, depth + 1, secrets);
 }
 
 function scalarNull(): SizeNode {
