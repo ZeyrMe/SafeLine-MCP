@@ -458,6 +458,22 @@ export class JsonlSink implements EventSink {
     return this.#failures;
   }
 
+  /**
+   * True once this sink has failed or dropped at least one event, for any
+   * reason. Events recorded before that point can no longer be assumed to be
+   * persisted. This is the single source for that question so a new loss
+   * counter cannot be overlooked by a caller.
+   */
+  get hasLostEvents(): boolean {
+    return (
+      this.#disabled ||
+      this.#failures > 0 ||
+      this.#rejectedEvents > 0 ||
+      this.#droppedSize > 0 ||
+      this.#droppedQueue > 0
+    );
+  }
+
   #noteGap(kind: SinkGapKind, count: number): void {
     if (count <= 0) {
       return;

@@ -121,8 +121,9 @@ Discovery traffic is counted only as `discovery.*`, never as an operation or att
 report whether that drain succeeded. Its `sinkState` field therefore only states what was already
 true when it was recorded: `off` (optional retention disabled), `memory` (no persistence
 configured), `file` (the JSONL sink had lost nothing), or `degraded` (the sink had already dropped
-or failed to write events). The outcome of the final flush is reported on stderr, never claimed in
-the event.
+or failed to write events). "Lost" covers every way the sink can lose an event, including a full
+write queue, and is decided by the sink itself (`hasLostEvents`) so callers never enumerate its
+counters. The outcome of the final flush is reported on stderr, never claimed in the event.
 
 The default `--log=memory` keeps a bounded in-process buffer. `--log=file` adds a per-process JSONL
 sink with exclusive segment creation, private file modes, rotation, retention, and a best-effort

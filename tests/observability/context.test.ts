@@ -27,7 +27,22 @@ async function scratchHome(label: string): Promise<{
   await mkdir(SCRATCH_ROOT, { recursive: true, mode: 0o700 });
   const home = await mkdtemp(join(SCRATCH_ROOT, `${label}-`));
   await mkdir(home, { recursive: true, mode: 0o700 });
-  return { home, cleanup: async () => void (await rm(home, { recursive: true, force: true })) };
+  return {
+    home,
+    // A sink may still be draining when a test ends. Give it a moment to
+    // release its files before removing the directory.
+    cleanup: async () => {
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        try {
+          await rm(home, { recursive: true, force: true });
+          return;
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
+      await rm(home, { recursive: true, force: true });
+    },
+  };
 }
 
 const PROCESS_START = {
@@ -125,19 +140,22 @@ describe("process.end sink state", () => {
         level: "info",
         directory,
       });
-      expect(setup.sinkState()).toBe("file");
-      setup.recorder.record({
-        eventName: "process.start",
-        appVersion: "1.1.1",
-        nodeMajor: 24,
-        platform: "test",
-        arch: "test",
-        toolMode: "codemode",
-        instanceCount: 1,
-        sdkVersion: "2.5.0",
-      });
-      expect(setup.sinkState()).toBe("file");
-      await setup.close();
+      try {
+        expect(setup.sinkState()).toBe("file");
+        setup.recorder.record({
+          eventName: "process.start",
+          appVersion: "1.1.1",
+          nodeMajor: 24,
+          platform: "test",
+          arch: "test",
+          toolMode: "codemode",
+          instanceCount: 1,
+          sdkVersion: "2.5.0",
+        });
+        expect(setup.sinkState()).toBe("file");
+      } finally {
+        await setup.close();
+      }
     } finally {
       await scratch.cleanup();
     }
@@ -154,9 +172,43 @@ describe("process.end sink state", () => {
         level: "info",
         directory: notADirectory,
       });
-      // The sink was never created, so nothing has been lost: this is memory.
-      expect(setup.sinkState()).toBe("memory");
-      await setup.close();
+      try {
+        // The sink was never created, so nothing has been lost: this is memory.
+        expect(setup.sinkState()).toBe("memory");
+      } finally {
+        await setup.close();
+      }
+    } finally {
+      await scratch.cleanup();
+    }
+  });
+
+  it("reports degraded after the write queue overflows", async () => {
+    const scratch = await scratchHome("obs-sink-queue");
+    const directory = join(scratch.home, "logs");
+    try {
+      const setup = await setupObservability({ mode: "file", level: "info", directory });
+      try {
+        expect(setup.sinkState()).toBe("file");
+        // The queue holds at most 256 events and drains asynchronously.
+        // Recording more than that in one tick drops the surplus.
+        const recordedBefore = setup.memory.stats.size;
+        for (let index = 0; index < 300; index += 1) {
+          setup.recorder.record({ eventName: "process.end", reason: "eof", sinkState: "file" });
+        }
+        // Every event still reached the in-memory buffer; only persistence lost
+        // some. The sink's own gap notices are extra events, so count by name.
+        const names = setup.memory
+          .snapshot()
+          .slice(recordedBefore)
+          .map((event) => event.eventName);
+        expect(setup.sinkState()).toBe("degraded");
+        expect(names.filter((name) => name === "process.end")).toHaveLength(300);
+        // The overflow is reported as a gap rather than passing silently.
+        expect(names.filter((name) => name === "sink.gap").length).toBeGreaterThan(0);
+      } finally {
+        await setup.close();
+      }
     } finally {
       await scratch.cleanup();
     }

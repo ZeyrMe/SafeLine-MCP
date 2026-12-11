@@ -76,13 +76,7 @@ export async function setupObservability(config: LogConfig): Promise<Observabili
     memory,
     sinkState: () => {
       if (sink === undefined) return "memory";
-      const stats = sink.stats;
-      return sink.disabled ||
-        sink.failureCount > 0 ||
-        stats.rejectedEvents > 0 ||
-        stats.droppedSize > 0
-        ? "degraded"
-        : "file";
+      return sink.hasLostEvents ? "degraded" : "file";
     },
     close: async () => {
       await sink?.close();

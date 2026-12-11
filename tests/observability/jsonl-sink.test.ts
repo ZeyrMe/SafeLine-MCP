@@ -114,6 +114,48 @@ describe("JsonlSink persistence health", () => {
     expect(sink.stats.droppedSize).toBe(1);
     expect(sink.stats.written).toBe(1);
   });
+
+  it("reports lost events for a queue overflow, and never before any loss", async () => {
+    const directory = await scratchDirectory();
+    // A stalled writer keeps every queued event in place, so the limit is hit
+    // by count rather than by the writer draining entries first.
+    let releaseWrites: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseWrites = resolve;
+    });
+    const base = createNodeFileSystemPort();
+    const stalled: FileSystemPort = {
+      ...base,
+      async openExclusive(path, mode) {
+        const handle = await base.openExclusive(path, mode);
+        return {
+          async write(buffer) {
+            await gate;
+            return await handle.write(buffer);
+          },
+          close: () => handle.close(),
+          sync: () => handle.sync(),
+        };
+      },
+    };
+    const sink = new JsonlSink({
+      directory,
+      processId: "overflow",
+      fs: stalled,
+      maxQueueEvents: 2,
+    });
+    expect(sink.hasLostEvents).toBe(false);
+    sink.push(makeEvent(1, 0, "overflow"));
+    sink.push(makeEvent(2, 0, "overflow"));
+    expect(sink.hasLostEvents).toBe(false);
+    sink.push(makeEvent(3, 0, "overflow"));
+    // The third event exceeds the queue limit and is dropped.
+    expect(sink.stats.droppedQueue).toBe(1);
+    expect(sink.hasLostEvents).toBe(true);
+    releaseWrites();
+    await sink.close(2_000);
+    expect(sink.hasLostEvents).toBe(true);
+  });
 });
 
 function segmentFiles(names: readonly string[]): string[] {
