@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { performance } from "node:perf_hooks";
 
 import {
   type CallToolResult,
@@ -11,6 +12,15 @@ import { formatAndTruncateOutput } from "../codemode/output.js";
 import { buildConventionalTools, type ConventionalToolDefinition } from "../conventional/tools.js";
 import { executionFailurePayload } from "../execution/results.js";
 import type { InstanceManager } from "../instances/manager.js";
+import {
+  endCall,
+  recordOutput,
+  startCall,
+  startSession,
+  toEventTermination,
+  type CallScope,
+  type SessionScope,
+} from "../observability/context.js";
 import { PACKAGE_VERSION } from "../version.js";
 
 const MAX_CONCURRENT_TOOL_CALLS = 4;
@@ -18,6 +28,45 @@ const MAX_QUEUED_TOOL_CALLS = 32;
 const TOOL_QUEUE_WAIT_TIMEOUT_MS = 30_000;
 const MAX_TOOL_ARGUMENT_BYTES = 4 * 1024 * 1024;
 const MAX_TOOL_ERROR_CHARS = 4_000;
+
+interface ObservedCall {
+  readonly scope: CallScope;
+  readonly tool: string;
+  readonly startedAtMs: number;
+}
+
+function beginCall(session: SessionScope, toolName: string): ObservedCall {
+  const started = startCall(session, toolName);
+  return {
+    scope: started.scope,
+    tool: started.tool ?? "instances",
+    startedAtMs: performance.now(),
+  };
+}
+
+function finishCall(
+  call: ObservedCall,
+  outcome: "success" | "failure" | "cancelled",
+  isError: boolean,
+  termination?: { kind: string; source: "cancellation" | "sandbox"; stage: "request" | "script" },
+): void {
+  endCall(call.scope, {
+    tool: call.tool,
+    outcome,
+    isError,
+    startedAtMs: call.startedAtMs,
+    ...(termination === undefined ? {} : { termination: toEventTermination(termination) }),
+  });
+}
+
+function recordTextOutput(call: ObservedCall, text: string, truncated: boolean): void {
+  recordOutput(call.scope, {
+    truncated,
+    dropped: false,
+    outputBytes: Buffer.byteLength(text, "utf8"),
+    outputChars: text.length,
+  });
+}
 
 export interface CreateConventionalMcpServerOptions {
   readonly version?: string;
@@ -83,6 +132,7 @@ export function createConventionalMcpServer(
       instructions: buildConventionalInstructions(manager, tools.length),
     },
   );
+  const session = startSession(manager.recorder, { toolMode: "conventional" });
 
   server.setRequestHandler("tools/list", async () => ({
     tools: publishedTools,
@@ -91,18 +141,25 @@ export function createConventionalMcpServer(
   server.setRequestHandler("tools/call", async (request, ctx) => {
     const name = request.params.name;
     if (name === "instances") {
+      const call = beginCall(session, "instances");
       const structured = { instances: manager.getStatuses() };
+      const text = JSON.stringify(structured);
+      recordTextOutput(call, text, false);
+      finishCall(call, "success", false);
       return {
-        content: [{ type: "text", text: JSON.stringify(structured) }],
+        content: [{ type: "text", text }],
         structuredContent: structured,
       };
     }
 
     const definition = toolDefinitions.get(name);
     if (definition === undefined) {
+      const call = beginCall(session, name);
+      finishCall(call, "failure", true);
       return buildToolErrorResult(undefined, `Unknown tool "${name}"`, manager.secrets);
     }
 
+    const call = beginCall(session, name);
     let resolvedInstance: string | undefined;
     try {
       const args = parseToolArguments(request.params.arguments);
@@ -119,6 +176,8 @@ export function createConventionalMcpServer(
             ...(args.bodyProvided ? { body: args.body } : {}),
           },
           ctx.mcpReq.signal,
+          undefined,
+          call.scope,
         ),
       );
       const formatted = formatAndTruncateOutput({
@@ -132,11 +191,14 @@ export function createConventionalMcpServer(
         ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
         secrets: manager.secrets,
       });
+      recordTextOutput(call, formatted.text, formatted.structuredContent["truncated"] === true);
+      finishCall(call, "success", false);
       return {
         content: [{ type: "text", text: formatted.text }],
         structuredContent: formatted.structuredContent,
       };
     } catch (error) {
+      finishCall(call, ctx.mcpReq.signal.aborted ? "cancelled" : "failure", true);
       return buildToolErrorResult(resolvedInstance, error, manager.secrets);
     }
   });

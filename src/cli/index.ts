@@ -14,7 +14,13 @@ import {
   serveStdio,
 } from "@modelcontextprotocol/server/stdio";
 import { InstanceManager } from "../instances/manager.js";
-import { formatSafeError, redactSecretsInValue } from "../security/redact.js";
+import {
+  recordProcessEnd,
+  recordProcessStart,
+  recordHostDiagnostic,
+} from "../observability/context.js";
+import { setupObservability } from "../observability/setup.js";
+import { safeErrorText, redactValue } from "../security/redaction-policy.js";
 import { createSafeLineMcpServer } from "../server/mcp-server.js";
 import type { CliConfig } from "../types/contracts.js";
 import { PACKAGE_VERSION } from "../version.js";
@@ -23,6 +29,8 @@ import { CliExitError, parseCliArgs } from "./config.js";
 export function getPackageVersion(): string {
   return PACKAGE_VERSION;
 }
+
+const SDK_VERSION = "2.5.0";
 
 export async function runCli(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
   let config: CliConfig;
@@ -33,7 +41,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       process.exitCode = error.exitCode;
       return;
     }
-    process.stderr.write(`Error: ${formatSafeError(error)}\n`);
+    process.stderr.write(`Error: ${safeErrorText(error)}\n`);
     process.exitCode = 1;
     return;
   }
@@ -42,7 +50,18 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     process.stderr.write(`Warning: ${warning}\n`);
   }
 
-  const manager = new InstanceManager(config.instances);
+  const observability = await setupObservability(config.log);
+  recordProcessStart(observability.recorder, {
+    appVersion: PACKAGE_VERSION,
+    nodeMajor: Number.parseInt(process.versions.node.split(".", 1)[0] ?? "0", 10),
+    platform: process.platform,
+    arch: process.arch,
+    toolMode: config.codemode ? "codemode" : "conventional",
+    instanceCount: config.instances.length,
+    sdkVersion: SDK_VERSION,
+  });
+
+  const manager = new InstanceManager(config.instances, { recorder: observability.recorder });
   const shutdownController = new AbortController();
   let handle: StdioServerHandle | undefined;
   let initialization: Promise<void> | undefined;
@@ -53,12 +72,38 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   });
   const startupChunks: Buffer[] = [];
   let startupBytes = 0;
+  let endReason: "eof" | "signal" | "close" | "error" | "complete" = "close";
 
   const shutdown = (): Promise<void> => {
     cleanup ??= (async () => {
       shutdownController.abort(new Error("Shutting down"));
       process.stdin.pause();
       startupChunks.length = 0;
+      // This is the last event; `flushed`/`flushTimedOut` describe the drain that
+      // the close below performs for everything already queued.
+      recordProcessEnd(observability.recorder, {
+        reason: endReason,
+        flushed: true,
+        flushTimedOut: false,
+      });
+      let flushTimedOut = false;
+      try {
+        await Promise.race([
+          observability.close(),
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(() => {
+              flushTimedOut = true;
+              resolve();
+            }, 1_000);
+            timer.unref?.();
+          }),
+        ]);
+      } catch {
+        flushTimedOut = true;
+      }
+      if (flushTimedOut) {
+        process.stderr.write("[safeline-mcp] Diagnostic log flush timed out\n");
+      }
       // The manager also aborts sockets while discovery or handlers are unwinding.
       const results = await Promise.allSettled([handle?.close(), manager.close(), initialization]);
       if (results.some((result) => result.status === "rejected")) {
@@ -80,10 +125,18 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         ...message,
         error: {
           ...message.error,
-          message: formatSafeError(message.error.message, manager.secrets),
+          message: safeErrorText(message.error.message, {
+            context: "diagnostic",
+            secrets: manager.secretRefs,
+          }),
           ...(message.error.data === undefined
             ? {}
-            : { data: redactSecretsInValue(message.error.data, manager.secrets, formatSafeError) }),
+            : {
+                data: redactValue(message.error.data, "business", {
+                  secrets: manager.secretRefs,
+                  transformText: (text) => safeErrorText(text, { context: "diagnostic" }),
+                }),
+              }),
         },
       });
     }
@@ -98,9 +151,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   const onSignal = (): void => {
+    endReason = "signal";
     void shutdown();
   };
   const onStdinEnd = (): void => {
+    endReason = "eof";
     void shutdown();
   };
   // Do not let a slow discovery turn serveStdio's opening queue into a second
@@ -142,7 +197,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       {
         transport: new ProcessStdioTransport(),
         // Protocol/transport errors can contain raw caller input. Keep diagnostics fixed.
-        onerror: () => process.stderr.write("[safeline-mcp] MCP transport error\n"),
+        onerror: () => {
+          recordHostDiagnostic(observability.recorder, "transport.warning", "warn");
+          process.stderr.write("[safeline-mcp] MCP transport error\n");
+        },
       },
     );
     process.stdin.resume();
@@ -173,7 +231,7 @@ function isExecutedAsCli(): boolean {
 
 if (isExecutedAsCli()) {
   void runCli().catch((error: unknown) => {
-    process.stderr.write(`Fatal error: ${formatSafeError(error)}\n`);
+    process.stderr.write(`Fatal error: ${safeErrorText(error)}\n`);
     process.exitCode = 1;
   });
 }

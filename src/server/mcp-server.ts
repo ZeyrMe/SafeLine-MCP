@@ -1,3 +1,5 @@
+import { Buffer } from "node:buffer";
+import { performance } from "node:perf_hooks";
 import { McpServer, type Server } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import {
@@ -9,6 +11,15 @@ import {
 } from "../codemode/sandbox.js";
 import { executionFailurePayload } from "../execution/results.js";
 import type { InstanceManager } from "../instances/manager.js";
+import {
+  endCall,
+  recordOutput,
+  startCall,
+  startSession,
+  toEventTermination,
+  type CallScope,
+  type SessionScope,
+} from "../observability/context.js";
 import { PACKAGE_VERSION } from "../version.js";
 import { createConventionalMcpServer } from "./conventional-server.js";
 
@@ -59,6 +70,36 @@ function buildToolErrorResult(
   };
 }
 
+interface ObservedCall {
+  readonly scope: CallScope;
+  readonly tool: string;
+  readonly startedAtMs: number;
+}
+
+function beginCall(session: SessionScope, toolName: string): ObservedCall {
+  const started = startCall(session, toolName);
+  return {
+    scope: started.scope,
+    tool: started.tool ?? "instances",
+    startedAtMs: performance.now(),
+  };
+}
+
+function finishCall(
+  call: ObservedCall,
+  outcome: "success" | "failure" | "cancelled",
+  isError: boolean,
+  termination?: { kind: string; source: "cancellation" | "sandbox"; stage: "request" | "script" },
+): void {
+  endCall(call.scope, {
+    tool: call.tool,
+    outcome,
+    isError,
+    startedAtMs: call.startedAtMs,
+    ...(termination === undefined ? {} : { termination: toEventTermination(termination) }),
+  });
+}
+
 export function createSafeLineMcpServer(
   manager: InstanceManager,
   options: CreateSafeLineMcpServerOptions = {},
@@ -88,6 +129,7 @@ export function createSafeLineMcpServer(
       logger: { warn: () => process.stderr.write("[safeline-mcp] SDK warning\n") },
     },
   );
+  const session = startSession(manager.recorder, { toolMode: "codemode" });
 
   const allReadonly = manager.instanceNames.every(
     (name) => manager.getPermission(name) === "readonly",
@@ -108,10 +150,19 @@ export function createSafeLineMcpServer(
       },
     },
     async () => {
+      const call = beginCall(session, "instances");
       const statuses = manager.getStatuses();
       const structured = { instances: statuses };
+      const text = JSON.stringify(structured);
+      recordOutput(call.scope, {
+        truncated: false,
+        dropped: false,
+        outputBytes: Buffer.byteLength(text, "utf8"),
+        outputChars: text.length,
+      });
+      finishCall(call, "success", false);
       return {
-        content: [{ type: "text", text: JSON.stringify(structured) }],
+        content: [{ type: "text", text }],
         structuredContent: structured,
       };
     },
@@ -154,6 +205,7 @@ export function createSafeLineMcpServer(
       },
     },
     async (args, ctx) => {
+      const call = beginCall(session, "search");
       try {
         const searchContext = await manager.getSearchContext(args.instance, ctx.mcpReq.signal);
         const result = await runSearchSandbox({
@@ -167,12 +219,20 @@ export function createSafeLineMcpServer(
           ...(options.workerPool === undefined ? {} : { workerPool: options.workerPool }),
           secrets: manager.secrets,
         });
+        recordOutput(call.scope, {
+          truncated: result.structuredContent["truncated"] === true,
+          dropped: result.isError && result.structuredContent["termination"] !== undefined,
+          outputBytes: Buffer.byteLength(result.text, "utf8"),
+          outputChars: result.text.length,
+        });
+        finishCall(call, result.isError ? "failure" : "success", result.isError);
         return {
           isError: result.isError,
           content: [{ type: "text", text: result.text }],
           structuredContent: result.structuredContent,
         };
       } catch (error) {
+        finishCall(call, ctx.mcpReq.signal.aborted ? "cancelled" : "failure", true);
         return buildToolErrorResult(args.instance, error, manager);
       }
     },
@@ -217,10 +277,12 @@ export function createSafeLineMcpServer(
       },
     },
     async (args, ctx) => {
+      const call = beginCall(session, "execute");
       let resolvedInstance: string;
       try {
         resolvedInstance = manager.resolveInstanceName(args.instance);
       } catch (error) {
+        finishCall(call, "failure", true);
         return buildToolErrorResult(args.instance, error, manager);
       }
 
@@ -235,18 +297,27 @@ export function createSafeLineMcpServer(
               signal,
               onResponseBytes,
               onHttpAttempt,
+              call.scope,
             ),
           ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
           signal: ctx.mcpReq.signal,
           ...(options.workerPool === undefined ? {} : { workerPool: options.workerPool }),
           secrets: manager.secrets,
         });
+        recordOutput(call.scope, {
+          truncated: result.structuredContent["truncated"] === true,
+          dropped: result.isError && result.structuredContent["termination"] !== undefined,
+          outputBytes: Buffer.byteLength(result.text, "utf8"),
+          outputChars: result.text.length,
+        });
+        finishCall(call, result.isError ? "failure" : "success", result.isError);
         return {
           isError: result.isError,
           content: [{ type: "text", text: result.text }],
           structuredContent: result.structuredContent,
         };
       } catch (error) {
+        finishCall(call, ctx.mcpReq.signal.aborted ? "cancelled" : "failure", true);
         return buildToolErrorResult(resolvedInstance, error, manager);
       }
     },

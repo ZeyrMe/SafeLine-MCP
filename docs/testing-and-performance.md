@@ -68,6 +68,24 @@ are transitive dependencies. Their presence does not enable telemetry. Strict co
 declaration emission no longer require the v1 HeadersInit ambient shim. Production installs must
 still pass the unchanged release-age and other workspace policies, including frozen lockfile checks.
 
+Redaction (#9) and runtime diagnostics (#12) are covered by focused suites plus real-path
+integration. `tests/security/redact*.test.ts` exercises known-secret variants, mixed-case
+credential headers, cookies, bearer tokens, JWTs, PEM blocks, URL userinfo, JSON escaping, encoded
+variants, dangerous keys, cycles, getters/`toJSON`/proxies, depth, node/text/variant budgets, and
+fail-closed behavior, alongside positive WAF fixtures (attack IPs, domains, rules, statistics, and
+`token=rule-037` placeholder text) that must survive unchanged. `tests/observability/`
+covers the strict event validator, recorder correlation/sequence behavior, the bounded memory
+buffer, JSONL rotation/retention/fault isolation, and platform log-path safety with an injectable
+file-system port. `tests/observability/integration.test.ts` runs the real manager and both server
+adapters to prove one correlated `call` -> `operation` -> `http.attempt` chain, zero attempts for
+rejected operations, and monotonic sequence numbers.
+
+`tests/e2e/diagnostics-jsonl.e2e.test.ts` spawns the built CLI with `--log=file` against a loopback
+mock, drives a real Code Mode tool call, then parses the actual JSONL output. It asserts the
+expected event family is present and scans the raw bytes for the configured synthetic token and
+credential shapes; the request path must not appear. The default `memory` and `off` modes are
+asserted to create no log directory.
+
 `corepack pnpm run check` also runs `test:performance` after the coverage suite exits. This builds the CLI and runs `scripts/benchmark-output.mjs` and `scripts/benchmark-conventional-tools.mjs` in separate Node processes against compiled output, without coverage instrumentation or concurrent Vitest workers. The three truncation fixtures retain the P95 `< 20 ms` gate and the linear-scaling check (four times the input must take less than six times the median plus 1 ms), using 40 samples after 10 warmups. The conventional benchmark checks union deduplication, unique stable names, lower union payload than duplicated per-instance registration, and a generation median below 250 ms. Run `corepack pnpm run test:performance` to repeat these gates independently.
 
 | Command                           | Scope                                                                 | Pass Criteria                                                                                                                                                                                           |

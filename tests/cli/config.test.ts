@@ -510,3 +510,87 @@ describe("parseCliArgs Commander lifecycle", () => {
     );
   });
 });
+
+describe("parseCliArgs local diagnostics options", () => {
+  it("defaults to bounded in-memory diagnostics at info level", () => {
+    const config = parseCliArgs(["--url", "https://waf.example.com"], ENV);
+    expect(config.log).toEqual({ mode: "memory", level: "info" });
+  });
+
+  it("accepts every documented mode and level, case-insensitively", () => {
+    for (const mode of ["memory", "file", "off"] as const) {
+      for (const level of ["debug", "info", "warn", "error"] as const) {
+        const args = ["--url", "https://waf.example.com", "--log", mode, "--log-level", level];
+        if (mode === "file") args.push("--log-dir", "/tmp/safeline-mcp-test-logs");
+        expect(parseCliArgs(args, ENV).log).toEqual({
+          mode,
+          level,
+          ...(mode === "file" ? { directory: "/tmp/safeline-mcp-test-logs" } : {}),
+        });
+      }
+    }
+    expect(
+      parseCliArgs(
+        [
+          "--url",
+          "https://waf.example.com",
+          "--log",
+          "FILE",
+          "--log-level",
+          "WARN",
+          "--log-dir",
+          "/tmp/x",
+        ],
+        ENV,
+      ).log,
+    ).toEqual({
+      mode: "file",
+      level: "warn",
+      directory: "/tmp/x",
+    });
+  });
+
+  it("rejects an unknown mode or level without echoing unrelated values", () => {
+    expect(() =>
+      parseCliArgs(["--url", "https://waf.example.com", "--log", "stderr"], ENV),
+    ).toThrow('log: expected "memory", "file" or "off", got "stderr"');
+    expect(() =>
+      parseCliArgs(["--url", "https://waf.example.com", "--log-level", "verbose"], ENV),
+    ).toThrow('log-level: expected "debug", "info", "warn" or "error", got "verbose"');
+  });
+
+  it("requires --log=file for --log-dir and rejects empty or NUL-containing paths", () => {
+    expect(() =>
+      parseCliArgs(["--url", "https://waf.example.com", "--log-dir", "/tmp/x"], ENV),
+    ).toThrow("log-dir: requires --log=file");
+    expect(() =>
+      parseCliArgs(
+        ["--url", "https://waf.example.com", "--log", "memory", "--log-dir", "/tmp/x"],
+        ENV,
+      ),
+    ).toThrow("log-dir: requires --log=file");
+    expect(() =>
+      parseCliArgs(["--url", "https://waf.example.com", "--log", "file", "--log-dir", "   "], ENV),
+    ).toThrow("log-dir: expected a non-empty directory path");
+    expect(() =>
+      parseCliArgs(["--url", "https://waf.example.com", "--log", "file", "--log-dir", "a\0b"], ENV),
+    ).toThrow("log-dir: expected a non-empty directory path");
+  });
+
+  it("resolves an explicit relative directory against the working directory", () => {
+    const config = parseCliArgs(
+      ["--url", "https://waf.example.com", "--log", "file", "--log-dir", "relative-logs"],
+      ENV,
+    );
+    expect(config.log.directory).toBe(path.resolve("relative-logs"));
+  });
+
+  it("keeps log options out of the single-instance connection schema", () => {
+    const config = parseCliArgs(
+      ["--url", "https://waf.example.com", "--log", "off", "--log-level", "error"],
+      ENV,
+    );
+    expect(config.instances).toHaveLength(1);
+    expect(config.instances[0]).not.toHaveProperty("log");
+  });
+});

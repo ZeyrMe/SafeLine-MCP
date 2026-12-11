@@ -22,6 +22,7 @@ import type {
   SanitizedSchemaDocument,
 } from "../types/contracts.js";
 import { type FormattedOutput, formatAndTruncateOutput } from "./output.js";
+import { type RedactionBudget, redactValue, type SecretRef } from "../security/redaction-policy.js";
 import {
   EXECUTION_TIMEOUT_MS,
   ExecutionRuntime,
@@ -36,6 +37,8 @@ import {
 const SANDBOX_TIMEOUT_MS = EXECUTION_TIMEOUT_MS;
 const SANDBOX_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
 export const MAX_CODE_BYTES = 64 * 1024;
+// Matches the transport response cap; the output formatter owns final sizing.
+const BRIDGE_TEXT_BUDGET_CHARS = 4 * 1024 * 1024;
 const MAX_GLOBAL_WORKERS = 4;
 const DEFAULT_MAX_QUEUE_LENGTH = 32;
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
@@ -831,6 +834,23 @@ interface StructuredGlobal {
 
 type StructuredSandboxResult = CodemodeResult & { readonly hostFailure?: ApiExecutionFailure };
 
+const BRIDGE_REDACTION_BUDGET: Partial<RedactionBudget> = {
+  maxTextChars: BRIDGE_TEXT_BUDGET_CHARS,
+};
+
+function bridgeSecretRefs(secrets: readonly string[] | undefined): readonly SecretRef[] {
+  if (secrets === undefined) return [];
+  const refs: SecretRef[] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < secrets.length; index += 1) {
+    const value = secrets[index];
+    if (value === undefined || value.length === 0 || seen.has(value)) continue;
+    seen.add(value);
+    refs.push({ value, id: `bridge-${String(index)}` });
+  }
+  return refs;
+}
+
 async function executeStructuredSandbox(
   sandbox: CodemodeSandbox,
   code: string,
@@ -856,6 +876,7 @@ async function executeStructuredSandbox(
     }
   >();
   const hostFailures = new Map<number, ApiExecutionFailure>();
+  const bridgeSecrets = bridgeSecretRefs(options.secrets);
   const deliveryOrder: number[] = [];
   let run: CodemodeRun;
   let deliveredSequence = 0;
@@ -944,7 +965,13 @@ async function executeStructuredSandbox(
             pending.delete(call.id);
             item.release();
             options.signal.removeEventListener("abort", onAbort);
-            delivered.set(currentSequence, { id: call.id, outcome: { ok: true, value } });
+            delivered.set(currentSequence, {
+              id: call.id,
+              outcome: {
+                ok: true,
+                value: redactBridgeValue(value, bridgeSecrets),
+              },
+            });
             deliverNext();
           },
           (error: unknown) => {
@@ -1138,6 +1165,23 @@ function collectLogs(output: readonly CodemodeOutputItem[]): string[] {
     }
   }
   return logs;
+}
+
+/**
+ * Defensively redacts host-global results before they re-enter QuickJS. The
+ * manager already applies field/secret redaction; this second boundary catches
+ * values produced by other host globals and any future regression. It must
+ * never throw into the guest: a failure yields the fixed marker.
+ */
+function redactBridgeValue(value: unknown, secrets: readonly SecretRef[]): unknown {
+  try {
+    return redactValue(value, "business", {
+      secrets,
+      budget: BRIDGE_REDACTION_BUDGET,
+    });
+  } catch {
+    return "[REDACTED]";
+  }
 }
 
 function assertCodeSize(code: string): void {

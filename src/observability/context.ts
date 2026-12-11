@@ -1,0 +1,353 @@
+import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import type { HttpMethod } from "../types/contracts.js";
+import type {
+  CallOutcome,
+  DiscoveryEndEvent,
+  EventLevel,
+  EventTermination,
+  HttpAttemptEndEvent,
+  HostDiagnosticEvent,
+  OperationEndEvent,
+  OperationOutcome,
+  OutputEndEvent,
+  RuntimeEventInput,
+} from "./events.js";
+import type { EventRecorder } from "./record.js";
+
+/**
+ * Host-owned correlation context.
+ *
+ * Scopes are created by host code and passed explicitly; model-supplied values never become
+ * identifiers, parents or instance references. A scope records nothing by itself: callers
+ * emit only the facts they actually observed.
+ */
+
+export interface CallScope {
+  readonly recorder: EventRecorder;
+  readonly callId: string;
+  readonly sessionId: string | undefined;
+  readonly sessionEventId: string | undefined;
+  readonly callStartEventId: string | undefined;
+}
+
+export interface OperationScope {
+  readonly call: CallScope;
+  readonly operationId: string;
+  readonly instanceId: string | undefined;
+  readonly method: HttpMethod;
+  readonly operationStartEventId: string | undefined;
+  readonly startedAtMonotonicMs: number;
+}
+
+export interface AttemptScope {
+  readonly operation: OperationScope;
+  readonly attemptNo: number;
+  readonly attemptStartEventId: string | undefined;
+  readonly startedAtMonotonicMs: number;
+}
+
+export interface SessionScope {
+  readonly recorder: EventRecorder;
+  readonly sessionId: string;
+  readonly sessionEventId: string | undefined;
+  readonly toolMode: "codemode" | "conventional";
+}
+
+const MAX_TOOL_NAME_CHARS = 120;
+const TOOL_NAME_PATTERN = /^(?:instances|search|execute|safeline_[a-z0-9_]{1,54}_[a-f0-9]{12,64})$/;
+const ERROR_KIND_PATTERN = /^[a-z0-9][a-z0-9_]{0,63}$/;
+const FALLBACK_ERROR_KIND = "unclassified";
+const TERMINATION_FALLBACK_KIND = "unclassified";
+
+/** Scopes that already produced their single terminal event. */
+const ENDED_OPERATIONS = new WeakSet<OperationScope>();
+const ENDED_ATTEMPTS = new WeakSet<AttemptScope>();
+
+function durationUsSince(startedAtMs: number): number {
+  const elapsed = Math.max(0, performance.now() - startedAtMs);
+  return Number.isFinite(elapsed) ? Math.round(elapsed * 1_000) : 0;
+}
+
+/** Returns a tool name the event validator accepts, or `null` for anything else. */
+export function safeToolName(name: string): string | null {
+  return name.length <= MAX_TOOL_NAME_CHARS && TOOL_NAME_PATTERN.test(name) ? name : null;
+}
+
+/** Normalizes a #22 `kind` into the bounded token the event contract accepts. */
+export function safeErrorKind(kind: string | undefined): string {
+  const normalized = kind
+    ?.toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_|_$/g, "");
+  return normalized !== undefined && ERROR_KIND_PATTERN.test(normalized)
+    ? normalized
+    : FALLBACK_ERROR_KIND;
+}
+
+/** Projects a #23 termination onto the fixed `{ kind, source, stage }` shape. */
+export function toEventTermination(termination: {
+  readonly kind: string;
+  readonly source: EventTermination["source"];
+  readonly stage: EventTermination["stage"];
+}): EventTermination {
+  return {
+    kind: ERROR_KIND_PATTERN.test(termination.kind) ? termination.kind : TERMINATION_FALLBACK_KIND,
+    source: termination.source,
+    stage: termination.stage,
+  };
+}
+
+/** Opaque short digest of an operation key; the raw template never reaches events. */
+export function operationKeyHash(operationKey: string): string {
+  return createHash("sha256").update(operationKey).digest("hex").slice(0, 16);
+}
+
+export function startSession(
+  recorder: EventRecorder,
+  fields: {
+    readonly toolMode: "codemode" | "conventional";
+    readonly protocolRevision?: string;
+  },
+): SessionScope {
+  const sessionId = recorder.newId();
+  const sessionEventId = recorder.record({
+    eventName: "session.negotiated",
+    sessionId,
+    toolMode: fields.toolMode,
+    ...(fields.protocolRevision === undefined ? {} : { protocolRevision: fields.protocolRevision }),
+  });
+  return { recorder, sessionId, sessionEventId, toolMode: fields.toolMode };
+}
+
+export function startCall(
+  session: SessionScope,
+  toolName: string,
+): { readonly scope: CallScope; readonly tool: string | null } {
+  const tool = safeToolName(toolName);
+  const callId = session.recorder.newId();
+  // An unrecognized tool name is still a real call; record it under a fixed safe label.
+  const recordedTool = tool ?? "instances";
+  const callStartEventId = session.recorder.record({
+    eventName: "call.start",
+    callId,
+    sessionId: session.sessionId,
+    ...(session.sessionEventId === undefined ? {} : { parentId: session.sessionEventId }),
+    tool: recordedTool,
+  });
+  return {
+    tool,
+    scope: {
+      recorder: session.recorder,
+      callId,
+      sessionId: session.sessionId,
+      sessionEventId: session.sessionEventId,
+      callStartEventId,
+    },
+  };
+}
+
+export function endCall(
+  scope: CallScope,
+  fields: {
+    readonly tool: string;
+    readonly outcome: CallOutcome;
+    readonly isError: boolean;
+    readonly startedAtMs: number;
+    readonly termination?: EventTermination;
+  },
+): void {
+  scope.recorder.record({
+    eventName: "call.end",
+    callId: scope.callId,
+    ...(scope.sessionId === undefined ? {} : { sessionId: scope.sessionId }),
+    ...(scope.callStartEventId === undefined ? {} : { parentId: scope.callStartEventId }),
+    tool: safeToolName(fields.tool) ?? "instances",
+    outcome: fields.outcome,
+    isError: fields.isError,
+    durationUs: durationUsSince(fields.startedAtMs),
+    ...(fields.termination === undefined ? {} : { termination: fields.termination }),
+  } satisfies RuntimeEventInput);
+}
+
+export function startOperation(
+  scope: CallScope,
+  fields: {
+    readonly method: HttpMethod;
+    readonly operationKey?: string;
+    readonly instanceId?: string;
+  },
+): OperationScope {
+  const operationId = scope.recorder.newId();
+  const operationStartEventId = scope.recorder.record({
+    eventName: "operation.start",
+    callId: scope.callId,
+    ...(scope.sessionId === undefined ? {} : { sessionId: scope.sessionId }),
+    ...(scope.callStartEventId === undefined ? {} : { parentId: scope.callStartEventId }),
+    ...(fields.instanceId === undefined ? {} : { instanceId: fields.instanceId }),
+    operationId,
+    method: fields.method,
+    ...(fields.operationKey === undefined
+      ? {}
+      : { operationKeyHash: operationKeyHash(fields.operationKey) }),
+  });
+  return {
+    call: scope,
+    operationId,
+    instanceId: fields.instanceId,
+    method: fields.method,
+    operationStartEventId,
+    startedAtMonotonicMs: performance.now(),
+  };
+}
+
+export function endOperation(
+  scope: OperationScope,
+  fields: {
+    readonly dispatch: OperationEndEvent["dispatch"];
+    readonly outcome?: OperationOutcome;
+    readonly status?: number;
+    readonly errorKind?: string;
+    readonly httpAttempts: number;
+    readonly responseBytes?: number;
+    readonly termination?: EventTermination;
+  },
+): void {
+  if (ENDED_OPERATIONS.has(scope)) return;
+  ENDED_OPERATIONS.add(scope);
+  scope.call.recorder.record({
+    eventName: "operation.end",
+    callId: scope.call.callId,
+    ...(scope.call.sessionId === undefined ? {} : { sessionId: scope.call.sessionId }),
+    ...(scope.instanceId === undefined ? {} : { instanceId: scope.instanceId }),
+    ...(scope.operationStartEventId === undefined ? {} : { parentId: scope.operationStartEventId }),
+    operationId: scope.operationId,
+    method: scope.method,
+    dispatch: fields.dispatch,
+    durationUs: durationUsSince(scope.startedAtMonotonicMs),
+    httpAttempts: Math.max(0, Math.min(1_000, Math.trunc(fields.httpAttempts))),
+    ...(fields.outcome === undefined ? {} : { outcome: fields.outcome }),
+    ...(fields.status === undefined ? {} : { status: fields.status }),
+    ...(fields.errorKind === undefined ? {} : { errorKind: safeErrorKind(fields.errorKind) }),
+    ...(fields.responseBytes === undefined ? {} : { responseBytes: fields.responseBytes }),
+    ...(fields.termination === undefined ? {} : { termination: fields.termination }),
+  } satisfies RuntimeEventInput);
+}
+
+export function startAttempt(scope: OperationScope, attemptNo: number): AttemptScope {
+  const attemptStartEventId = scope.call.recorder.record({
+    eventName: "http.attempt.start",
+    callId: scope.call.callId,
+    ...(scope.call.sessionId === undefined ? {} : { sessionId: scope.call.sessionId }),
+    ...(scope.operationStartEventId === undefined ? {} : { parentId: scope.operationStartEventId }),
+    ...(scope.instanceId === undefined ? {} : { instanceId: scope.instanceId }),
+    operationId: scope.operationId,
+    attemptNo,
+  });
+  return {
+    operation: scope,
+    attemptNo,
+    attemptStartEventId,
+    startedAtMonotonicMs: performance.now(),
+  };
+}
+
+export function endAttempt(
+  scope: AttemptScope,
+  fields: {
+    readonly dispatch: HttpAttemptEndEvent["dispatch"];
+    readonly status?: number;
+    readonly responseBytes?: number;
+    readonly wireBytes?: number;
+    readonly errorKind?: string;
+  },
+): void {
+  if (ENDED_ATTEMPTS.has(scope)) return;
+  ENDED_ATTEMPTS.add(scope);
+  scope.operation.call.recorder.record({
+    eventName: "http.attempt.end",
+    callId: scope.operation.call.callId,
+    ...(scope.operation.call.sessionId === undefined
+      ? {}
+      : { sessionId: scope.operation.call.sessionId }),
+    ...(scope.operation.instanceId === undefined ? {} : { instanceId: scope.operation.instanceId }),
+    ...(scope.attemptStartEventId === undefined ? {} : { parentId: scope.attemptStartEventId }),
+    operationId: scope.operation.operationId,
+    attemptNo: scope.attemptNo,
+    dispatch: fields.dispatch,
+    durationUs: durationUsSince(scope.startedAtMonotonicMs),
+    ...(fields.status === undefined ? {} : { status: fields.status }),
+    ...(fields.responseBytes === undefined ? {} : { responseBytes: fields.responseBytes }),
+    ...(fields.wireBytes === undefined ? {} : { wireBytes: fields.wireBytes }),
+    ...(fields.errorKind === undefined ? {} : { errorKind: safeErrorKind(fields.errorKind) }),
+  } satisfies RuntimeEventInput);
+}
+
+export function recordOutput(
+  scope: CallScope,
+  fields: Pick<OutputEndEvent, "truncated" | "dropped" | "outputBytes"> & {
+    readonly outputChars?: number;
+  },
+): void {
+  scope.recorder.record({
+    eventName: "output.end",
+    callId: scope.callId,
+    ...(scope.sessionId === undefined ? {} : { sessionId: scope.sessionId }),
+    ...(scope.callStartEventId === undefined ? {} : { parentId: scope.callStartEventId }),
+    ...fields,
+  } satisfies RuntimeEventInput);
+}
+
+export function startDiscovery(
+  recorder: EventRecorder,
+  instanceId: string,
+): { readonly instanceId: string; readonly eventId: string | undefined } {
+  const eventId = recorder.record({ eventName: "discovery.start", instanceId });
+  return { instanceId, eventId };
+}
+
+export function endDiscovery(
+  recorder: EventRecorder,
+  started: { readonly instanceId: string; readonly eventId: string | undefined },
+  fields: Pick<DiscoveryEndEvent, "outcome" | "durationUs"> & {
+    readonly operationCount?: number;
+    readonly warningCount?: number;
+  },
+): void {
+  recorder.record({
+    eventName: "discovery.end",
+    instanceId: started.instanceId,
+    ...(started.eventId === undefined ? {} : { parentId: started.eventId }),
+    ...fields,
+  } satisfies RuntimeEventInput);
+}
+
+export function recordProcessStart(
+  recorder: EventRecorder,
+  fields: Omit<Extract<RuntimeEventInput, { eventName: "process.start" }>, "eventName">,
+): void {
+  recorder.record({ eventName: "process.start", ...fields } satisfies RuntimeEventInput);
+}
+
+export function recordProcessEnd(
+  recorder: EventRecorder,
+  fields: Omit<Extract<RuntimeEventInput, { eventName: "process.end" }>, "eventName">,
+): void {
+  recorder.record({ eventName: "process.end", ...fields } satisfies RuntimeEventInput);
+}
+
+export function recordHostDiagnostic(
+  recorder: EventRecorder,
+  diagnostic: HostDiagnosticEvent["diagnostic"],
+  level: EventLevel,
+  scope: { readonly sessionId?: string; readonly callId?: string; readonly parentId?: string } = {},
+): void {
+  recorder.record({
+    eventName: "host.diagnostic",
+    level,
+    diagnostic,
+    ...(scope.sessionId === undefined ? {} : { sessionId: scope.sessionId }),
+    ...(scope.callId === undefined ? {} : { callId: scope.callId }),
+    ...(scope.parentId === undefined ? {} : { parentId: scope.parentId }),
+  } satisfies RuntimeEventInput);
+}
