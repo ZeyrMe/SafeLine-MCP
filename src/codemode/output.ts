@@ -1,6 +1,6 @@
 import type { ApiExecutionFailure } from "../execution/results.js";
 import type { ExecutionSummary, ExecutionTermination } from "./runtime.js";
-import { redactCredentialPatterns, redactSecretsInValue } from "../security/redact.js";
+import { redactTextDetailed, type SecretRef } from "../security/redaction-policy.js";
 import type { TruncationCut, TruncationInfo } from "../types/contracts.js";
 
 export const DEFAULT_OUTPUT_MAX_CHARS = 24_000;
@@ -13,7 +13,22 @@ const MAX_LOG_CHARS = 4_000;
 const MAX_ERROR_CHARS = 4_000;
 const MAX_DEPTH = 128;
 const MAX_CUTS = 40;
-const REDACTED = "[redacted]";
+// Matches the transport response cap (4 MiB) so a legitimate response body is
+// narrowed by output truncation, never collapsed by the redaction text budget.
+const OUTPUT_TEXT_BUDGET_CHARS = 4 * 1024 * 1024;
+
+function toSecretRefs(secrets: readonly string[] | undefined): readonly SecretRef[] {
+  if (secrets === undefined) return [];
+  const refs: SecretRef[] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < secrets.length; index += 1) {
+    const value = secrets[index];
+    if (value === undefined || value.length === 0 || seen.has(value)) continue;
+    seen.add(value);
+    refs.push({ value, id: `output-${String(index)}` });
+  }
+  return refs;
+}
 
 export interface FormatAndTruncateOutputInput {
   readonly instance: string;
@@ -137,19 +152,14 @@ function clipString(value: string, limit: number): string {
 }
 
 function redactText(text: string, secrets: readonly string[] | undefined): string {
-  let result = text;
-  if (secrets !== undefined) {
-    const uniqueSecrets = [...new Set(secrets.filter((secret) => secret.length > 0))].sort(
-      (left, right) => right.length - left.length,
-    );
-    for (const secret of uniqueSecrets) result = result.split(secret).join(REDACTED);
-  }
-  return redactCredentialPatterns(result, REDACTED);
+  return redactTextDetailed(text, "business", {
+    secrets: toSecretRefs(secrets),
+    budget: { maxTextChars: OUTPUT_TEXT_BUDGET_CHARS },
+  }).text.toWellFormed();
 }
 
 function safeString(value: string, secrets: readonly string[] | undefined): string {
-  const scrubbed = secrets?.length ? (redactSecretsInValue(value, secrets) as string) : value;
-  return redactText(scrubbed, undefined).toWellFormed();
+  return redactText(value, secrets);
 }
 
 function normalize(

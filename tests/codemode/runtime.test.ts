@@ -642,7 +642,7 @@ describe("request scheduling and execution facts", () => {
     });
     expect(result.isError).toBe(false);
     expect(result.text).not.toContain(secret);
-    expect(result.text).toContain("partial-[redacted]");
+    expect(result.text).toContain("partial-[REDACTED]");
     expect(content(result)).toHaveProperty("truncated", true);
     expect(content(result)).toHaveProperty("executionSummary");
   });

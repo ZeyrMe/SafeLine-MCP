@@ -199,13 +199,13 @@ describe("formatAndTruncateOutput", () => {
     expect(result.text).not.toContain(secret);
     expect(result.text).not.toContain("abcdef1234567890");
     expect(result.text).not.toContain("plain-key-1234");
-    expect(result.text).toContain("[redacted]");
+    expect(result.text).toContain("[REDACTED]");
 
     const content = parseJson(result.text);
     const error = content["error"] as { kind: string; message: string };
     expect(error.kind).toBe("script");
     expect(error.message).not.toContain(secret);
-    expect(error.message).toContain("[redacted]");
+    expect(error.message).toContain("[REDACTED]");
     expect(Object.hasOwn(error, "stack")).toBe(false);
   });
 
