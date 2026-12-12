@@ -15,6 +15,10 @@ exposes at most `162` operations (`83 readonly` + `79 full`), because the 20 his
 are absent from its document. Operations present in neither list are denied by default, and no
 version number is inspected at runtime.
 
+Full permission permits only the audited full tier. `--approval=required` adds a separate host gate
+after validation; accepting a Form never promotes denied, unknown or readonly-instance operations.
+See [operation approval](architecture.md#operation-approval-8).
+
 ## Summary
 
 | Tier       |  v9.4.7 | Historical | Audited | Policy                                                                                                                                 |

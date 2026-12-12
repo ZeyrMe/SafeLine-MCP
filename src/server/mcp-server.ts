@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { performance } from "node:perf_hooks";
-import { McpServer, type Server } from "@modelcontextprotocol/server";
+import { McpServer, type CallToolResult, type Server } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import {
   getExecuteDeclarations,
@@ -22,6 +22,7 @@ import {
   type SessionScope,
 } from "../observability/context.js";
 import { PACKAGE_VERSION } from "../version.js";
+import { ApprovalConnection, type ApprovalWork } from "./approval.js";
 import { createConventionalMcpServer } from "./conventional-server.js";
 import {
   attachResourceLifecycle,
@@ -61,6 +62,8 @@ function buildServerInstructions(manager: InstanceManager): string {
     "4. Large permitted execute results can include a host-generated `resources` table. Recover retained bytes with `await artifact.read({ uri, offset?, length? })`; each Base64 chunk decodes independently and reads never repeat the upstream request.",
     "5. Empty arrays/null are successful data; `truncated: true` means local output was cut. Failures include source/stage/dispatch/outcome and retry guidance. `executionSummary` retains observed sibling success, local non-dispatch, unknown results, and unsettled requests; use text() before risky work if partial results matter. Never replay a write when outcome is unknown. A caught request Error exposes sanitized `error.detail`; inspect `safeline.operation()` before correcting parameters.",
     "Readonly instances allow only audited non-mutating operations; auth/token/user/TOTP/license/private-key endpoints are denied in all modes.",
+    `Approval policy: ${manager.approvalMode}. Form capability is checked for each request, not assumed from startup. required blocks every full-tier operation unless explicitly confirmed. auto preserves existing permissions when no confirmation is requested, and can continue with approvalUnavailable only when Form is known unavailable before asking. off ignores approval intent with approvalIgnored.`,
+    "For an operation that warrants confirmation, set requestApproval: true inside safeline.request. This asks the user; it is never approval itself. Respect the actual Form response. On refusal or approval error, stop and explain the reason; never remove the field, change parameters, or quietly retry. Auto is discretionary; use required for mandatory approval.",
   ].join("\n");
 }
 
@@ -157,6 +160,7 @@ export function createSafeLineMcpServer(
     });
   }
 
+  const approvals = new ApprovalConnection();
   const server = new McpServer(
     {
       name: "safeline-mcp",
@@ -165,6 +169,8 @@ export function createSafeLineMcpServer(
     {
       instructions: buildServerInstructions(manager),
       openTelemetry: false,
+      inputRequired: { legacyShim: false },
+      requestState: { verify: (state, ctx) => approvals.verifyState(state, ctx) },
       // Optional debug diagnostics are discarded; SDK arguments may contain untrusted data.
       logger: { warn: () => process.stderr.write("[safeline-mcp] SDK warning\n") },
     },
@@ -176,6 +182,14 @@ export function createSafeLineMcpServer(
       : { processStartEventId: options.processStartEventId }),
   });
   const resourceSession = createResourceSession(manager);
+  const previousClose = server.server.onclose;
+  server.server.onclose = () => {
+    try {
+      previousClose?.call(server.server);
+    } finally {
+      approvals.close();
+    }
+  };
   attachResourceLifecycle(server.server, resourceSession);
   installResourceHandlers(server.server, resourceSession, session, manager.secretRefs);
   const outputResourcesEnabled = options.outputResources !== false;
@@ -198,8 +212,15 @@ export function createSafeLineMcpServer(
         openWorldHint: false,
       },
     },
-    async () => {
+    async (_args, ctx) => {
       const call = beginCall(session, "instances");
+      try {
+        approvals.rejectUnexpectedInput(ctx);
+      } catch (error) {
+        const result = buildToolErrorResult(undefined, error, manager);
+        failCall(call, "failure", result);
+        return result;
+      }
       const statuses = manager.getStatuses();
       const structured = { instances: statuses };
       const text = JSON.stringify(structured);
@@ -256,6 +277,7 @@ export function createSafeLineMcpServer(
     async (args, ctx) => {
       const call = beginCall(session, "search");
       try {
+        approvals.rejectUnexpectedInput(ctx);
         const searchContext = await manager.getSearchContext(args.instance, ctx.mcpReq.signal);
         const result = await runSearchSandbox({
           instanceName: searchContext.instanceName,
@@ -294,7 +316,7 @@ export function createSafeLineMcpServer(
     {
       title: "Execute SafeLine API Script",
       description: [
-        "Run JavaScript (async function body with top-level await and return) inside an isolated QuickJS WASM sandbox to query or manage a SafeLine WAF instance via `await safeline.request({ method, path, query?, body?, headers? })`.",
+        "Run JavaScript (async function body with top-level await and return) inside an isolated QuickJS WASM sandbox to query or manage a SafeLine WAF instance via `await safeline.request({ method, path, query?, body?, headers?, requestApproval? })`.",
         "Paths must be canonical SafeLine API paths verified via `search`, not arbitrary URLs. `safeline.request()` returns `{ data }`. Failures throw Error with `detail.kind/source/stage/dispatch/outcome/retry` and observed HTTP/upstream facts. Local rejection has `dispatch: 'not-dispatched'`; `outcome: 'unknown'` forbids blind write replay.",
         "Best practice: use native API filters/pagination declared in the operation schema, project/aggregate in JS to return only needed fields, and inspect `truncationInfo.cuts` if `truncated: true`. Requests beyond four run through a bounded per-execution FIFO queue. `runtime.sleep(ms)` is a host-controlled wait (non-negative integer, 0-30000; 100 calls / 15000ms total wait budget), and `runtime.budget()` reports observed remaining time, requests, response bytes, waits, request slots, and host calls without consuming an API request. Snapshots are not reservations; waits and budget checks end with this execution.",
         "Every execute result includes `executionSummary`: requested = succeeded + failed + unknown + unsettled; notDispatched = requested - dispatched - unknownDispatch. `httpAttempts` includes transport retries independently. `termination` identifies timeout, budget, cancellation, or host failure. On a 429 use its `retry.afterSeconds` to choose an explicit bounded wait; no automatic pacing or write replay occurs.",
@@ -327,70 +349,104 @@ export function createSafeLineMcpServer(
       },
     },
     async (args, ctx) => {
-      const call = beginCall(session, "execute");
-      let resolvedInstance: string;
       try {
-        resolvedInstance = manager.resolveInstanceName(args.instance);
-      } catch (error) {
-        const result = buildToolErrorResult(args.instance, error, manager);
-        failCall(call, "failure", result);
-        return result;
-      }
-
-      try {
-        const result = await runExecuteSandbox({
-          instanceName: resolvedInstance,
-          code: args.code,
-          executeRequest: (request, signal, onResponseBytes, onHttpAttempt) =>
-            manager.executeRequest(
-              resolvedInstance,
-              request,
-              signal,
-              onResponseBytes,
-              onHttpAttempt,
-              call.scope,
-            ),
-          ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
-          signal: ctx.mcpReq.signal,
-          ...(options.workerPool === undefined ? {} : { workerPool: options.workerPool }),
-          secrets: manager.secrets,
-          resourceRead: {
-            session: resourceSession,
-            instance: resolvedInstance,
-            signal: ctx.mcpReq.signal,
-            observe: (fact) => recordResource(call.scope, fact),
-            secrets: manager.secrets,
-          },
-          ...(outputResourcesEnabled
-            ? {
-                outputResources: {
+        return await approvals.run(
+          server.server,
+          ctx,
+          { name: "execute", arguments: args },
+          async (channel, signal): Promise<ApprovalWork> => {
+            const call = beginCall(session, "execute");
+            let resolvedInstance: string | undefined;
+            let completed = false;
+            const work = (result: CallToolResult): ApprovalWork => ({
+              result,
+              deliver: () => {
+                if (completed) return;
+                completed = true;
+                const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+                const structured: unknown = result.structuredContent;
+                recordOutput(call.scope, {
+                  truncated:
+                    typeof structured === "object" &&
+                    structured !== null &&
+                    "truncated" in structured &&
+                    structured["truncated"] === true,
+                  dropped:
+                    result.isError === true &&
+                    typeof structured === "object" &&
+                    structured !== null &&
+                    "termination" in structured,
+                  outputBytes: Buffer.byteLength(text, "utf8"),
+                  outputChars: text.length,
+                });
+                finishCall(
+                  call,
+                  result.isError === true ? "failure" : "success",
+                  result.isError === true,
+                );
+              },
+              abandon: () => {
+                if (completed) return;
+                completed = true;
+                finishCall(call, "cancelled", true);
+              },
+            });
+            try {
+              resolvedInstance = manager.resolveInstanceName(args.instance);
+              const result = await runExecuteSandbox({
+                instanceName: resolvedInstance,
+                code: args.code,
+                executeRequest: (request, signal, onResponseBytes, onHttpAttempt) =>
+                  manager.executeRequest(
+                    resolvedInstance,
+                    request,
+                    signal,
+                    onResponseBytes,
+                    onHttpAttempt,
+                    call.scope,
+                    channel,
+                  ),
+                ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
+                signal,
+                approvalNotices: () => channel.notices(),
+                ...(options.workerPool === undefined ? {} : { workerPool: options.workerPool }),
+                secrets: manager.secrets,
+                resourceRead: {
                   session: resourceSession,
                   instance: resolvedInstance,
-                  signal: ctx.mcpReq.signal,
-                  observe: (fact: Parameters<typeof recordResource>[1]) =>
-                    recordResource(call.scope, fact),
+                  signal,
+                  observe: (fact) => recordResource(call.scope, fact),
                   secrets: manager.secrets,
                 },
-              }
-            : {}),
-        });
-        recordOutput(call.scope, {
-          truncated: result.structuredContent["truncated"] === true,
-          dropped: result.isError && result.structuredContent["termination"] !== undefined,
-          outputBytes: Buffer.byteLength(result.text, "utf8"),
-          outputChars: result.text.length,
-        });
-        finishCall(call, result.isError ? "failure" : "success", result.isError);
-        return {
-          isError: result.isError,
-          content: [
-            { type: "text", text: result.text },
-            ...resourceLinkBlocks(server.server, result.structuredContent),
-          ],
-          structuredContent: result.structuredContent,
-        };
+                ...(outputResourcesEnabled
+                  ? {
+                      outputResources: {
+                        session: resourceSession,
+                        instance: resolvedInstance,
+                        signal,
+                        observe: (fact: Parameters<typeof recordResource>[1]) =>
+                          recordResource(call.scope, fact),
+                        secrets: manager.secrets,
+                      },
+                    }
+                  : {}),
+              });
+              return work({
+                isError: result.isError,
+                content: [
+                  { type: "text", text: result.text },
+                  ...resourceLinkBlocks(server.server, result.structuredContent),
+                ],
+                structuredContent: result.structuredContent,
+              });
+            } catch (error) {
+              return work(buildToolErrorResult(resolvedInstance ?? args.instance, error, manager));
+            }
+          },
+        );
       } catch (error) {
-        const result = buildToolErrorResult(resolvedInstance, error, manager);
+        const call = beginCall(session, "execute");
+        const result = buildToolErrorResult(args.instance, error, manager);
         failCall(call, ctx.mcpReq.signal.aborted ? "cancelled" : "failure", result);
         return result;
       }

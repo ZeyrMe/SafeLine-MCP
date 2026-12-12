@@ -313,6 +313,11 @@ function buildTool(input: {
     type: "boolean",
     description: "Apply the standard structured output limits (default true).",
   };
+  properties["requestApproval"] = {
+    type: "boolean",
+    description:
+      "Ask the user to confirm this validated operation through MCP Form Elicitation. This is an intent, never proof of approval. Stop on refusal or approval failure; do not remove it and retry. Required policy always applies.",
+  };
 
   if (input.multiInstance) {
     topLevelRequired.unshift("instance");

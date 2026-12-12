@@ -217,3 +217,28 @@ when the release-age policy permits the locked packages, followed by the existin
 Windows and minimum-Node CI matrix. No runtime dependencies or package version change is required
 for resources. Node 24's consumed-input `inflateSync({ info: true })` behavior is self-tested before
 PNG admission; the declared type of a newer option alone is not treated as runtime proof.
+
+## Approval Verification
+
+Approval tests cover the common manager boundary, immutable snapshot and strict affirmative
+content, bounded pending state, connection-owned SDK adapter and real STDIO application paths.
+Legacy `2024-11-05` / `2025-03-26` are tested as unavailable even though the SDK's shared legacy
+codec can exchange newer messages. Standard Form paths use `2025-06-18`, `2025-11-25` and modern
+`2026-07-28` in both tool modes. Loopback counters distinguish pre-approval zero dispatch, one
+approved operation, original-job sequential/parallel continuation and rejected replay. Native
+resource readers remain unprompted. SDK clients and raw fixtures are protocol evidence, not a
+human UI compatibility claim.
+
+The modern idle interval has no active request ID to cancel. Verify finite wait/logical deadlines,
+EOF cleanup and active-handler cancellation separately; assert worker exit and independent side
+effect counters. Do not emulate continuation by rerunning a script. Negative controls should kill
+missing-content acceptance, duplicate consume/replay, parameter substitution, missing final abort
+check, error fallback and permission bypass. Keep all mutations outside the production checkout
+and restore source before the final gates.
+
+For fast-path comparisons use the same baseline/source, Node runtime and loopback fixture, at
+least ten warmups and thirty hot samples per tool mode/policy. Record actual STDIO bytes, tool
+schema/instructions size, HTTP counts and timing separately from human waiting. External RSS
+samples describe observations, not a process ceiling. Existing output/conventional performance
+thresholds remain unchanged. Supply-chain release-age acceptance and the Linux/Windows/minimum
+Node CI matrix remain independent of an isolated development result.

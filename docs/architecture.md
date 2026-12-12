@@ -70,7 +70,64 @@ arguments are not written. The public wire transport sanitizes JSON-RPC error me
 the existing redaction core while preserving their RPC codes. This covers errors produced by
 both the serving entry and SDK Server; it leaves negotiation, validation and normal results to
 the SDK and the existing business pipeline. No protocol middleware is installed.
-Resources use the shared service described below. Approval extensions and telemetry exporters remain disabled.
+Resources use the shared service described below. Approval uses the operation-bound Form service described below; telemetry exporters remain disabled.
+
+### Operation Approval (#8)
+
+`src/approval/` owns the SDK-independent policy and immutable prepared request. Both manager
+entry points retain their original guard and conventional operation-key check. The approval gate
+runs after those checks and before the final abort check and transport call. The manager owns
+`auto|required|off`; neither a guest intent nor a protocol adapter can relax required policy or
+add a whitelist entry. Tier is the actual validated operation tier, independent of HTTP method.
+
+The frozen snapshot contains the exact prepared method, resolved path, encoded query values,
+headers and body. Descriptor-based bounded traversal rejects accessors, proxies, non-JSON values,
+cycles and prototype-pollution keys; it preserves array order and null/absence. Private binding
+covers the host connection, logical call, operation, actual instance and snapshot. The transport
+receives that immutable snapshot after a single synchronous consume. It still owns token injection,
+origin pinning, header restrictions and existing GET retry rules. Approval continuation never
+becomes a transport retry or an exactly-once guarantee at the remote service.
+
+`src/server/approval.ts` owns one connection's finite logical jobs and per-round 32-byte random
+opaque handles. Legacy revisions from `2025-06-18` directly await public SDK `elicitation/create`;
+the SDK re-entry shim is disabled. Modern requests return standard `inputRequired`/`elicit`, and
+`requestState.verify` checks the connection's live map. Re-entry validates the original effective
+tool arguments and synchronously claims the round before resolving its one operation's response.
+The original job/worker is retained; the start callback runs once. One Form is presented per round,
+with up to four queued operations, including `Promise.all`. Additional/missing/dropped/unknown
+response IDs, substitutions, expiry and terminal replay fail closed. Consumed state is deleted;
+an unknown handle cannot rebuild authorization. No parameters, scripts, hashes or credentials
+are carried in state. Closing a discovery probe closes only that connection's jobs and resources.
+
+Active handler cancellation uses its current request signal. Modern intermediate return detaches
+that scope; an idle gap has no active request ID. Approval wait is capped at 30 seconds and logical
+execution at 60 seconds, including waiting; EOF/session close also aborts retained jobs. The
+adapter admits at most 36 jobs (the existing four active plus 32 queued), while the service limits
+pending approvals to 4/call, 8/connection, 16/process and 16 cumulative/call. Snapshots are at most
+4 MiB each / 16 MiB pending in aggregate. These are logical quotas, not process RSS ceilings.
+Existing WorkerPool, QuickJS heap, request, concurrency, host-call and response/output budgets
+are unchanged. A request awaiting approval consumes an existing request-budget unit; no refund
+or background runtime exists. Capacity rejection preserves unrelated valid pending calls.
+
+Only exact affirmative Form content authorizes. Unsafe, incomplete, redacted or oversized decision
+data cannot become a digest-only approval. The existing shared business redactor handles forms;
+there is no second detector. Auto may report `approvalUnavailable` only at known-unavailable
+preflight; off explicit intent reports `approvalIgnored`. Those fixed notices enter the existing
+output budget independently of guest projection. Once asking has started, refusal/error poisons
+and aborts that logical call, preventing catch-and-remove-intent retries inside the execution.
+A separate new auto call still follows auto policy; auto is not mandatory confirmation.
+
+`approval.start` is a gate evaluation, parented to `operation.start`, with host approval/operation
+IDs, policy and Form/unavailable capability. `approval.end` is parented to that start and carries
+closed decision, consumed and elapsed-time facts. Accepted/consumed means permission to attempt;
+only existing operation/attempt events describe dispatch and outcome. No HTTP attempt is invented
+for rejection. Intermediate input-required responses emit no `output.end`; final delivery emits
+one, and an abandoned retained job ends its logical call without claiming delivered output.
+For #15, use operation ID and parents to relate gate, decision and real attempts; an accepted
+approval may still be cancelled before dispatch, or end with unknown/discarded remote results.
+Forms, response content, state/nonce, binding fingerprints, paths and bodies never enter events.
+Logging remains best-effort and is not the consume authority. Resource readers bypass this API
+gate and retain their independent ownership, TTL and quotas.
 
 ### Output Resources (#13)
 

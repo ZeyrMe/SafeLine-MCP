@@ -1,3 +1,5 @@
+import type { ApprovalMode } from "../approval/contracts.js";
+
 export type PermissionLevel = "readonly" | "full";
 
 export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE" | "PATCH";
@@ -40,6 +42,7 @@ export interface InstanceConfig {
 export interface CliConfig {
   readonly instances: readonly InstanceConfig[];
   readonly codemode: boolean;
+  readonly approval: ApprovalMode;
   readonly warnings: readonly string[];
   readonly log: LogConfig;
 }

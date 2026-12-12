@@ -23,6 +23,7 @@ import {
   type SessionScope,
 } from "../observability/context.js";
 import { PACKAGE_VERSION } from "../version.js";
+import { ApprovalConnection, type ApprovalWork } from "./approval.js";
 import {
   assertSafeChunkData,
   attachResourceLifecycle,
@@ -108,6 +109,7 @@ interface ParsedToolArguments {
   readonly bodyProvided: boolean;
   readonly body?: unknown;
   readonly truncate?: boolean;
+  readonly requestApproval?: boolean;
 }
 
 interface ParsedArtifactsReadArguments {
@@ -193,6 +195,7 @@ export function createConventionalMcpServer(
     waitTimeoutMs: options.queueWaitTimeoutMs ?? TOOL_QUEUE_WAIT_TIMEOUT_MS,
   });
 
+  const approvals = new ApprovalConnection();
   const server = new Server(
     {
       name: "safeline-mcp",
@@ -200,6 +203,8 @@ export function createConventionalMcpServer(
     },
     {
       openTelemetry: false,
+      inputRequired: { legacyShim: false },
+      requestState: { verify: (state, ctx) => approvals.verifyState(state, ctx) },
       capabilities: {
         tools: {},
       },
@@ -213,6 +218,14 @@ export function createConventionalMcpServer(
       : { processStartEventId: options.processStartEventId }),
   });
   const resourceSession = createResourceSession(manager);
+  const previousClose = server.onclose;
+  server.onclose = () => {
+    try {
+      previousClose?.call(server);
+    } finally {
+      approvals.close();
+    }
+  };
   attachResourceLifecycle(server, resourceSession);
   installResourceHandlers(server, resourceSession, session, manager.secretRefs);
   const outputResourcesEnabled = options.outputResources !== false;
@@ -225,6 +238,11 @@ export function createConventionalMcpServer(
     const name = request.params.name;
     if (name === "instances") {
       const call = beginCall(session, "instances");
+      try {
+        approvals.rejectUnexpectedInput(ctx);
+      } catch (error) {
+        return failCall(call, "failure", buildToolErrorResult(undefined, error, manager.secrets));
+      }
       const structured = { instances: manager.getStatuses() };
       const text = JSON.stringify(structured);
       recordTextOutput(call, text, false);
@@ -240,6 +258,7 @@ export function createConventionalMcpServer(
       let resolvedInstance: string;
       let args: ParsedArtifactsReadArguments;
       try {
+        approvals.rejectUnexpectedInput(ctx);
         args = parseArtifactsReadArguments(request.params.arguments);
         resolvedInstance = manager.resolveInstanceName(args.instance);
       } catch (error) {
@@ -308,63 +327,106 @@ export function createConventionalMcpServer(
       );
     }
 
-    const call = beginCall(session, name);
-    let resolvedInstance: string | undefined;
     try {
-      const args = parseToolArguments(request.params.arguments);
-      resolvedInstance = manager.resolveInstanceName(args.instance);
-      const result = await limiter.run(ctx.mcpReq.signal, () =>
-        manager.executeOperation(
-          resolvedInstance,
-          definition.operationKey,
-          {
-            ...(args.path === undefined ? {} : { path: args.path }),
-            ...(args.query === undefined ? {} : { query: args.query }),
-            ...(args.headers === undefined ? {} : { headers: args.headers }),
-            bodyProvided: args.bodyProvided,
-            ...(args.bodyProvided ? { body: args.body } : {}),
-          },
-          ctx.mcpReq.signal,
-          undefined,
-          call.scope,
-        ),
+      return await approvals.run(
+        server,
+        ctx,
+        { name, arguments: request.params.arguments === undefined ? {} : request.params.arguments },
+        async (channel, signal): Promise<ApprovalWork> => {
+          const call = beginCall(session, name);
+          let resolvedInstance: string | undefined;
+          let completed = false;
+          const work = (result: CallToolResult): ApprovalWork => ({
+            result,
+            deliver: () => {
+              if (completed) return;
+              completed = true;
+              const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+              const structured: unknown = result.structuredContent;
+              recordTextOutput(
+                call,
+                text,
+                typeof structured === "object" &&
+                  structured !== null &&
+                  "truncated" in structured &&
+                  structured["truncated"] === true,
+              );
+              finishCall(
+                call,
+                result.isError === true ? "failure" : "success",
+                result.isError === true,
+              );
+            },
+            abandon: () => {
+              if (completed) return;
+              completed = true;
+              finishCall(call, "cancelled", true);
+            },
+          });
+          try {
+            const args = parseToolArguments(request.params.arguments);
+            resolvedInstance = manager.resolveInstanceName(args.instance);
+            const result = await limiter.run(signal, () =>
+              manager.executeOperation(
+                resolvedInstance,
+                definition.operationKey,
+                {
+                  ...(args.path === undefined ? {} : { path: args.path }),
+                  ...(args.query === undefined ? {} : { query: args.query }),
+                  ...(args.headers === undefined ? {} : { headers: args.headers }),
+                  bodyProvided: args.bodyProvided,
+                  ...(args.bodyProvided ? { body: args.body } : {}),
+                  ...(args.requestApproval === undefined
+                    ? {}
+                    : { requestApproval: args.requestApproval }),
+                },
+                signal,
+                undefined,
+                call.scope,
+                channel,
+              ),
+            );
+            const formatted = formatAndTruncateOutput({
+              instance: resolvedInstance,
+              mode: "tool",
+              ok: true,
+              value: result.data,
+              logs: [],
+              requestCount: 1,
+              httpAttempts: result.httpAttempts,
+              ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
+              secrets: manager.secrets,
+              ...channel.notices(),
+              ...(outputResourcesEnabled
+                ? {
+                    resources: {
+                      session: resourceSession,
+                      instance: resolvedInstance,
+                      signal,
+                      observe: (fact: Parameters<typeof recordResource>[1]) =>
+                        recordResource(call.scope, fact),
+                    },
+                  }
+                : {}),
+            });
+            return work({
+              content: [
+                { type: "text", text: formatted.text },
+                ...resourceLinkBlocks(server, formatted.structuredContent),
+              ],
+              structuredContent: formatted.structuredContent,
+            });
+          } catch (error) {
+            return work(buildToolErrorResult(resolvedInstance, error, manager.secrets));
+          }
+        },
       );
-      const formatted = formatAndTruncateOutput({
-        instance: resolvedInstance,
-        mode: "tool",
-        ok: true,
-        value: result.data,
-        logs: [],
-        requestCount: 1,
-        httpAttempts: result.httpAttempts,
-        ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
-        secrets: manager.secrets,
-        ...(outputResourcesEnabled
-          ? {
-              resources: {
-                session: resourceSession,
-                instance: resolvedInstance,
-                signal: ctx.mcpReq.signal,
-                observe: (fact: Parameters<typeof recordResource>[1]) =>
-                  recordResource(call.scope, fact),
-              },
-            }
-          : {}),
-      });
-      recordTextOutput(call, formatted.text, formatted.structuredContent["truncated"] === true);
-      finishCall(call, "success", false);
-      return {
-        content: [
-          { type: "text", text: formatted.text },
-          ...resourceLinkBlocks(server, formatted.structuredContent),
-        ],
-        structuredContent: formatted.structuredContent,
-      };
     } catch (error) {
+      const call = beginCall(session, name);
       return failCall(
         call,
         ctx.mcpReq.signal.aborted ? "cancelled" : "failure",
-        buildToolErrorResult(resolvedInstance, error, manager.secrets),
+        buildToolErrorResult(undefined, error, manager.secrets),
       );
     }
   });
@@ -382,6 +444,8 @@ function buildConventionalInstructions(manager: InstanceManager, toolCount: numb
     `Configured instances: ${instanceSummary}. ${multi ? 'Always pass "instance" when calling an operation tool.' : "The instance argument may be omitted."}`,
     `The instances tool reports initialization status. ${toolCount} operation tools were generated from successfully discovered, authorized endpoints.`,
     "Operation tools bind their HTTP method and path. Supply path parameters as path.{name}, query parameters as query.{name}, declared request headers as headers.{name}, and JSON requests as body.",
+    `Approval policy: ${manager.approvalMode}. Form capability is checked for each call. required blocks every full-tier operation without confirmation. With auto, set top-level requestApproval: true when the current operation warrants asking the user; known unsupported Form can continue with approvalUnavailable. off ignores the intent with approvalIgnored.`,
+    "Approval intent is not a decision. Stop on refusal or approval failure and explain it; never remove requestApproval, substitute parameters, or quietly retry. Auto is discretionary; use required for mandatory approval.",
     "Availability notes only consider instances whose OpenAPI documents loaded successfully; use instances to inspect failed or pending instances.",
     "Shared schemas are discovery aids. The selected instance validates the final request, so instance-specific schema differences can produce correctable validation errors.",
     "Large permitted results can include a host-generated resources table. Read it with artifacts_read({ instance?, uri, offset?, length? }); each response is one independently decodable Base64 chunk and reads never repeat the API request.",
@@ -432,7 +496,15 @@ function parseToolArguments(raw: unknown): ParsedToolArguments {
   }
 
   const args = raw as Record<string, unknown>;
-  const allowed = new Set(["instance", "path", "query", "headers", "body", "truncate"]);
+  const allowed = new Set([
+    "instance",
+    "path",
+    "query",
+    "headers",
+    "body",
+    "truncate",
+    "requestApproval",
+  ]);
   for (const key of Object.keys(args)) {
     if (!allowed.has(key)) {
       throw new Error(
@@ -449,6 +521,10 @@ function parseToolArguments(raw: unknown): ParsedToolArguments {
   if (truncate !== undefined && typeof truncate !== "boolean") {
     throw new Error('Argument "truncate" must be a boolean');
   }
+  const requestApproval = args["requestApproval"];
+  if (requestApproval !== undefined && typeof requestApproval !== "boolean") {
+    throw new Error('Argument "requestApproval" must be a boolean');
+  }
   const path = objectArgument(args["path"], "path");
   const query = objectArgument(args["query"], "query");
   const headers = objectArgument(args["headers"], "headers");
@@ -461,6 +537,7 @@ function parseToolArguments(raw: unknown): ParsedToolArguments {
     bodyProvided: Object.hasOwn(args, "body"),
     ...(Object.hasOwn(args, "body") ? { body: args["body"] } : {}),
     ...(truncate === undefined ? {} : { truncate }),
+    ...(requestApproval === undefined ? {} : { requestApproval }),
   };
 }
 

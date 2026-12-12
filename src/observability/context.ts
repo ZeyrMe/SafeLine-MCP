@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import type { ApprovalDecision, ApprovalMode } from "../approval/contracts.js";
 import type { ResourceFact } from "../resources/contracts.js";
 import type { HttpMethod } from "../types/contracts.js";
 import type {
@@ -65,6 +66,61 @@ const TERMINATION_FALLBACK_KIND = "unclassified";
 /** Scopes that already produced their single terminal event. */
 const ENDED_OPERATIONS = new WeakSet<OperationScope>();
 const ENDED_ATTEMPTS = new WeakSet<AttemptScope>();
+
+interface ApprovalScope {
+  readonly operation: OperationScope;
+  readonly approvalId: string;
+  readonly startEventId: string | undefined;
+  readonly startedAtMs: number;
+}
+
+const ENDED_APPROVALS = new WeakSet<ApprovalScope>();
+
+export function startApproval(
+  operation: OperationScope,
+  approvalId: string,
+  policy: ApprovalMode,
+  capability: "form" | "unavailable",
+): ApprovalScope {
+  const { call } = operation;
+  const startEventId = call.recorder.record({
+    eventName: "approval.start",
+    approvalId,
+    operationId: operation.operationId,
+    policy,
+    capability,
+    callId: call.callId,
+    ...(call.sessionId === undefined ? {} : { sessionId: call.sessionId }),
+    ...(operation.instanceId === undefined ? {} : { instanceId: operation.instanceId }),
+    ...(operation.operationStartEventId === undefined
+      ? {}
+      : { parentId: operation.operationStartEventId }),
+  });
+  return { operation, approvalId, startEventId, startedAtMs: performance.now() };
+}
+
+export function endApproval(
+  scope: ApprovalScope,
+  decision: ApprovalDecision,
+  consumed: boolean,
+): void {
+  if (ENDED_APPROVALS.has(scope)) return;
+  ENDED_APPROVALS.add(scope);
+  const { operation, approvalId } = scope;
+  const { call } = operation;
+  call.recorder.record({
+    eventName: "approval.end",
+    approvalId,
+    operationId: operation.operationId,
+    decision,
+    consumed,
+    durationUs: durationUsSince(scope.startedAtMs),
+    callId: call.callId,
+    ...(call.sessionId === undefined ? {} : { sessionId: call.sessionId }),
+    ...(operation.instanceId === undefined ? {} : { instanceId: operation.instanceId }),
+    ...(scope.startEventId === undefined ? {} : { parentId: scope.startEventId }),
+  });
+}
 
 function durationUsSince(startedAtMs: number): number {
   const elapsed = Math.max(0, performance.now() - startedAtMs);

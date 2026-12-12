@@ -61,7 +61,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     sdkVersion: SDK_VERSION,
   });
 
-  const manager = new InstanceManager(config.instances, { recorder: observability.recorder });
+  const manager = new InstanceManager(config.instances, {
+    recorder: observability.recorder,
+    approval: config.approval,
+  });
   const shutdownController = new AbortController();
   let handle: StdioServerHandle | undefined;
   let initialization: Promise<void> | undefined;

@@ -242,6 +242,11 @@ export function createCliProgram(): Command {
       'use Code Mode ("true") or conventional tools ("false")',
       "true",
     )
+    .option(
+      "--approval <mode>",
+      "MCP Form approval: auto (on request), required (all full operations), or off",
+      "auto",
+    )
     .option("--url <url>", "SafeLine instance URL")
     .option("--name <name>", "instance name", "default")
     .option("--token-env <envVar>", "environment variable containing the token")
@@ -368,9 +373,11 @@ export function parseCliArgs(
   const rawOptions: Record<string, unknown> = program.opts();
   const rawInstances: unknown = rawOptions["instance"];
   const codemode = parseCodemode(rawOptions["codemode"]);
+  const approval = parseZod(z.enum(["auto", "required", "off"]), rawOptions["approval"]);
   const log = parseLogOptions(program, rawOptions);
   const singleInstanceOptions = { ...rawOptions };
   delete singleInstanceOptions["codemode"];
+  delete singleInstanceOptions["approval"];
   delete singleInstanceOptions["log"];
   delete singleInstanceOptions["logLevel"];
   delete singleInstanceOptions["logDir"];
@@ -405,7 +412,7 @@ export function parseCliArgs(
     );
   }
 
-  return { instances, codemode, warnings, log };
+  return { instances, codemode, approval, warnings, log };
 }
 
 function parseCodemode(value: unknown): boolean {

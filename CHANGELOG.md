@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Operation-bound Form Approval**: Adds `--approval=auto|required|off` and per-operation `requestApproval` intent in both tool modes. The common host gate retains authorization and validates a complete immutable request before confirmation and single-use consume. Legacy Form waits and modern bounded continuation preserve the original logical job without replay. Fixed approval events distinguish confirmation from dispatch; unsupported clients, refusal, errors and cancellation have explicit safe behavior. No dependency or version change. Refs #8.
+
 - **Bounded Output Resources**: Session/instance-isolated in-memory resources, exact byte-cursor chunk readers in both tool modes, safe text/JSON snapshot recovery, conservative media handling, and shared native Resources access. Resource events contain fixed facts without payloads or capability URIs.
 
 - **Unified Bounded Redaction**: Business output, schemas, errors, QuickJS host-bridge values, and protocol errors now share one redaction policy with explicit budgets. It masks registered instance secrets (including Base64, base64url, hex, JSON-escaped, single/double URL-encoded, and fully percent-encoded variants), mixed-case credential headers, cookies, bearer tokens, JWTs, PEM private keys, URL userinfo, and sensitive key/value pairs, while preserving legitimate WAF data such as attack IPs, domains, rules, statistics, and `token=rule-037` placeholder text. Structure traversal is bounded and fail-closed; getters, `toJSON`, cycles, dangerous keys, and budget exhaustion never fall back to raw data. Refs #9.

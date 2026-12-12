@@ -1,3 +1,4 @@
+import type { ApprovalNotices } from "../approval/contracts.js";
 import type { ApiExecutionFailure } from "../execution/results.js";
 import type {
   ResourceCandidate,
@@ -67,7 +68,7 @@ function toSecretRefs(secrets: readonly string[] | undefined): readonly SecretRe
   return refs;
 }
 
-export interface FormatAndTruncateOutputInput {
+export interface FormatAndTruncateOutputInput extends ApprovalNotices {
   readonly instance: string;
   readonly mode: "search" | "execute" | "tool";
   readonly ok: boolean;
@@ -143,6 +144,8 @@ export function formatAndTruncateOutput(input: FormatAndTruncateOutputInput): Fo
     mode: input.mode,
     ok: input.ok,
   };
+  if (input.approvalUnavailable === true) envelope["approvalUnavailable"] = true;
+  if (input.approvalIgnored === true) envelope["approvalIgnored"] = true;
   if (input.value !== undefined) envelope["value"] = input.value;
   if (input.error !== undefined) {
     envelope["error"] = {
@@ -1251,6 +1254,8 @@ function minimalFormatted(input: FormatAndTruncateOutputInput, hadValue: boolean
     mode: input.mode,
     ok: input.ok,
   };
+  if (input.approvalUnavailable === true) content["approvalUnavailable"] = true;
+  if (input.approvalIgnored === true) content["approvalIgnored"] = true;
   if (hadValue) content["value"] = RESOURCE_OMITTED;
   content["truncated"] = true;
   content["recovery"] = "unavailable";
