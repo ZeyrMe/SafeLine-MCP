@@ -64,3 +64,21 @@ export {
   type Sink,
 } from "./record.js";
 export { type ObservabilitySetup, setupObservability } from "./setup.js";
+
+export {
+  LocalEventReader,
+  LOCAL_EVENT_LIMITS,
+  type LocalEventSnapshot,
+  type EventReadScope,
+  type EventSelector,
+  type EventIssue,
+} from "./event-reader.js";
+
+export type {
+  ChainCompleteness,
+  ChainAttempt,
+  ChainApproval,
+  ReconstructedChain,
+  ChainOperation,
+} from "../chains/reconstruct.js";
+export type { OperationDeliveryEvent } from "./events.js";

@@ -2,6 +2,12 @@ import { Buffer } from "node:buffer";
 import { randomBytes } from "node:crypto";
 import { mkdir, open, readdir, stat, unlink, utimes as fsUtimes } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  type EventFileSource,
+  type EventSegment,
+  type FileIdentity,
+  fileIdentity,
+} from "./event-source.js";
 import type { RuntimeEvent } from "./events.js";
 import type { EventSink } from "./memory.js";
 
@@ -37,6 +43,8 @@ export interface JsonlSinkStats {
 }
 
 export interface FileWriteHandle {
+  /** Identity of the exclusive creation handle; absent ports cannot authorize reads. */
+  identity?(): Promise<FileIdentity>;
   write(buffer: Buffer): Promise<number>;
   close(): Promise<void>;
   sync(): Promise<void>;
@@ -74,6 +82,7 @@ export interface FileSystemPort {
 
 export interface JsonlSinkOptions {
   readonly directory: string;
+  readonly directoryIdentity?: FileIdentity;
   readonly maxEventBytes?: number;
   readonly maxSegmentBytes?: number;
   readonly maxSegments?: number;
@@ -224,6 +233,9 @@ export function createNodeFileSystemPort(): FileSystemPort {
     async openExclusive(path, mode) {
       const handle = await open(path, "wx", mode);
       return {
+        async identity() {
+          return fileIdentity(await handle.stat({ bigint: true }));
+        },
         async write(buffer) {
           const result = await handle.write(buffer);
           return result.bytesWritten;
@@ -309,6 +321,8 @@ export function createNodeFileSystemPort(): FileSystemPort {
  */
 export class JsonlSink implements EventSink {
   readonly #directory: string;
+  readonly #directoryIdentity: FileIdentity | undefined;
+  #readSegments: EventSegment[] = [];
   readonly #maxEventBytes: number;
   readonly #maxSegmentBytes: number;
   readonly #maxSegments: number;
@@ -345,6 +359,7 @@ export class JsonlSink implements EventSink {
 
   constructor(options: JsonlSinkOptions) {
     this.#directory = options.directory;
+    this.#directoryIdentity = options.directoryIdentity;
     this.#maxEventBytes = positiveInteger(options.maxEventBytes, DEFAULT_MAX_EVENT_BYTES);
     this.#maxSegmentBytes = positiveInteger(options.maxSegmentBytes, DEFAULT_MAX_SEGMENT_BYTES);
     this.#maxSegments = positiveInteger(options.maxSegments, DEFAULT_MAX_SEGMENTS);
@@ -443,6 +458,16 @@ export class JsonlSink implements EventSink {
       droppedSize: this.#droppedSize,
       rejectedEvents: this.#rejectedEvents,
       segments: this.#segments,
+    };
+  }
+
+  get readSource(): EventFileSource | undefined {
+    if (this.#directoryIdentity === undefined) return undefined;
+    return {
+      directory: this.#directory,
+      directoryIdentity: this.#directoryIdentity,
+      namespace: this.#processId,
+      segments: this.#readSegments.map((segment) => ({ ...segment })),
     };
   }
 
@@ -754,6 +779,16 @@ export class JsonlSink implements EventSink {
           throw new SinkWriteError("sink");
         }
 
+        // Failure to capture reader authority never changes writer semantics.
+        try {
+          const identity = await handle.identity?.();
+          if (identity !== undefined) {
+            this.#readSegments.push({ index, identity });
+            this.#readSegments = this.#readSegments.slice(-this.#maxSegments);
+          }
+        } catch {
+          /* This segment remains unreadable through the local reader. */
+        }
         this.#nextIndex = index + 1;
         this.#segments += 1;
         this.#active = {

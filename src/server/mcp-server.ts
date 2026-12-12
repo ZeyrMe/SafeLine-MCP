@@ -1,3 +1,6 @@
+import { ChainInspector, CHAIN_QUERY_DESCRIPTION } from "../chains/inspector.js";
+import { readEventTermination, type EventTermination } from "../observability/events.js";
+import type { LocalEventReader } from "../observability/event-reader.js";
 import { Buffer } from "node:buffer";
 import { performance } from "node:perf_hooks";
 import { McpServer, type CallToolResult, type Server } from "@modelcontextprotocol/server";
@@ -32,6 +35,7 @@ import {
 } from "./resources.js";
 
 export interface CreateSafeLineMcpServerOptions {
+  readonly eventReader?: LocalEventReader;
   readonly version?: string;
   readonly workerPool?: WorkerPool;
   readonly codemode?: boolean;
@@ -61,6 +65,8 @@ function buildServerInstructions(manager: InstanceManager): string {
     "3. Call execute({ instance?, code, truncate? }) with an async JS function body calling `await safeline.request({ method, path, query?, body?, headers? })`. Prefer native API query filters/pagination declared in the schema, project/aggregate in JS, and return only needed fields. Use `await runtime.sleep(ms)` for bounded in-execution sampling and `await runtime.budget()` for a read-only budget snapshot; neither is a background task or cross-call scheduler.",
     "4. Large permitted execute results can include a host-generated `resources` table. Recover retained bytes with `await artifact.read({ uri, offset?, length? })`; each Base64 chunk decodes independently and reads never repeat the upstream request.",
     "5. Empty arrays/null are successful data; `truncated: true` means local output was cut. Failures include source/stage/dispatch/outcome and retry guidance. `executionSummary` retains observed sibling success, local non-dispatch, unknown results, and unsettled requests; use text() before risky work if partial results matter. Never replay a write when outcome is unknown. A caught request Error exposes sanitized `error.detail`; inspect `safeline.operation()` before correcting parameters.",
+    CHAIN_QUERY_DESCRIPTION,
+    "Use await chain.list({ limit: 5 }) then chain.read({ callId }) inside execute for local operation evidence. Queries do not repeat API requests.",
     "Readonly instances allow only audited non-mutating operations; auth/token/user/TOTP/license/private-key endpoints are denied in all modes.",
     `Approval policy: ${manager.approvalMode}. Form capability is checked for each request, not assumed from startup. required blocks every full-tier operation unless explicitly confirmed. auto preserves existing permissions when no confirmation is requested, and can continue with approvalUnavailable only when Form is known unavailable before asking. off ignores approval intent with approvalIgnored.`,
     "For an operation that warrants confirmation, set requestApproval: true inside safeline.request. This asks the user; it is never approval itself. Respect the actual Form response. On refusal or approval error, stop and explain the reason; never remove the field, change parameters, or quietly retry. Auto is discretionary; use required for mandatory approval.",
@@ -91,8 +97,8 @@ interface ObservedCall {
   readonly startedAtMs: number;
 }
 
-function beginCall(session: SessionScope, toolName: string): ObservedCall {
-  const started = startCall(session, toolName);
+function beginCall(session: SessionScope, toolName: string, instanceId?: string): ObservedCall {
+  const started = startCall(session, toolName, instanceId);
   return {
     scope: started.scope,
     tool: started.tool ?? "instances",
@@ -104,7 +110,7 @@ function finishCall(
   call: ObservedCall,
   outcome: "success" | "failure" | "cancelled",
   isError: boolean,
-  termination?: { kind: string; source: "cancellation" | "sandbox"; stage: "request" | "script" },
+  termination?: EventTermination,
 ): void {
   endCall(call.scope, {
     tool: call.tool,
@@ -143,6 +149,7 @@ export function createSafeLineMcpServer(
 ): McpServer | Server {
   if (options.codemode === false) {
     return createConventionalMcpServer(manager, {
+      ...(options.eventReader === undefined ? {} : { eventReader: options.eventReader }),
       ...(options.version === undefined ? {} : { version: options.version }),
       ...(options.maxConcurrentCalls === undefined
         ? {}
@@ -181,12 +188,14 @@ export function createSafeLineMcpServer(
       ? {}
       : { processStartEventId: options.processStartEventId }),
   });
+  const chains = new ChainInspector(manager, session, options.eventReader);
   const resourceSession = createResourceSession(manager);
   const previousClose = server.server.onclose;
   server.server.onclose = () => {
     try {
       previousClose?.call(server.server);
     } finally {
+      chains.close();
       approvals.close();
     }
   };
@@ -355,7 +364,7 @@ export function createSafeLineMcpServer(
           ctx,
           { name: "execute", arguments: args },
           async (channel, signal): Promise<ApprovalWork> => {
-            const call = beginCall(session, "execute");
+            const call = beginCall(session, "execute", manager.getCallInstanceId(args));
             let resolvedInstance: string | undefined;
             let completed = false;
             const work = (result: CallToolResult): ApprovalWork => ({
@@ -383,6 +392,13 @@ export function createSafeLineMcpServer(
                   call,
                   result.isError === true ? "failure" : "success",
                   result.isError === true,
+                  readEventTermination(
+                    typeof structured === "object" &&
+                      structured !== null &&
+                      "termination" in structured
+                      ? structured["termination"]
+                      : undefined,
+                  ),
                 );
               },
               abandon: () => {
@@ -395,6 +411,8 @@ export function createSafeLineMcpServer(
               resolvedInstance = manager.resolveInstanceName(args.instance);
               const result = await runExecuteSandbox({
                 instanceName: resolvedInstance,
+                chainQuery: (input, readSignal) =>
+                  chains.query(input, readSignal, resolvedInstance),
                 code: args.code,
                 executeRequest: (request, signal, onResponseBytes, onHttpAttempt) =>
                   manager.executeRequest(
@@ -445,7 +463,7 @@ export function createSafeLineMcpServer(
           },
         );
       } catch (error) {
-        const call = beginCall(session, "execute");
+        const call = beginCall(session, "execute", manager.getCallInstanceId(args));
         const result = buildToolErrorResult(args.instance, error, manager);
         failCall(call, ctx.mcpReq.signal.aborted ? "cancelled" : "failure", result);
         return result;

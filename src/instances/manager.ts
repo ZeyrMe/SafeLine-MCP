@@ -21,6 +21,8 @@ import {
   endAttempt,
   endDiscovery,
   endOperation,
+  recordOperationDelivery,
+  operationKeyHash,
   type OperationScope,
   startAttempt,
   startDiscovery,
@@ -76,6 +78,10 @@ export interface InstanceManagerOptions {
 }
 
 export interface ExecutedApiResult {
+  /** Host-only capability; never serialized to a guest. */
+  readonly observeDelivery?: (
+    delivery: import("../observability/events.js").OperationDelivery,
+  ) => void;
   readonly data: unknown;
   readonly rawBytes: number;
   readonly wireBytes: number;
@@ -163,6 +169,23 @@ export class InstanceManager {
     return this.#instances.get(name)?.observabilityId;
   }
 
+  /** Passive mapping for a fixed-instance tool call; never accepts an opaque event id. */
+  public getCallInstanceId(args: unknown): string | undefined {
+    const field =
+      typeof args === "object" && args !== null
+        ? Object.getOwnPropertyDescriptor(args, "instance")
+        : undefined;
+    if (field !== undefined && !("value" in field)) return undefined;
+    const requested: unknown = field?.value;
+    const name =
+      typeof requested === "string"
+        ? requested
+        : requested === undefined && this.#orderedNames.length === 1
+          ? this.#orderedNames[0]
+          : undefined;
+    return name === undefined ? undefined : this.#instances.get(name)?.observabilityId;
+  }
+
   public get instanceNames(): readonly string[] {
     return this.#orderedNames;
   }
@@ -197,6 +220,35 @@ export class InstanceManager {
   public isResourceAuthorized(name: string): boolean {
     const instance = this.#instances.get(name);
     return !this.#closed && instance?.status === "ready" && instance.docsStatus === "loaded";
+  }
+
+  public getChainAuthorities(): readonly {
+    name: string;
+    instanceId: string;
+    operations: ReadonlyMap<string, { method: HttpMethod; path: string }>;
+  }[] {
+    if (this.#closed || this.#instances.size > 64) return [];
+    let descriptorWork = 0;
+    for (const instance of this.#instances.values()) {
+      descriptorWork += instance.index?.byKey.size ?? 0;
+      if (descriptorWork > 16384) return [];
+    }
+    return [...this.#instances.values()]
+      .filter((instance) => instance.status === "ready" && instance.docsStatus === "loaded")
+      .map((instance) => {
+        const operations = new Map<string, { method: HttpMethod; path: string }>();
+        const ambiguous = new Set<string>();
+        for (const operation of instance.index?.byKey.values() ?? []) {
+          const tier = resolveWhitelistTier(operation.method, operation.path);
+          if (!tier.allowed || (tier.tier === "full" && instance.config.permission !== "full"))
+            continue;
+          const hash = operationKeyHash(operation.operationKey);
+          if (operations.has(hash)) ambiguous.add(hash);
+          operations.set(hash, { method: operation.method, path: operation.path });
+        }
+        for (const hash of ambiguous) operations.delete(hash);
+        return { name: instance.config.name, instanceId: instance.observabilityId, operations };
+      });
   }
 
   public async initializeAll(signal?: AbortSignal): Promise<void> {
@@ -665,6 +717,9 @@ export class InstanceManager {
 
       if (operationScope !== undefined) {
         endOperation(operationScope, {
+          operationKey: prepared.operation.operationKey,
+          source: "response",
+          stage: "response",
           dispatch: "dispatched",
           outcome: "success",
           status: response.status,
@@ -673,6 +728,12 @@ export class InstanceManager {
         });
       }
       return {
+        ...(operationScope === undefined
+          ? {}
+          : {
+              observeDelivery: (delivery: import("../observability/events.js").OperationDelivery) =>
+                recordOperationDelivery(operationScope, delivery),
+            }),
         data,
         rawBytes: response.rawBytes,
         wireBytes: response.wireBytes ?? response.rawBytes,
@@ -691,7 +752,12 @@ export class InstanceManager {
             dispatch: "unknown",
             outcome: "unknown",
           });
-      this.#recordRejected(operationScope, failure.detail, httpAttempts);
+      this.#recordRejected(
+        operationScope,
+        failure.detail,
+        httpAttempts,
+        prepared.operation.operationKey,
+      );
       throw failure;
     }
   }
@@ -731,9 +797,13 @@ export class InstanceManager {
     operation: OperationScope | undefined,
     detail: ApiExecutionFailure,
     httpAttempts = 0,
+    operationKey?: string,
   ): void {
     if (operation === undefined) return;
     endOperation(operation, {
+      source: detail.source,
+      stage: detail.stage,
+      ...(operationKey === undefined ? {} : { operationKey }),
       dispatch: detail.dispatch,
       outcome: detail.outcome,
       ...(detail.status === undefined ? {} : { status: detail.status }),

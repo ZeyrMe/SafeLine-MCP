@@ -194,6 +194,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       () => {
         return createSafeLineMcpServer(manager, {
           version: PACKAGE_VERSION,
+          eventReader: observability.reader,
           codemode: config.codemode,
           ...(processStartEventId === undefined ? {} : { processStartEventId }),
         });

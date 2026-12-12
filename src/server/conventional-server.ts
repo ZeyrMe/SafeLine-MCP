@@ -1,3 +1,10 @@
+import {
+  ChainInspector,
+  CHAIN_QUERY_DESCRIPTION,
+  CHAIN_QUERY_SCHEMA,
+} from "../chains/inspector.js";
+import { readEventTermination, type EventTermination } from "../observability/events.js";
+import type { LocalEventReader } from "../observability/event-reader.js";
 import { Buffer } from "node:buffer";
 import { performance } from "node:perf_hooks";
 
@@ -45,8 +52,8 @@ interface ObservedCall {
   readonly startedAtMs: number;
 }
 
-function beginCall(session: SessionScope, toolName: string): ObservedCall {
-  const started = startCall(session, toolName);
+function beginCall(session: SessionScope, toolName: string, instanceId?: string): ObservedCall {
+  const started = startCall(session, toolName, instanceId);
   return {
     scope: started.scope,
     tool: started.tool ?? "instances",
@@ -58,7 +65,7 @@ function finishCall(
   call: ObservedCall,
   outcome: "success" | "failure" | "cancelled",
   isError: boolean,
-  termination?: { kind: string; source: "cancellation" | "sandbox"; stage: "request" | "script" },
+  termination?: EventTermination,
 ): void {
   endCall(call.scope, {
     tool: call.tool,
@@ -91,6 +98,7 @@ function failCall(
 }
 
 export interface CreateConventionalMcpServerOptions {
+  readonly eventReader?: LocalEventReader;
   readonly version?: string;
   readonly maxConcurrentCalls?: number;
   readonly maxQueuedCalls?: number;
@@ -184,7 +192,22 @@ export function createConventionalMcpServer(
   if (tools.some((definition) => definition.name === ARTIFACTS_READ_TOOL.name)) {
     throw new Error(`Conventional tool name collision: ${ARTIFACTS_READ_TOOL.name}`);
   }
-  const publishedTools = [INSTANCES_TOOL, ARTIFACTS_READ_TOOL, ...tools.map(toMcpTool)];
+  const chainTool: Tool = {
+    name: "operation_chain",
+    title: "Inspect Local Operation Chain",
+    description: CHAIN_QUERY_DESCRIPTION,
+    inputSchema: CHAIN_QUERY_SCHEMA,
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  };
+  for (const fixed of [INSTANCES_TOOL, ARTIFACTS_READ_TOOL, chainTool])
+    if (tools.some((definition) => definition.name === fixed.name))
+      throw new Error(`Conventional tool name collision: ${fixed.name}`);
+  const publishedTools = [INSTANCES_TOOL, ARTIFACTS_READ_TOOL, chainTool, ...tools.map(toMcpTool)];
   const toolDefinitions = new Map<string, ConventionalToolDefinition>();
   for (const definition of tools) {
     toolDefinitions.set(definition.name, definition);
@@ -217,12 +240,14 @@ export function createConventionalMcpServer(
       ? {}
       : { processStartEventId: options.processStartEventId }),
   });
+  const chains = new ChainInspector(manager, session, options.eventReader);
   const resourceSession = createResourceSession(manager);
   const previousClose = server.onclose;
   server.onclose = () => {
     try {
       previousClose?.call(server);
     } finally {
+      chains.close();
       approvals.close();
     }
   };
@@ -236,6 +261,32 @@ export function createConventionalMcpServer(
 
   server.setRequestHandler("tools/call", async (request, ctx) => {
     const name = request.params.name;
+    if (name === "operation_chain") {
+      const call = beginCall(session, name);
+      try {
+        approvals.rejectUnexpectedInput(ctx);
+        const value = await limiter.run(ctx.mcpReq.signal, () =>
+          chains.query(request.params.arguments ?? {}, ctx.mcpReq.signal),
+        );
+        const formatted = formatAndTruncateOutput({
+          instance: "local",
+          mode: "tool",
+          ok: true,
+          value,
+          logs: [],
+          secrets: manager.secrets,
+        });
+        recordTextOutput(call, formatted.text, formatted.structuredContent["truncated"] === true);
+        finishCall(call, "success", false);
+        return {
+          content: [{ type: "text", text: formatted.text }],
+          structuredContent: formatted.structuredContent,
+        };
+      } catch (error) {
+        return failCall(call, "failure", buildToolErrorResult(undefined, error, manager.secrets));
+      }
+    }
+
     if (name === "instances") {
       const call = beginCall(session, "instances");
       try {
@@ -333,14 +384,22 @@ export function createConventionalMcpServer(
         ctx,
         { name, arguments: request.params.arguments === undefined ? {} : request.params.arguments },
         async (channel, signal): Promise<ApprovalWork> => {
-          const call = beginCall(session, name);
+          const call = beginCall(
+            session,
+            name,
+            manager.getCallInstanceId(request.params.arguments),
+          );
           let resolvedInstance: string | undefined;
           let completed = false;
+          let deliveryObserver: import("../instances/manager.js").ExecutedApiResult["observeDelivery"];
           const work = (result: CallToolResult): ApprovalWork => ({
             result,
             deliver: () => {
               if (completed) return;
               completed = true;
+              deliveryObserver?.(
+                result.isError === true ? "response_discarded" : "output_submitted",
+              );
               const text = result.content[0]?.type === "text" ? result.content[0].text : "";
               const structured: unknown = result.structuredContent;
               recordTextOutput(
@@ -355,11 +414,19 @@ export function createConventionalMcpServer(
                 call,
                 result.isError === true ? "failure" : "success",
                 result.isError === true,
+                readEventTermination(
+                  typeof structured === "object" &&
+                    structured !== null &&
+                    "termination" in structured
+                    ? structured["termination"]
+                    : undefined,
+                ),
               );
             },
             abandon: () => {
               if (completed) return;
               completed = true;
+              deliveryObserver?.("response_discarded");
               finishCall(call, "cancelled", true);
             },
           });
@@ -386,6 +453,7 @@ export function createConventionalMcpServer(
                 channel,
               ),
             );
+            deliveryObserver = result.observeDelivery;
             const formatted = formatAndTruncateOutput({
               instance: resolvedInstance,
               mode: "tool",
@@ -444,6 +512,8 @@ function buildConventionalInstructions(manager: InstanceManager, toolCount: numb
     `Configured instances: ${instanceSummary}. ${multi ? 'Always pass "instance" when calling an operation tool.' : "The instance argument may be omitted."}`,
     `The instances tool reports initialization status. ${toolCount} operation tools were generated from successfully discovered, authorized endpoints.`,
     "Operation tools bind their HTTP method and path. Supply path parameters as path.{name}, query parameters as query.{name}, declared request headers as headers.{name}, and JSON requests as body.",
+    CHAIN_QUERY_DESCRIPTION,
+    "Use operation_chain with action list/read for local evidence; callId is a locator within this connection.",
     `Approval policy: ${manager.approvalMode}. Form capability is checked for each call. required blocks every full-tier operation without confirmation. With auto, set top-level requestApproval: true when the current operation warrants asking the user; known unsupported Form can continue with approvalUnavailable. off ignores the intent with approvalIgnored.`,
     "Approval intent is not a decision. Stop on refusal or approval failure and explain it; never remove requestApproval, substitute parameters, or quietly retry. Auto is discretionary; use required for mandatory approval.",
     "Availability notes only consider instances whose OpenAPI documents loaded successfully; use instances to inspect failed or pending instances.",

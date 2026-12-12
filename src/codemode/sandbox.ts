@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import type { OperationDelivery } from "../observability/events.js";
 import type { ApprovalNotices } from "../approval/contracts.js";
 import {
   type CodemodeExecuteOptions,
@@ -379,7 +380,17 @@ export class WorkerPool {
 
 const globalWorkerPool = new WorkerPool(MAX_GLOBAL_WORKERS);
 
+type DeliveryObserver = (delivery: OperationDelivery) => void;
+function notifyDelivery(observer: DeliveryObserver | undefined, delivery: OperationDelivery): void {
+  try {
+    observer?.(delivery);
+  } catch {
+    /* Observability cannot change execution. */
+  }
+}
+
 interface ExecuteRequestResponse {
+  readonly observeDelivery?: DeliveryObserver;
   readonly data: unknown;
   readonly rawBytes?: number;
   readonly wireBytes?: number;
@@ -417,6 +428,7 @@ export interface RunExecuteSandboxOptions {
   readonly maxCumulativeBytes?: number;
   readonly waitBudgetMs?: number;
   readonly secrets?: readonly string[];
+  readonly chainQuery?: (input: unknown, signal: AbortSignal) => Promise<Record<string, unknown>>;
   readonly approvalNotices?: () => ApprovalNotices;
   /** Host-global resource reader; never a fourth MCP tool. */
   readonly resourceRead?: ResourceReadOptions;
@@ -484,6 +496,8 @@ export async function runExecuteSandbox(
   const maxCumulativeBytes = options.maxCumulativeBytes ?? MAX_CUMULATIVE_RESPONSE_BYTES;
   let httpAttempts = 0;
   let artifactReadInvoked = false;
+  let chainQueryInvoked = false;
+  const deliveryObservers = new WeakMap<object, DeliveryObserver>();
   const executionController = new AbortController();
 
   let reservation: WorkerReservation | undefined;
@@ -509,6 +523,7 @@ export async function runExecuteSandbox(
       (attempt) => {
         httpAttempts += attempt;
       },
+      deliveryObservers,
     );
     const globals: StructuredGlobal[] = [
       {
@@ -524,6 +539,12 @@ export async function runExecuteSandbox(
         execute: () => runtime.budget(),
       },
     ];
+    if (options.chainQuery !== undefined)
+      globals.push(
+        ...createChainGlobals(options.chainQuery, runtime, () => {
+          chainQueryInvoked = true;
+        }),
+      );
     if (options.resourceRead !== undefined) {
       const artifactRead = createArtifactReadGlobal(options.resourceRead, runtime, () => {
         artifactReadInvoked = true;
@@ -538,6 +559,7 @@ export async function runExecuteSandbox(
       timeoutMs: options.timeoutMs ?? SANDBOX_TIMEOUT_MS,
       ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
       globals,
+      deliveryObservers,
       runtime,
     });
     termination ??= runtime.termination;
@@ -548,7 +570,7 @@ export async function runExecuteSandbox(
     // Never snapshot that projection: a second resource would recurse and a
     // truncated chunk array would expose inconsistent payload/cursor pairs.
     const outputResources =
-      options.outputResources !== undefined && !artifactReadInvoked
+      options.outputResources !== undefined && !artifactReadInvoked && !chainQueryInvoked
         ? options.outputResources
         : undefined;
     return formatResult("execute", options.instanceName, result, {
@@ -611,31 +633,34 @@ export function getSearchDeclarations(): string {
 }
 
 export function getExecuteDeclarations(): string {
-  return renderDeclarations({
-    tools: [],
-    globals: [
-      declarationTool(
-        EXECUTE_GLOBAL_NAME,
-        "Send one authorized SafeLine API request through the host client. Use a method/path verified by search, optionally with query, body, and headers.",
-        EXECUTE_SIGNATURE,
-      ),
-      declarationTool(
-        SLEEP_GLOBAL_NAME,
-        "Wait between bounded samples without Node timers. Reservations count against the execution and wait budgets; parallel waits share that budget.",
-        SLEEP_SIGNATURE,
-      ),
-      declarationTool(
-        BUDGET_GLOBAL_NAME,
-        "Read this execution's current time, request, response-byte, wait and host-call budget. No network request or reservation.",
-        BUDGET_SIGNATURE,
-      ),
-      declarationTool(
-        ARTIFACT_READ_GLOBAL_NAME,
-        "Read one bounded chunk of an output resource retained by the host. Each Base64 chunk decodes independently; offsets count stored bytes, not Base64 characters.",
-        ARTIFACT_READ_SIGNATURE,
-      ),
-    ],
-  });
+  return (
+    renderDeclarations({
+      tools: [],
+      globals: [
+        declarationTool(
+          EXECUTE_GLOBAL_NAME,
+          "Send one authorized SafeLine API request through the host client. Use a method/path verified by search, optionally with query, body, and headers.",
+          EXECUTE_SIGNATURE,
+        ),
+        declarationTool(
+          SLEEP_GLOBAL_NAME,
+          "Wait between bounded samples without Node timers. Reservations count against the execution and wait budgets; parallel waits share that budget.",
+          SLEEP_SIGNATURE,
+        ),
+        declarationTool(
+          BUDGET_GLOBAL_NAME,
+          "Read this execution's current time, request, response-byte, wait and host-call budget. No network request or reservation.",
+          BUDGET_SIGNATURE,
+        ),
+        declarationTool(
+          ARTIFACT_READ_GLOBAL_NAME,
+          "Read one bounded chunk of an output resource retained by the host. Each Base64 chunk decodes independently; offsets count stored bytes, not Base64 characters.",
+          ARTIFACT_READ_SIGNATURE,
+        ),
+      ],
+    }) +
+    "\nchain.list(input: { instance?: string; since?: string; until?: string; outcome?: string; limit?: number; cursor?: string }): Promise<unknown>;\nchain.read(input: { callId: string; instance?: string; limit?: number; cursor?: string }): Promise<unknown>; // Local evidence only, max 8 queries / 256 KiB per execute. Use after multi-step work; never replays or approves. Missing evidence is unknown."
+  );
 }
 
 function createSandbox(
@@ -705,6 +730,7 @@ function createExecuteGlobal(
   runtime: ExecutionRuntime,
   maxConcurrency: number,
   recordHttpAttempts: (attempt: number) => void,
+  deliveryObservers: WeakMap<object, DeliveryObserver>,
 ): CodemodeTool {
   const queue = new RequestQueue(maxConcurrency, runtime);
   return {
@@ -718,6 +744,7 @@ function createExecuteGlobal(
       let observedAttempts = 0;
       let lease: (() => void) | undefined;
 
+      let responseObserver: DeliveryObserver | undefined;
       let streamedBytes = 0;
       const onHttpAttempt = (_attempt: number): void => {
         observedAttempts += 1;
@@ -741,6 +768,7 @@ function createExecuteGlobal(
           onResponseBytes,
           onHttpAttempt,
         );
+        responseObserver = response.observeDelivery;
         if (observedAttempts === 0) {
           recordHttpAttempts(response.httpAttempts ?? 0);
           if ((response.httpAttempts ?? 0) > 0) runtime.markDispatched(facts);
@@ -760,8 +788,11 @@ function createExecuteGlobal(
         }
         runtime.markDispatched(facts);
         runtime.settleRequest({ success: true, dispatch: "dispatched" }, facts);
-        return { data: response.data };
+        const value = { data: response.data };
+        if (responseObserver !== undefined) deliveryObservers.set(value, responseObserver);
+        return value;
       } catch (error) {
+        notifyDelivery(responseObserver, "response_discarded");
         const failure = executionFailurePayload(error);
         const original =
           typeof error === "object" && error !== null && "detail" in error
@@ -989,6 +1020,7 @@ async function executeStructuredSandbox(
     readonly timeoutMs: number;
     readonly secrets?: readonly string[];
     readonly globals: readonly StructuredGlobal[];
+    readonly deliveryObservers?: WeakMap<object, DeliveryObserver>;
     readonly runtime: ExecutionRuntime;
   },
 ): Promise<StructuredSandboxResult> {
@@ -1003,6 +1035,7 @@ async function executeStructuredSandbox(
       readonly id: number;
       readonly outcome: CodemodeOutcome;
       readonly detail?: ApiExecutionFailure;
+      readonly observer?: DeliveryObserver;
     }
   >();
   const hostFailures = new Map<number, ApiExecutionFailure>();
@@ -1021,7 +1054,13 @@ async function executeStructuredSandbox(
     delivered.delete(first);
     if (outcome.detail !== undefined) hostFailures.set(first, outcome.detail);
     deliveredSequence = first;
-    run.deliver(first, Date.now(), outcome.id, outcome.outcome);
+    try {
+      run.deliver(first, Date.now(), outcome.id, outcome.outcome);
+      notifyDelivery(outcome.observer, "bridge_submitted");
+    } catch (error) {
+      notifyDelivery(outcome.observer, "response_discarded");
+      throw error;
+    }
   };
 
   const fail = (
@@ -1090,13 +1129,21 @@ async function executeStructuredSandbox(
         .then(() => global.execute(call.args, { signal: controller.signal }))
         .then(
           (value) => {
+            const observer =
+              typeof value === "object" && value !== null
+                ? options.deliveryObservers?.get(value)
+                : undefined;
             const item = pending.get(call.id);
-            if (item === undefined) return;
+            if (item === undefined) {
+              notifyDelivery(observer, "response_discarded");
+              return;
+            }
             pending.delete(call.id);
             item.release();
             options.signal.removeEventListener("abort", onAbort);
             delivered.set(currentSequence, {
               id: call.id,
+              ...(observer === undefined ? {} : { observer }),
               outcome: {
                 ok: true,
                 value: redactBridgeValue(value, bridgeSecrets),
@@ -1149,6 +1196,9 @@ async function executeStructuredSandbox(
     }
     return result;
   } finally {
+    for (const outcome of delivered.values())
+      notifyDelivery(outcome.observer, "response_discarded");
+    delivered.clear();
     for (const pendingCall of pending.values()) pendingCall.release();
     pending.clear();
   }
@@ -1533,4 +1583,42 @@ function safeErrorMessage(error: unknown): string {
     return error.message;
   }
   return String(error);
+}
+
+function createChainGlobals(
+  query: NonNullable<RunExecuteSandboxOptions["chainQuery"]>,
+  runtime: ExecutionRuntime,
+  onInvoke: () => void,
+): StructuredGlobal[] {
+  let calls = 0;
+  let bytes = 0;
+  let pending = 0;
+  return (["list", "read"] as const).map((action) => ({
+    name: `chain.${action}`,
+    execute: async (args, context) => {
+      onInvoke();
+      if (++calls > 8 || pending >= 2)
+        throw localExecutionError("chain_query_limit", "Local chain query budget exceeded", {
+          source: "budget",
+          stage: "budget",
+        });
+      if (!isRecordArgument(args) || Object.hasOwn(args, "action"))
+        throw localExecutionError("invalid_chain_query", "Invalid chain query");
+      pending++;
+      try {
+        const result = await query({ ...args, action }, context.signal);
+        const size = Buffer.byteLength(JSON.stringify(result), "utf8");
+        bytes += size;
+        if (bytes > 256 * 1024)
+          throw localExecutionError("chain_query_limit", "Local chain byte budget exceeded", {
+            source: "budget",
+            stage: "budget",
+          });
+        runtime.chargeResponse(size);
+        return result;
+      } finally {
+        pending--;
+      }
+    },
+  }));
 }

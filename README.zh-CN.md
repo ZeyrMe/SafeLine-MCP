@@ -379,6 +379,42 @@ Code Mode 读取消耗宿主调用及累计响应预算，不计为业务 API �
 
 可重复传入 `--instance <json>`（与单实例参数互斥），支持键：`name`、`url`、`tokenEnv`、`permission`、`ssh`、`sshKey`、`sshFingerprint`、`insecure`、`swaggerUrl`。启动时严格拒绝未知字段、重复实例名及空 Token。
 
+### 操作链按需查询（#15）
+
+多步操作后，可查询已观察到的业务操作、审批、HTTP 尝试及证据缺口。Code Mode 仍只有三个
+MCP 工具；在 `execute` 中使用：
+
+```javascript
+return await chain.list({ limit: 5 });
+// 取得 callId 后，在另一次 execute 中查询：
+return await chain.read({ callId: "<列表返回的 callId>", limit: 5 });
+```
+
+传统模式增加一个固定工具 `operation_chain`，输入为
+`{ action: "list", instance?, since?, until?, outcome?, limit?, cursor? }` 或
+`{ action: "read", callId, instance?, limit?, cursor? }`。Code Mode 的 `chain.list/read`
+接受同样字段但省略 `action`。Code 默认查询执行所选实例，显式 `instance` 可选择当前有权的其他实例；
+传统模式未指定实例时包含本连接当前有权实例。ID 只是定位符，不授予其他连接、以前运行、已移除实例
+或已撤销操作的访问权。
+
+列表默认最近 24 小时的 5 次调用，最多 20 次、时间窗口最多 7 天；详情默认 5 个操作，最多 10 个，
+优先显示失败或未知证据。每个操作的尝试、审批和证据引用也有限额，`omitted` 表示省略数量。
+使用相同查询参数和 `nextCursor` 继续分页；游标 60 秒过期，绑定证据成员和截止点，证据保留状态或权限
+变化后返回 unavailable。`hasMore`、`display`、`continuation` 表达分页，与证据缺失分开。
+每次查询最多 48 KiB；每次执行最多 8 次、2 个并发查询，累计查询响应最多 256 KiB，仍受原有宿主调用、
+取消、时间和响应预算约束。链结果采用有界分页，不资源化；执行中查询过链时最终输出也不进入资源存储。
+
+`observedCounts` 分开统计操作、HTTP 尝试、审批和派发状态。批准只证明获得许可；未知派发或缺终态
+不能证明未发送。成功响应只证明已观察到该响应，不独立验证远端状态。`bridge_submitted`、
+`output_submitted` 表示宿主交付，不证明模型已读；`response_discarded` 可与上游成功同时存在。
+脚本之后失败不会抹掉先前操作的成功事实，所属调用可为 partial。并发操作按显式关系归属，不猜测数据依赖。
+仅在可证明调用属于单一实例时展示调用级输出和终止信息，否则以 `unattributed_scoped` 隐去这些元数据。
+
+`available`、`partial`、`unavailable` 描述选区证据；它不是持久化或防篡改审计保证，缺失记录可能还包含
+未观察到的操作。内存不跨重启保留；`--log=off` 时不可用。POSIX file 模式可从 writer 可信段补充当前会话
+已淘汰记录；Windows 目前只使用内存视图，不补读磁盘。不浏览任意日志或开放跨会话历史。查询不发送
+业务 HTTP、不申请审批、不重试、恢复或回滚。不捕获正文及配置前后状态，不生成 diff，也不额外 GET。
+
 ### 本地诊断（#9 / #12）
 
 SafeLine MCP 保留一组有界、最小化的运行时事件用于本地排障。它是尽力而为的诊断，不是审计账本，也不会改变工具结果、权限、请求校验或脱敏行为。
@@ -387,7 +423,7 @@ SafeLine MCP 保留一组有界、最小化的运行时事件用于本地排障�
 - **`--log=file`**：同时把事件以 JSONL 追加到 `~/.local/state/safeline-mcp`（Linux）、`~/Library/Logs/SafeLine-MCP`（macOS）或 `%LOCALAPPDATA%/SafeLine-MCP/Logs`（Windows），或 `--log-dir` 指定目录。文件仅当前用户可读写（POSIX 上文件 `0600`、目录 `0700`），单段 `4 MiB` 轮转、每进程最多 `2` 段、保留 `7` 天，并以 `64 MiB` 作为尽力而为的目录容量目标（每进程上限是硬限制；多进程并发时目录总量可能暂时超过目标）。若目录缺失、不安全或不可写，服务会降级为仅内存诊断并输出一条有界 `stderr` 警告。
 - **`--log=off`**：不保留可选事件。安全脱敏、权限检查和关键 `stderr` 诊断不受影响。
 
-事件只包含宿主控制的元数据：进程/会话/调用/操作/尝试标识、HTTP 状态、字节数、耗时、有界错误类别、dispatch/resolution 事实和截断标记。请求路径、查询串、请求头、请求体、脚本、沙箱控制台输出、堆栈、实例地址和凭据永远不会被记录。事件使用宿主生成的显式 ID 和进程内单调序号关联；序号缺口表示事件被丢弃。`dispatch: "dispatched"` 仅表示观察到响应字节或请求 `finish` 事件，不代表上游已接收或已执行；本地 `write` 成功也不代表客户端或模型已读取结果。每个返回结果的工具调用（包括错误结果）都恰好记录一条
+事件只包含宿主控制的元数据：进程/会话/调用/操作/尝试标识、HTTP 状态、字节数、耗时、有界错误类别、dispatch/resolution 事实和截断标记。请求路径、查询串、请求头、请求体、脚本、沙箱控制台输出、堆栈、实例地址和凭据永远不会被记录。事件使用宿主生成的显式 ID 和进程内单调序号关联；序号缺口可能来自过滤、范围选择、内存淘汰、截断或丢失，不能据此认定某个操作丢失。`dispatch: "dispatched"` 仅表示观察到响应字节或请求 `finish` 事件，不代表上游已接收或已执行；本地 `write` 成功也不代表客户端或模型已读取结果。每个返回结果的工具调用（包括错误结果）都恰好记录一条
 `output.end`；GET 重试的各次尝试依次编号为 `1`、`2`。最后一条 `process.end` 事件只记录关闭时观察到的
 持久化状态（`off`、`memory`、`file` 或 `degraded`）；由于该事件写于最后一次刷盘之前，刷盘是否成功
 会输出到 `stderr`。

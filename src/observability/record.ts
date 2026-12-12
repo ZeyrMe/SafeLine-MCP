@@ -122,6 +122,11 @@ export class EventRecorder {
     return this.#processId;
   }
 
+  /** Host snapshot boundary, including filtered/invalid sequence allocations. */
+  public get nextSequence(): number {
+    return this.#seq;
+  }
+
   public get stats(): RecorderStats {
     return {
       recorded: this.#recorded,
