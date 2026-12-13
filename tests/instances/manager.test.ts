@@ -1,3 +1,5 @@
+import { getEventListeners } from "node:events";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import { InstanceManager } from "../../src/instances/manager.js";
 import type { InstanceConfig, SafeLineClient } from "../../src/types/contracts.js";
@@ -61,6 +63,161 @@ const SAMPLE_SWAGGER = JSON.stringify({
       },
     },
   },
+});
+
+const SWAGGER_RESPONSE = { status: 200, contentType: "application/json", text: SAMPLE_SWAGGER };
+const CANCELLED_INITIALIZATION = {
+  detail: {
+    kind: "cancelled",
+    source: "cancellation",
+    stage: "selection",
+    dispatch: "not-dispatched",
+    instance: "default",
+  },
+};
+
+function pendingDiscovery() {
+  const response = Promise.withResolvers<typeof SWAGGER_RESPONSE>();
+  const fetchText = vi.fn<SafeLineClient["fetchText"]>(() => response.promise);
+  const request = vi.fn<SafeLineClient["request"]>();
+  const close = vi.fn<SafeLineClient["close"]>(async () => {});
+  const manager = new InstanceManager([makeConfig({ swaggerUrl: "/swagger/doc.json" })], {
+    clientFactory: () => ({ fetchText, request, close }),
+  });
+  return { manager, response, fetchText, request, close };
+}
+
+async function expectCancelled(operation: Promise<unknown>): Promise<void> {
+  await expect(Promise.race([operation, nextTurn()])).rejects.toMatchObject(
+    CANCELLED_INITIALIZATION,
+  );
+}
+
+describe("InstanceManager initialization cancellation", () => {
+  it.each(["first", "second"])("isolates cancellation of the %s caller", async (who) => {
+    const { manager, response, fetchText } = pendingDiscovery();
+    const first = new AbortController();
+    const second = new AbortController();
+    const initial = manager.getSchemaDocument(undefined, first.signal);
+    const joined = manager.getSchemaDocument(undefined, second.signal);
+    const leaving = who === "first" ? initial : joined;
+    const remaining = who === "first" ? joined : initial;
+    const caller = who === "first" ? first : second;
+    caller.abort();
+
+    await expectCancelled(leaving);
+    expect(getEventListeners(caller.signal, "abort")).toHaveLength(0);
+    expect(fetchText.mock.calls[0]?.[1]?.aborted).toBe(false);
+    expect(manager.getStatuses()[0]).toMatchObject({
+      status: "initializing",
+      docsStatus: "pending",
+    });
+
+    response.resolve(SWAGGER_RESPONSE);
+    await expect(remaining).resolves.toMatchObject({ instanceName: "default" });
+    expect(fetchText).toHaveBeenCalledTimes(1);
+    expect(manager.getStatuses()[0]?.status).toBe("ready");
+    expect(getEventListeners(first.signal, "abort")).toHaveLength(0);
+    expect(getEventListeners(second.signal, "abort")).toHaveLength(0);
+    await manager.close();
+  });
+
+  it("abandons discovery when everyone leaves and ignores its late success during a retry", async () => {
+    const { manager, response, fetchText, request } = pendingDiscovery();
+    const first = new AbortController();
+    const second = new AbortController();
+    const initial = manager.getSchemaDocument(undefined, first.signal);
+    const joined = manager.executeRequest(
+      undefined,
+      { method: "GET", path: "/api/open/events" },
+      second.signal,
+    );
+    const cancelled = Promise.allSettled([initial, joined]);
+    second.abort();
+    expect(fetchText.mock.calls[0]?.[1]?.aborted).toBe(false);
+    first.abort();
+    expect(fetchText.mock.calls[0]?.[1]?.aborted).toBe(true);
+
+    const replacement = Promise.withResolvers<typeof SWAGGER_RESPONSE>();
+    fetchText.mockReturnValueOnce(replacement.promise);
+    const retry = manager.getSchemaDocument();
+    expect(fetchText).toHaveBeenCalledTimes(2);
+    await expect(Promise.race([cancelled, nextTurn()])).resolves.toMatchObject([
+      { status: "rejected", reason: CANCELLED_INITIALIZATION },
+      { status: "rejected", reason: CANCELLED_INITIALIZATION },
+    ]);
+    response.resolve(SWAGGER_RESPONSE);
+    await nextTurn();
+    expect(manager.getOperationSnapshots()[0]?.docsStatus).toBe("pending");
+    const peer = manager.getSchemaDocument();
+    expect(fetchText).toHaveBeenCalledTimes(2);
+    replacement.resolve(SWAGGER_RESPONSE);
+    await Promise.all([retry, peer]);
+    expect(request).not.toHaveBeenCalled();
+    await manager.close();
+  });
+
+  it("never starts or joins discovery for a pre-aborted caller", async () => {
+    const { manager, response, fetchText } = pendingDiscovery();
+    const signal = AbortSignal.abort();
+    await expectCancelled(manager.getSearchContext(undefined, signal));
+    await manager.initializeAll(signal);
+    expect(fetchText).not.toHaveBeenCalled();
+
+    const startup = manager.initializeAll();
+    await expectCancelled(manager.getSchemaDocument(undefined, signal));
+    expect(fetchText.mock.calls[0]?.[1]?.aborted).toBe(false);
+    response.resolve(SWAGGER_RESPONSE);
+    await startup;
+    expect(manager.getStatuses()[0]?.status).toBe("ready");
+    await manager.close();
+  });
+
+  it("releases all waiters on close and prevents late publication", async () => {
+    const { manager, response, fetchText, close } = pendingDiscovery();
+    const caller = new AbortController();
+    const startup = manager.initializeAll();
+    const search = manager.getSearchContext(undefined, caller.signal);
+    const settled = Promise.allSettled([startup, search]);
+    await Promise.all([manager.close(), manager.close()]);
+    await expect(Promise.race([settled, nextTurn()])).resolves.toMatchObject([
+      { status: "fulfilled" },
+      { status: "rejected", reason: CANCELLED_INITIALIZATION },
+    ]);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(fetchText.mock.calls[0]?.[1]?.aborted).toBe(true);
+    expect(getEventListeners(caller.signal, "abort")).toHaveLength(0);
+    response.resolve(SWAGGER_RESPONSE);
+    await nextTurn();
+    expect(manager.getOperationSnapshots()[0]).toMatchObject({
+      docsStatus: "pending",
+      operations: undefined,
+    });
+    await expect(manager.getSchemaDocument()).rejects.toThrow(/closed/);
+  });
+
+  it("preserves the last failure across a cancelled retry and ignores late failure after recovery", async () => {
+    const { manager, response, fetchText } = pendingDiscovery();
+    const caller = new AbortController();
+    fetchText.mockRejectedValueOnce(new Error("temporary failure"));
+    await expect(manager.getSchemaDocument(undefined, caller.signal)).rejects.toThrow(
+      /temporary failure/,
+    );
+    expect(getEventListeners(caller.signal, "abort")).toHaveLength(0);
+    const previous = manager.getStatuses();
+    const retry = manager.getSchemaDocument(undefined, caller.signal);
+    caller.abort();
+    await expectCancelled(retry);
+    expect(manager.getStatuses()).toEqual(previous);
+
+    fetchText.mockResolvedValueOnce(SWAGGER_RESPONSE);
+    await manager.getSchemaDocument();
+    response.reject(new Error("late failure"));
+    await nextTurn();
+    expect(manager.getStatuses()[0]?.status).toBe("ready");
+    expect(fetchText).toHaveBeenCalledTimes(3);
+    await manager.close();
+  });
 });
 
 describe("InstanceManager", () => {

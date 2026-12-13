@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Safe Upstream Error Propagation**: Reads non-2xx bodies within existing streaming limits, preserves HTTP status even when parsing/decompression fails, and safely exposes selected JSON/plain-text reasons, delta-seconds `Retry-After`, and allowlisted request IDs. Raw HTML, error bodies, stack traces, credentials, and unlisted headers stay outside model output; conventional metadata and Code Mode discovery results are recursively redacted, including catalog filtering. Only non-empty string/object SafeLine `err` envelopes are treated as confirmed business failures.
 - **Deterministic Code Mode Error Bridge**: Uses pi-codemode 1.7.0's public `start()` / `deliver()` error properties for caught guest errors and deterministic sequence correlation for uncaught host failures, without modifying dependencies or trusting guest-forged execution facts. Concurrent HTTP operations still run in parallel; bridge responses are applied in deterministic call order.
+- **Execution reliability** — Unclassified write failures preserve replay uncertainty in both tool modes. Concurrent callers can leave discovery independently. Cancelled or released Worker reservations cannot launch a late Worker after their slot has been reassigned.
 
 ### Changed
 

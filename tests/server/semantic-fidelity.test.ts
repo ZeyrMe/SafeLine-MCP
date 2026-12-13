@@ -5,8 +5,9 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { buildConventionalTools } from "../../src/conventional/tools.js";
-import { InstanceManager } from "../../src/instances/manager.js";
+import { InstanceManager, type InstanceManagerOptions } from "../../src/instances/manager.js";
 import { createSafeLineMcpServer } from "../../src/server/mcp-server.js";
+import { createSafeLineClient } from "../../src/transport/http-client.js";
 import type { InstanceConfig } from "../../src/types/contracts.js";
 
 const TOKEN = "synthetic-configured-token-weolellj";
@@ -181,7 +182,12 @@ async function startFixture(): Promise<Fixture> {
   };
 }
 
-async function connect(fixture: Fixture, codemode: boolean, permission: "readonly" | "full") {
+async function connect(
+  fixture: Fixture,
+  codemode: boolean,
+  permission: "readonly" | "full",
+  options: InstanceManagerOptions = {},
+) {
   const config: InstanceConfig = {
     name: "synthetic",
     url: `http://127.0.0.1:${fixture.port}/`,
@@ -191,7 +197,7 @@ async function connect(fixture: Fixture, codemode: boolean, permission: "readonl
     permission,
     insecure: false,
   };
-  const manager = new InstanceManager([config]);
+  const manager = new InstanceManager([config], options);
   await manager.initializeAll();
   const server = createSafeLineMcpServer(manager, { codemode });
   const client = new Client({ name: "semantic-test", version: "1" });
@@ -363,6 +369,53 @@ describe("both MCP modes against real synthetic HTTP", () => {
       await ctx.close();
     }
   });
+
+  it.each([true, false])(
+    "preserves uncertainty when the client throws an unclassified write error (codemode=%s)",
+    async (codemode) => {
+      const fixture = await startFixture();
+      fixtures.push(fixture);
+      const ctx = await connect(fixture, codemode, "full", {
+        clientFactory(config) {
+          const client = createSafeLineClient(config);
+          return {
+            fetchText: client.fetchText.bind(client),
+            close: client.close.bind(client),
+            async request(input) {
+              try {
+                return await client.request(input);
+              } catch {
+                throw new Error(`Unexpected transport failure ${TOKEN}`);
+              }
+            },
+          };
+        },
+      });
+      try {
+        const result = await ctx.call(
+          codemode
+            ? `await safeline.request({method:"POST",path:"/api/open/site",body:{name:"write"}});`
+            : JSON.stringify({ body: { name: "write" } }),
+          "POST /api/open/site",
+        );
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            detail: {
+              method: "POST",
+              dispatch: "unknown",
+              outcome: "unknown",
+              retry: { later: false, replay: "unknown" },
+            },
+          },
+        });
+        expect(JSON.stringify(result)).not.toContain(TOKEN);
+        expect(fixture.writes.count).toBe(1);
+      } finally {
+        await ctx.close();
+      }
+    },
+  );
 
   it("does not claim a failed write was rolled back or safe to replay", async () => {
     const fixture = await startFixture();

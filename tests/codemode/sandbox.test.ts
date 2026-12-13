@@ -1,3 +1,4 @@
+import { CodemodeSandbox, loadQuickJSWasm } from "@earendil-works/pi-codemode";
 import { describe, expect, it, vi } from "vitest";
 import type { FormattedOutput } from "../../src/codemode/output.js";
 import { DEFAULT_OUTPUT_MAX_CHARS } from "../../src/codemode/output.js";
@@ -905,16 +906,108 @@ describe("worker pool", () => {
     expect(pool.activeCount).toBe(1);
   });
 
-  it("allows aborting an active reservation while it runs", async () => {
+  it("rejects a late worker launch after its slot has been reassigned", async () => {
+    const pool = new WorkerPool(1);
+    const first = await pool.reserve();
+    const queued = pool.reserve();
+    first.release();
+    const next = await queued;
+
+    expect(first.claimed).toBe(false);
+    expect(() => first.claim()).toThrow(/reservation/i);
+    expect(first.workerAcquired).toBe(false);
+    first.release();
+    expect(pool.activeCount).toBe(1);
+    const onExit = next.claim();
+    expect(next.workerAcquired).toBe(true);
+    onExit();
+    expect(pool.activeCount).toBe(0);
+  });
+
+  it("does not start a cancelled worker when WASM loads after the next worker starts", async () => {
+    const pool = new WorkerPool(1);
+    const controller = new AbortController();
+    const first = await pool.reserve({ signal: controller.signal });
+    const wasm = await loadQuickJSWasm();
+    const delayedWasm = Promise.withResolvers<typeof wasm>();
+    const lateAttempt = Promise.withResolvers<void>();
+    const firstStarted = vi.fn();
+    const firstSandbox = new CodemodeSandbox({
+      wasm: delayedWasm.promise,
+      acquireWorker: () => {
+        lateAttempt.resolve();
+        return first.claim();
+      },
+      onWorkerStarted: firstStarted,
+    });
+    const cancelled = firstSandbox.execute("return 1;", { signal: controller.signal });
+    const queued = pool.reserve();
+    controller.abort();
+    await expect(cancelled).resolves.toMatchObject({ ok: false, error: { kind: "aborted" } });
+    await firstSandbox.close();
+    first.release();
+
+    const next = await queued;
+    const finishNext = Promise.withResolvers<number>();
+    const nextExit = Promise.withResolvers<void>();
+    const nextSandbox = new CodemodeSandbox({
+      wasm,
+      acquireWorker: () => next.claim(),
+      onWorkerStarted: (exited) => {
+        nextExit.resolve(exited);
+        delayedWasm.resolve(wasm);
+      },
+      globals: [{ name: "finish", execute: () => finishNext.promise }],
+    });
+    const running = nextSandbox.execute("return await finish();");
+    try {
+      await lateAttempt.promise;
+      expect(firstStarted).not.toHaveBeenCalled();
+      expect(first.workerAcquired).toBe(false);
+      expect(next.workerAcquired).toBe(true);
+      expect(next.claimed).toBe(true);
+      expect(pool.activeCount).toBe(1);
+      finishNext.resolve(2);
+      await expect(running).resolves.toMatchObject({ ok: true, value: 2 });
+      await nextExit.promise;
+      expect(pool.activeCount).toBe(0);
+    } finally {
+      await nextSandbox.close();
+    }
+  });
+
+  it("rejects a worker launch cancelled before the host releases the slot", async () => {
     const pool = new WorkerPool(1);
     const controller = new AbortController();
     const active = await pool.reserve({ signal: controller.signal });
     expect(active.claimed).toBe(true);
     controller.abort();
+    expect(() => active.claim()).toThrow(/aborted/i);
+    expect(active.workerAcquired).toBe(false);
     active.release();
     active.release();
     expect(pool.activeCount).toBe(0);
     expect(pool.queuedCount).toBe(0);
+  });
+
+  it("keeps a claimed slot until worker exit even after cancellation", async () => {
+    const pool = new WorkerPool(1);
+    const controller = new AbortController();
+    const active = await pool.reserve({ signal: controller.signal });
+    const onExit = active.claim();
+    expect(() => active.claim()).toThrow(/reservation/i);
+    const queued = pool.reserve();
+    controller.abort();
+    expect(pool.activeCount).toBe(1);
+    expect(pool.queuedCount).toBe(1);
+
+    onExit();
+    const next = await queued;
+    onExit();
+    active.release();
+    expect(pool.activeCount).toBe(1);
+    next.release();
+    expect(pool.activeCount).toBe(0);
   });
 
   it("releases a transferred slot exactly once", async () => {
