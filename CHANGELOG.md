@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Local GitHub issue drafts** for bugs, compatibility problems and enhancements via `feedback.draft` in Code Mode and `feedback` in conventional mode. Diagnostics are opt-in. Users review and submit the title and Markdown body manually. Refs #17.
+
 - **Local diagnostic extraction** selects bounded startup, discovery and failure evidence from the current process and connection. Reports separate observations, gaps and hints, preserve uncertain writes and check current instance permissions without rediscovery. Refs #16.
 
 - **Bounded Local Operation Chains**: Adds a shared validated memory/JSONL event reader, explicit-ID reconstruction and current-connection authorized list/read views. Code Mode keeps three tools with `chain.list/read`; conventional mode adds `operation_chain`. Approval, dispatch, upstream outcome, delivery, missing evidence and pagination remain separate. No new dependencies, body capture, cross-session access, telemetry, diff or replay. Refs #15.

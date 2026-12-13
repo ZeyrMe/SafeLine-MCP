@@ -108,6 +108,12 @@ logging, missing prefixes, malformed records, changed permissions, cross-instanc
 unknown writes and bounded reports. Reader and server-event tests cover cancellation during queueing,
 host-only startup and discovery scope, and attribution of failed QuickJS searches.
 
+For #17, `tests/feedback/` exercises all three templates, explicit evidence selection, hostile
+records, encoded private values and cancellation. `tests/codemode/feedback.test.ts` checks QuickJS
+admission, accounting and output isolation. `tests/e2e/feedback.e2e.test.ts` exercises both tool
+modes over all five STDIO revisions, including unavailable discovery and disabled logging, and
+checks upstream request counts. Package verification invokes both draft adapters.
+
 `corepack pnpm run check` also runs `test:performance` after the coverage suite exits. This builds the CLI and runs `scripts/benchmark-output.mjs` and `scripts/benchmark-conventional-tools.mjs` in separate Node processes against compiled output, without coverage instrumentation or concurrent Vitest workers. The three truncation fixtures retain the P95 `< 20 ms` gate and the linear-scaling check (four times the input must take less than six times the median plus 1 ms), using 40 samples after 10 warmups. The conventional benchmark checks union deduplication, unique stable names, lower union payload than duplicated per-instance registration, and a generation median below 250 ms. Run `corepack pnpm run test:performance` to repeat these gates independently.
 
 File-logging fixtures create unique scratch directories beneath the host user's home and remove

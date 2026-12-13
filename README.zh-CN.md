@@ -35,7 +35,7 @@ MCP 客户端（STDIO JSON-RPC）
 ## 核心特性
 
 - **默认 Code Mode**：仅暴露 `instances`、`search`、`execute`（`stdout` 严格保留给 JSON-RPC）。
-- **可选传统工具模式**：`--codemode=false` 按授权操作动态注册原生 JSON Schema 工具，多实例自动去重，并保留 `instances` 与固定读取工具 `artifacts_read`。
+- **可选传统工具模式**。`--codemode=false` 按授权操作动态注册原生 JSON Schema 工具，多实例自动去重，并提供 `instances`、`artifacts_read`、`operation_chain` 和 `feedback`。
 - **默认只读**：所有实例默认 `--permission readonly`；变更类接口必须显式开启 `--permission full`。
 - **256 项逐条审查白名单**：`93` 个只读、`83` 个 `full` 写操作、`80` 个全模式拒绝（详见 [docs/api-audit.md](docs/api-audit.md)），任何模式下均禁止访问鉴权、Token、用户、TOTP、许可证、私钥证书、SSRF 及原始二进制下载端点。
 - **跨版本兼容**：`256` 是跨 SafeLine 版本的累计审计总数（`v9.4.7` 的 `236` 项 + `20` 项历史接口）。实例只暴露自身实时 Swagger 文档与白名单的交集，因此 `v9.4.7` 实例最多仍只暴露 `162` 项；不做版本检测、路径别名或 Method 转换。
@@ -420,7 +420,29 @@ return await chain.read({ callId: "<列表返回的 callId>", limit: 5 });
 已淘汰记录；Windows 目前只使用内存视图，不补读磁盘。不浏览任意日志或开放跨会话历史。查询不发送
 业务 HTTP、不申请审批、不重试、恢复或回滚。不捕获正文及配置前后状态，不生成 diff，也不额外 GET。
 
-### 本地诊断（#9 / #12）
+### 在本地起草 GitHub Issue（#17）
+
+可以请助手准备故障报告、兼容性报告或功能建议。Code Mode 下单独调用一次 `execute`，在外层指定目标 `instance`，代码示例如下。
+
+```javascript
+return await feedback.draft({ kind: "bug", diagnostics: { area: "discovery" } });
+```
+
+传统模式下调用 `feedback`，例如 `{"kind":"enhancement"}` 或
+`{"kind":"compatibility","instance":"test","diagnostics":{"area":"validation"}}`。
+省略 `diagnostics` 就不会读取诊断记录。多实例环境需要选定一个实例才能附上证据。日志关闭或记录缺失时仍可生成草稿。
+
+可选的筛选条件包括 `area`（`startup`、`discovery`、`transport`、`validation`、`permissions` 或 `execution`）、
+当前连接的 `callId`，以及包含起止时刻的 `since` 和 `until`，时间格式如 `2026-01-01T00:00:00.000Z`。
+请尽量缩小范围。返回值包含 `draft.title`、`draft.body`、填写建议、诊断状态和
+[GitHub 新建 Issue 链接](https://github.com/ZeyrMe/SafeLine-MCP/issues/new)。单份结果最多 4 KiB，无需 GitHub 凭据，不会上传或自动提交。
+
+**公开前请逐项复核。** 用确认过的事实补全占位内容，只复制审阅后的标题和 Markdown 正文。
+外层工具结果可能包含实例名和脚本输出。请移除个人信息、内部环境标识、业务数据、凭据及其编码形式。
+即使简短的版本和故障摘要也可能透露环境信息。敏感安全问题请按 [SECURITY.md](SECURITY.md) 私下报告。
+由你决定是否打开链接并手动提交。
+
+### 本地诊断（#9 / #12 / #16）
 
 SafeLine MCP 保留一组有界、最小化的运行时事件用于本地排障。它是尽力而为的诊断，不是审计账本，也不会改变工具结果、权限、请求校验或脱敏行为。
 

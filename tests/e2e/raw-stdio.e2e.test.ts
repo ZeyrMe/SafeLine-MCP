@@ -333,7 +333,8 @@ describe("raw STDIO legacy protocol matrix", () => {
               if (mode === "codemode") {
                 expect(names).toEqual(["execute", "instances", "search"]);
               } else {
-                expect(names).toHaveLength(6);
+                expect(names).toHaveLength(7);
+                expect(names).toContain("feedback");
                 expect(names).toContain("operation_chain");
                 expect(names).toContain("artifacts_read");
                 expect(names).toContain("instances");

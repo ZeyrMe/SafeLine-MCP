@@ -312,7 +312,8 @@ describe("raw STDIO modern protocol", () => {
             if (mode === "codemode") {
               expect(tools.map(toolName).sort()).toEqual(["execute", "instances", "search"]);
             } else {
-              expect(tools).toHaveLength(6);
+              expect(tools).toHaveLength(7);
+              expect(tools.map(toolName)).toContain("feedback");
               expect(tools.map(toolName)).toContain("artifacts_read");
               expect(tools.map(toolName)).toContain("instances");
             }

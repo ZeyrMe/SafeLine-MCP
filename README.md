@@ -38,7 +38,7 @@ MCP Client (STDIO JSON-RPC)
 ## Key Capabilities
 
 - **Code Mode by Default**: `instances`, `search`, and `execute` over STDIO (`stdout` strictly JSON-RPC).
-- **Optional Conventional Tools**: `--codemode=false` registers one native JSON Schema tool per authorized operation, deduplicated across instances, while keeping `instances` and the fixed `artifacts_read` reader available.
+- **Optional conventional tools**. `--codemode=false` registers one native JSON Schema tool per authorized operation across instances, along with `instances`, `artifacts_read`, `operation_chain` and `feedback`.
 - **Read-Only by Default**: Every instance defaults to `readonly`; mutating operations require explicit `--permission full`.
 - **256-Operation Audited Whitelist**: `93 readonly`, `83 full`, `80 denied` ([docs/api-audit.md](docs/api-audit.md)). Auth, tokens, users, TOTP, licenses, private-key certificates, SSRF, and raw binary downloads are blocked in all modes.
 - **Cross-Version Compatibility**: `256` is the cumulative audit total across SafeLine versions (`236` from `v9.4.7` plus `20` historical operations). An instance only exposes the intersection of its own live Swagger document and the whitelist, so a `v9.4.7` instance still exposes at most `162` operations. No version detection, path aliases, or method translation is involved.
@@ -227,7 +227,7 @@ return {
 
 Within `execute`, `await runtime.sleep(ms)` provides a cancellable host-controlled wait for bounded sampling, and `await runtime.budget()` returns a read-only snapshot of remaining execution time, API requests, response bytes, waits, request slots, and host calls. Sleeps accept integer `0`–`30000` ms, with at most `100` waits and `15000` ms of wait budget per execution. The existing `50` API requests, `60s` timeout, and `16 MiB` cumulative response limits remain unchanged. Up to four requests hold HTTP slots; additional admitted requests use a bounded per-execution FIFO queue. Host calls are capped at `256` total and `64` pending. No Node timers, background work, cross-call scheduling, automatic pacing, or write replay are exposed.
 
-Conventional mode replaces `search` and `execute` with `artifacts_read`, the local `operation_chain` inspector, and one tool per distinct operation discovered and authorized on at least one instance. `instances` remains available. Operation arguments are `{ instance?, path?, query?, headers?, body?, truncate?, requestApproval? }`; `path`, `query`, and `headers` are nested objects keyed by declared parameter names.
+Conventional mode provides `instances`, `artifacts_read`, `operation_chain`, `feedback` and one tool per successfully discovered, authorized operation across instances. Operation arguments are `{ instance?, path?, query?, headers?, body?, truncate?, requestApproval? }`. The `path`, `query` and `headers` objects use declared parameter names as keys.
 
 ---
 
@@ -456,7 +456,34 @@ view without disk supplementation. It never scans arbitrary logs or grants cross
 Inspection sends no business HTTP, requests no approval, and never retries, resumes or rolls back
 work. Bodies and before/after configurations are not captured; no diff or extra GET is performed.
 
-### Local Diagnostics (#9 / #12)
+### Draft a GitHub issue locally (#17)
+
+Ask the assistant to prepare a bug report, compatibility report or feature request. In Code Mode,
+run this in a separate `execute` call with the target `instance` on the outer tool call.
+
+```javascript
+return await feedback.draft({ kind: "bug", diagnostics: { area: "discovery" } });
+```
+
+In conventional mode, call `feedback` with JSON such as `{"kind":"enhancement"}` or
+`{"kind":"compatibility","instance":"test","diagnostics":{"area":"validation"}}`.
+Omit `diagnostics` to skip reading evidence entirely. On multi-instance servers, select one
+instance to include evidence. Drafts still work with logging disabled or missing records.
+
+The optional selector accepts `area` (`startup`, `discovery`, `transport`, `validation`,
+`permissions` or `execution`), a `callId` from this connection, and inclusive `since` / `until`
+timestamps such as `2026-01-01T00:00:00.000Z`. Narrow the selection to the problem at hand.
+The result includes `draft.title`, `draft.body`, guidance, a diagnostics status and a
+[plain GitHub issue link](https://github.com/ZeyrMe/SafeLine-MCP/issues/new). No GitHub credentials,
+upload or automatic submission are involved. Each draft result is limited to 4 KiB.
+
+**Review before sharing.** Fill in the placeholders with confirmed facts. Share only the reviewed
+title and Markdown body. The surrounding tool result may include an instance name or script output.
+Remove identifying details, private infrastructure, payloads and credentials, including encoded data.
+Even a short version or failure summary can disclose context. For sensitive security reports follow
+[SECURITY.md](SECURITY.md). You decide whether to open the link and submit the issue yourself.
+
+### Local Diagnostics (#9 / #12 / #16)
 
 SafeLine MCP keeps a bounded, minimized set of runtime events for local troubleshooting. It is
 best-effort diagnostics, not an audit ledger, and it never changes tool results, permissions,

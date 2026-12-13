@@ -19,6 +19,13 @@ Please include:
 
 ## Security Model Summary
 
+Feedback is local and optional. `feedback.draft` and the conventional `feedback` tool read
+diagnostics only when requested. They construct public text from fixed categories and selected
+runtime versions. The model and client can add information outside this boundary, and even a version
+combination can identify a deployment. Check the final title and body yourself. Keep tool envelopes,
+identifiers, logs, scripts, business data and credentials out of public issues. Follow the private
+reporting process above for suspected security problems. The server never submits feedback.
+
 - **Default readonly**: Write operations require explicit `--permission full` per instance.
 - **Operation-bound Form approval**: `--approval=required` adds a host gate for every authorized full-tier operation; it never grants permissions. Default auto is discretionary and only degrades before asking when Form is known unavailable. Refusal, malformed input, timeout, replay or an advertised handler failure never authorize the operation. Modern continuation retains the original finite job with connection-bound one-use state; no script/write replay or durable authorization exists. Forms fail closed when safe decision data cannot be represented. Client-native tool approval remains client-owned; protocol responses do not prove a human identity. See [approval boundaries](docs/architecture.md#operation-approval-8).
 - **Static 256-operation whitelist**: Unknown endpoints and auth/token/user/TOTP/license/private-key operations are denied in both `readonly` and `full` modes. `256` is the cross-version audit total; each instance exposes only the intersection of its own live Swagger document and this list.

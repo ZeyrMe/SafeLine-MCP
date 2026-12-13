@@ -17,6 +17,11 @@ import {
 import { type FormattedOutput, formatAndTruncateOutput } from "../codemode/output.js";
 import { buildConventionalTools, type ConventionalToolDefinition } from "../conventional/tools.js";
 import { executionFailurePayload } from "../execution/results.js";
+import {
+  FEEDBACK_DESCRIPTION,
+  FEEDBACK_SCHEMA,
+  FeedbackDrafts,
+} from "../feedback/draft.js";
 import type { InstanceManager } from "../instances/manager.js";
 import {
   type CallScope,
@@ -245,6 +250,14 @@ const CHAIN_TOOL: Tool = {
   },
 };
 
+const FEEDBACK_TOOL: Tool = {
+  name: "feedback",
+  title: "Draft Local Feedback",
+  description: FEEDBACK_DESCRIPTION,
+  inputSchema: FEEDBACK_SCHEMA,
+  annotations: { ...CHAIN_TOOL.annotations },
+};
+
 export function createConventionalMcpServer(
   manager: InstanceManager,
   options: CreateConventionalMcpServerOptions = {},
@@ -254,12 +267,18 @@ export function createConventionalMcpServer(
   if (tools.some((definition) => definition.name === ARTIFACTS_READ_TOOL.name)) {
     throw new Error(`Conventional tool name collision: ${ARTIFACTS_READ_TOOL.name}`);
   }
-  for (const fixed of [INSTANCES_TOOL, ARTIFACTS_READ_TOOL, CHAIN_TOOL]) {
+  for (const fixed of [INSTANCES_TOOL, ARTIFACTS_READ_TOOL, CHAIN_TOOL, FEEDBACK_TOOL]) {
     if (tools.some((definition) => definition.name === fixed.name)) {
       throw new Error(`Conventional tool name collision: ${fixed.name}`);
     }
   }
-  const publishedTools = [INSTANCES_TOOL, ARTIFACTS_READ_TOOL, CHAIN_TOOL, ...tools.map(toMcpTool)];
+  const publishedTools = [
+    INSTANCES_TOOL,
+    ARTIFACTS_READ_TOOL,
+    CHAIN_TOOL,
+    FEEDBACK_TOOL,
+    ...tools.map(toMcpTool),
+  ];
   const toolDefinitions = new Map<string, ConventionalToolDefinition>();
   for (const definition of tools) {
     toolDefinitions.set(definition.name, definition);
@@ -293,6 +312,7 @@ export function createConventionalMcpServer(
     options.processStartEventId,
   );
   const chains = new ChainInspector(manager, session, options.eventReader);
+  const drafts = new FeedbackDrafts(manager, session, options.eventReader);
   const resourceSession = createResourceSession(manager);
   const previousClose = server.onclose;
   server.onclose = () => {
@@ -300,6 +320,7 @@ export function createConventionalMcpServer(
       previousClose?.call(server);
     } finally {
       chains.close();
+      drafts.close();
       approvals.close();
     }
   };
@@ -313,6 +334,37 @@ export function createConventionalMcpServer(
   server.setRequestHandler("tools/call", async (request, ctx) =>
     calls.run(async () => {
       const name = request.params.name;
+      if (name === FEEDBACK_TOOL.name) {
+        const call = beginCall(session, name);
+        try {
+          approvals.rejectUnexpectedInput(ctx);
+          const args = request.params.arguments ?? {};
+          checkArgumentSize(args);
+          const value = await limiter.run(ctx.mcpReq.signal, () =>
+            drafts.draft(args, ctx.mcpReq.signal),
+          );
+          const formatted = formatAndTruncateOutput({
+            instance: "local",
+            mode: "tool",
+            ok: true,
+            value,
+            logs: [],
+            secrets: manager.secrets,
+          });
+          recordTextOutput(call, formatted.text, formatted.structuredContent["truncated"] === true);
+          finishCall(call, "success", false);
+          return {
+            content: [{ type: "text", text: formatted.text }],
+            structuredContent: formatted.structuredContent,
+          };
+        } catch (error) {
+          return failCall(
+            call,
+            ctx.mcpReq.signal.aborted ? "cancelled" : "failure",
+            buildToolErrorResult(undefined, error, manager.secrets),
+          );
+        }
+      }
       if (name === CHAIN_TOOL.name) {
         const call = beginCall(session, name);
         try {
@@ -546,6 +598,7 @@ function buildConventionalInstructions(manager: InstanceManager, toolCount: numb
     "Operation tools bind their HTTP method and path. Supply path parameters as path.{name}, query parameters as query.{name}, declared request headers as headers.{name}, and JSON requests as body.",
     CHAIN_QUERY_DESCRIPTION,
     "Use operation_chain with action list/read for local evidence; callId is a locator within this connection.",
+    FEEDBACK_DESCRIPTION,
     `Approval policy: ${manager.approvalMode}. Form capability is checked for each call. required blocks every full-tier operation without confirmation. With auto, set top-level requestApproval: true when the current operation warrants asking the user; known unsupported Form can continue with approvalUnavailable. off ignores the intent with approvalIgnored.`,
     "Approval intent is not a decision. Stop on refusal or approval failure and explain it; never remove requestApproval, substitute parameters, or quietly retry. Auto is discretionary; use required for mandatory approval.",
     "Availability notes only consider instances whose OpenAPI documents loaded successfully; use instances to inspect failed or pending instances.",

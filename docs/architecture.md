@@ -404,6 +404,25 @@ logging starts, including early CLI validation failures. Logging off, retention 
 records and selection limits can leave evidence unavailable or partial. The selected process and
 session come from the host. There is no caller-selected file, replay or cross-session lookup.
 
+### Local feedback drafts (#17)
+
+Both adapters use one connection-owned `FeedbackDrafts` service. Conventional `feedback` shares the
+local tool limiter. Code Mode exposes `feedback.draft` only inside `execute` and binds it to the
+outer instance. Each execution permits four draft calls with two pending, charged against existing
+host-call, time and response budgets. Draft use disables final output resource admission for that
+execution. Drafting performs no instance initialization, business request, approval or submission.
+
+The strict input accepts a kind and an optional diagnostic selector. Only conventional mode accepts
+an instance in the draft input. Omitted diagnostics skip the reader. A missing or ambiguous target
+produces a template with unavailable evidence. A requested summary uses at most three distinct
+fixed observations, preserving uncertainty first, plus host package, SDK and Node major versions and
+tool mode. Call IDs, timestamps, counts, routes, status codes, free text, raw events and operator
+identities stay out of the public projection. The full 4 KiB result must pass diagnostic redaction
+unchanged. The GitHub URL is constant and contains no query parameters. The outer MCP result and
+text added by a model or human remain outside this public projection and need manual review.
+
+### Component boundaries
+
 1. **CLI & Environment Boundary (`src/cli/config.ts`)**
    - Tokens are resolved exclusively from `process.env[tokenEnv]` (default `SAFELINE_TOKEN`).
    - Direct `http://` is permitted only for loopback hosts (`127.0.0.0/8`, `localhost`, `::1`); remote HTTP requires an SSH tunnel.

@@ -12,7 +12,7 @@ import type {
   RuntimeEvent,
 } from "./events.js";
 
-const DIAGNOSTIC_AREAS = [
+export const DIAGNOSTIC_AREAS = [
   "startup",
   "discovery",
   "transport",
@@ -27,7 +27,7 @@ const instant = z
   .string()
   .length(24)
   .refine((value) => Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value);
-const diagnosticSelector = z
+export const diagnosticSelector = z
   .strictObject({
     area: z.enum(DIAGNOSTIC_AREAS).optional(),
     since: instant.optional(),
@@ -40,7 +40,7 @@ const diagnosticSelector = z
   .refine(({ since, until }) => since === undefined || until === undefined || since <= until);
 export type DiagnosticSelector = z.infer<typeof diagnosticSelector>;
 
-function isDataObject(input: unknown): boolean {
+export function isDataObject(input: unknown): input is Record<string, unknown> {
   return (
     typeof input === "object" &&
     input !== null &&

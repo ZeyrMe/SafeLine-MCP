@@ -14,7 +14,7 @@ Run before every commit or handoff:
 
 ## Core Guardrails & Non-Obvious Decisions
 
-- **MCP STDIO protocol**: Default Code Mode exposes only `instances`, `search`, and `execute`; `--codemode=false` exposes `instances`, `artifacts_read`, `operation_chain`, plus the union of dynamically authorized operation tools. Keep `stdout` strictly reserved for JSON-RPC frames; emit all warnings and diagnostics to `stderr`.
+- **MCP STDIO protocol**: Default Code Mode exposes only `instances`, `search`, and `execute`; `--codemode=false` exposes `instances`, `artifacts_read`, `operation_chain`, `feedback`, plus the union of dynamically authorized operation tools. Keep `stdout` strictly reserved for JSON-RPC frames; emit all warnings and diagnostics to `stderr`.
 - **Default `readonly`, explicit `full`**: Classify new or unknown SafeLine endpoints as denied by default; check real Swagger request/response schemas (including auth/password fields) before promoting any endpoint in `src/security/whitelist.ts`.
 - **Host-only credentials & pinned origins**: Inject `X-SLCE-API-TOKEN` solely inside host transport, strip caller auth/override headers, reject redirects, and block external `$ref` values prior to OpenAPI conversion.
 - **QuickJS WASM execution boundary**: Run all model-supplied JS exclusively through `@earendil-works/pi-codemode` (`CodemodeSandbox` with bounded `WorkerPool.reserve()`, `acquireWorker()`, and `onWorkerStarted()` exit tracking), keeping executions stateless and bounded rather than evaluating JS on the Node host.
@@ -26,6 +26,7 @@ Run before every commit or handoff:
 - **Clean repository hygiene**: Keep raw proprietary Swagger dumps, real API tokens, SSH private keys, and built/packed outputs out of git commits and npm tarballs.
 
 - **Local evidence boundary**: Before editing event readers, chain queries or scoped summaries, read [reader/chain contracts](docs/architecture.md#local-event-reader-and-operation-chains-15). Keep host-only scope, passive current authority, bounded evidence and unknown states; chain inspection must send no business HTTP.
+- **Feedback privacy**. Keep `feedback.draft` and `feedback` local. Read evidence only on explicit opt-in and project fixed public categories. Never include raw diagnostic reports or submit issues automatically.
 
 ## Reference Pointers
 
