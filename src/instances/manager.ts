@@ -100,6 +100,15 @@ interface Initialization {
   readonly waiters: Set<() => void>;
 }
 
+type AuthorityOperation = { method: HttpMethod; path: string };
+
+export interface DiagnosticAuthority {
+  readonly instanceId: string;
+  readonly status: InstanceConnectionState;
+  readonly transport: "direct" | "ssh";
+  readonly operations: ReadonlyMap<string, AuthorityOperation>;
+}
+
 interface ManagedInstance {
   readonly config: InstanceConfig;
   readonly client: SafeLineClient;
@@ -112,6 +121,23 @@ interface ManagedInstance {
   inFlightInit: Initialization | undefined;
   /** Host-generated opaque id used by diagnostic events; never the configured name. */
   readonly observabilityId: string;
+}
+
+function authorityOperations(
+  instance: ManagedInstance,
+): ReadonlyMap<string, AuthorityOperation> | undefined {
+  if (instance.status !== "ready" || instance.docsStatus !== "loaded") return undefined;
+  const operations = new Map<string, AuthorityOperation>();
+  const ambiguous = new Set<string>();
+  for (const operation of instance.index?.byKey.values() ?? []) {
+    const tier = resolveWhitelistTier(operation.method, operation.path);
+    if (!tier.allowed || (tier.tier === "full" && instance.config.permission !== "full")) continue;
+    const hash = operationKeyHash(operation.operationKey);
+    if (operations.has(hash)) ambiguous.add(hash);
+    operations.set(hash, { method: operation.method, path: operation.path });
+  }
+  for (const hash of ambiguous) operations.delete(hash);
+  return operations;
 }
 
 export class InstanceManager {
@@ -184,7 +210,7 @@ export class InstanceManager {
     const requested: unknown = field?.value;
     const name =
       typeof requested === "string"
-        ? requested
+        ? requested.trim()
         : requested === undefined && this.#orderedNames.length === 1
           ? this.#orderedNames[0]
           : undefined;
@@ -227,33 +253,39 @@ export class InstanceManager {
     return !this.#closed && instance?.status === "ready" && instance.docsStatus === "loaded";
   }
 
-  public getChainAuthorities(): readonly {
-    name: string;
-    instanceId: string;
-    operations: ReadonlyMap<string, { method: HttpMethod; path: string }>;
-  }[] {
-    if (this.#closed || this.#instances.size > 64) return [];
+  #canReadAuthorities(): boolean {
+    if (this.#closed || this.#instances.size > 64) return false;
     let descriptorWork = 0;
     for (const instance of this.#instances.values()) {
       descriptorWork += instance.index?.byKey.size ?? 0;
-      if (descriptorWork > 16384) return [];
+      if (descriptorWork > 16384) return false;
     }
-    return [...this.#instances.values()]
-      .filter((instance) => instance.status === "ready" && instance.docsStatus === "loaded")
-      .map((instance) => {
-        const operations = new Map<string, { method: HttpMethod; path: string }>();
-        const ambiguous = new Set<string>();
-        for (const operation of instance.index?.byKey.values() ?? []) {
-          const tier = resolveWhitelistTier(operation.method, operation.path);
-          if (!tier.allowed || (tier.tier === "full" && instance.config.permission !== "full"))
-            continue;
-          const hash = operationKeyHash(operation.operationKey);
-          if (operations.has(hash)) ambiguous.add(hash);
-          operations.set(hash, { method: operation.method, path: operation.path });
-        }
-        for (const hash of ambiguous) operations.delete(hash);
-        return { name: instance.config.name, instanceId: instance.observabilityId, operations };
-      });
+    return true;
+  }
+
+  public getDiagnosticAuthority(name: string): DiagnosticAuthority | undefined {
+    const instance = this.#instances.get(name);
+    if (instance === undefined || !this.#canReadAuthorities()) return undefined;
+    return {
+      instanceId: instance.observabilityId,
+      status: instance.status,
+      transport: instance.config.ssh === undefined ? "direct" : "ssh",
+      operations: authorityOperations(instance) ?? new Map(),
+    };
+  }
+
+  public getChainAuthorities(): readonly {
+    name: string;
+    instanceId: string;
+    operations: ReadonlyMap<string, AuthorityOperation>;
+  }[] {
+    if (!this.#canReadAuthorities()) return [];
+    return [...this.#instances.values()].flatMap((instance) => {
+      const operations = authorityOperations(instance);
+      return operations === undefined
+        ? []
+        : [{ name: instance.config.name, instanceId: instance.observabilityId, operations }];
+    });
   }
 
   public async initializeAll(signal?: AbortSignal): Promise<void> {

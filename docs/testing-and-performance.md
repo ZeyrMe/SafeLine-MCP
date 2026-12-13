@@ -103,6 +103,11 @@ request/effect counts. Protocol tests establish wire behavior, not human UI or r
 Windows disk supplementation intentionally remains disabled pending an equivalent identity boundary;
 POSIX-only filesystem assertions are skipped there. See [reader/chain limits](architecture.md#local-event-reader-and-operation-chains-15).
 
+`tests/observability/diagnostics.test.ts` covers #16 with real manager and recorder paths, disabled
+logging, missing prefixes, malformed records, changed permissions, cross-instance attribution,
+unknown writes and bounded reports. Reader and server-event tests cover cancellation during queueing,
+host-only startup and discovery scope, and attribution of failed QuickJS searches.
+
 `corepack pnpm run check` also runs `test:performance` after the coverage suite exits. This builds the CLI and runs `scripts/benchmark-output.mjs` and `scripts/benchmark-conventional-tools.mjs` in separate Node processes against compiled output, without coverage instrumentation or concurrent Vitest workers. The three truncation fixtures retain the P95 `< 20 ms` gate and the linear-scaling check (four times the input must take less than six times the median plus 1 ms), using 40 samples after 10 warmups. The conventional benchmark checks union deduplication, unique stable names, lower union payload than duplicated per-instance registration, and a generation median below 250 ms. Run `corepack pnpm run test:performance` to repeat these gates independently.
 
 File-logging fixtures create unique scratch directories beneath the host user's home and remove
