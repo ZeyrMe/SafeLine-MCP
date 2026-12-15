@@ -16,9 +16,11 @@
 两种工具模式均通过官方 MCP SDK STDIO serving 入口，自动兼容使用 `initialize` 的旧协议客户端
 （`2024-11-05`、`2025-03-26`、`2025-06-18`、`2025-11-25`），以及使用 discovery 和逐请求
 envelope 的 `2026-07-28` 客户端。现有启动命令和 CLI 配置无需调整。协议测试覆盖独立 raw 客户端与
-SDK 客户端，并不代表所有助手应用均已实测。OpenTelemetry 保持关闭，SDK 诊断仅使用受控 stderr
-出口；未启用遥测导出。本地诊断默认仅保留有界内存事件（见
-[本地诊断（#9 / #12）](#本地诊断9--12)），除非显式传入 `--log=file`，否则不写入磁盘。
+SDK 客户端，各助手应用的实际兼容性仍需单独验证。OpenTelemetry 保持关闭，SDK 诊断仅通过受控的
+`stderr` 输出。[本地诊断](#本地诊断)默认使用有容量上限的内存缓冲区。仅 `--log=file` 写入诊断文件。
+
+本文描述当前检出的源码。通过 `npx` 运行时，请按实际安装版本核对[变更日志](CHANGELOG.md)。
+[尚未发布的功能](CHANGELOG.md#unreleased)需要使用包含对应改动的构建版本。
 
 ## 为什么采用 Code Mode？
 
@@ -60,7 +62,7 @@ claude mcp add safeline \
   -- npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443
 ```
 
-### Codex / Cursor / Claude Desktop（`mcpServers` JSON）
+### 使用 `mcpServers` JSON 的客户端
 
 ```json
 {
@@ -192,7 +194,7 @@ corepack pnpm run build
 - **“检查所有雷池实例的就绪状态和当前权限级别。”** → 调用 `instances()`
 - **“列出当前防护的应用名称、域名和拦截数，不要返回图标 Base64。”** → `search()` 查表后在 `execute()` 中做字段投影
 - **“分页拉取最近 20 条攻击事件并按站点或规则汇总。”** → 在 `execute()` 沙箱内一次请求或并发汇总
-- **“尝试新建一条防护规则。”** → 在默认 `--permission readonly` 下，请求会在发起网络前被本地 Guard 直接拦截（`PERMISSION_DENIED`）
+- **“尝试在只读实例上新建站点。”** → 本地权限检查在派发前拒绝该操作，返回的 `error.kind` 为 `permission_denied`。
 
 由于雷池列表接口（例如 `GET /api/open/site`）普遍采用两层信封 `{ data: { data: [...], total }, err, msg }` 且条目中包含大体积 `icon` Base64 字段，模型可在 `execute()` 中精准裁剪输出：
 
@@ -216,15 +218,18 @@ return {
 
 ## 工具一览
 
-| 工具        | 入参                             | 说明                                                                                                                                                    |
-| ----------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `instances` | _(无)_                           | 返回 `[{ name, status, permission, docsStatus, availableOperations, error? }]`，绝不泄露 Token 或内网拓扑。                                             |
-| `search`    | `{ instance?, code, truncate? }` | 在无网络 QuickJS WASM 中执行异步 JS，通过 `safeline.catalog()`、`safeline.operation()` 与 `safeline.schema()` 发现接口并按需阅读权限可见的 Schema。     |
-| `execute`   | `{ instance?, code, truncate? }` | 在 QuickJS WASM 中通过 `await safeline.request({ method, path, query?, body?, headers?, requestApproval? })` 发起经白名单与 `Ajv2020` 校验的 API 调用。 |
+| 工具        | 入参                             | 说明                                                                                                                                                |
+| ----------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `instances` | _(无)_                           | 两种模式的 `structuredContent` 均为 `{ instances: [{ name, status, permission, docsStatus, availableOperations, error? }] }`。                      |
+| `search`    | `{ instance?, code, truncate? }` | 在无网络 QuickJS WASM 中执行异步 JS，通过 `safeline.catalog()`、`safeline.operation()` 与 `safeline.schema()` 发现接口并按需阅读权限可见的 Schema。 |
+| `execute`   | `{ instance?, code, truncate? }` | 在 QuickJS WASM 中调用 `await safeline.request({ method, path, query?, body?, headers?, requestApproval? })`，由宿主校验实例权限和参数。            |
+
+配置多个实例时，调用 `search` 和 `execute` 都要在外层传入 `instance`。在 `execute` 中还可以
+[读取已保存的输出](#有界输出资源)、[查询操作链](#操作链按需查询15)或[起草 Issue](#在本地起草-github-issue17)。这些本地操作不会发起雷池 API 请求。
 
 在 `execute` 中，`await runtime.sleep(ms)` 提供可取消的宿主等待，用于有界间隔采样；`await runtime.budget()` 返回只读快照，包含剩余执行时间、API 请求数、响应字节、等待额度、请求槽位与宿主调用额度。等待仅接受整数 `0`–`30000` ms，每次执行最多 `100` 次，累计等待预算 `15000` ms。原有 `50` 次 API 请求、`60s` 超时及 `16 MiB` 累计响应限制不变。最多四个请求占用 HTTP 槽位，额外准入请求进入单次执行内的有界 FIFO 队列。宿主调用总计最多 `256` 次、同时挂起最多 `64` 个。不提供 Node 定时器、后台任务、跨调用调度、自动限流等待或写入重放。
 
-传统工具模式保留 `instances`，不提供 `search` 与 `execute`，改为提供 `artifacts_read`，并为所有实例已成功发现且已授权的操作去重后各注册一个工具。操作参数为 `{ instance?, path?, query?, headers?, body?, truncate?, requestApproval? }`，其中 `path`、`query`、`headers` 是以声明参数名为键的对象。
+传统模式固定提供 `instances`、`artifacts_read`、`operation_chain`、`feedback`，再为所有实例已成功发现且已授权的操作去重注册工具。业务操作参数为 `{ instance?, path?, query?, headers?, body?, requestApproval?, truncate? }`，其中 `path`、`query`、`headers` 是以声明参数名为键的对象。
 
 ---
 
@@ -252,8 +257,8 @@ npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443 --codemode=false
 ### 请求与结果语义
 
 - Code Mode 的 `safeline.request()` 成功时仍返回 `{ data: <上游正文> }`；传统工具仍以 `value` 保存上游正文。空数组、`null`、零、`false`、`201`、`204` 与 `206` 都保持成功结果，不推测为业务失败。
-- `requestCount` 是 Code Mode 脚本对宿主请求 API 的调用次数（传统模式每次 API 操作为 1）；`httpAttempts` 是传输层实际观察到的 HTTP 尝试次数。读取资源不增加这两项计数。本地校验或权限拒绝不产生 dispatch，也不发出 HTTP 请求。自动重试仅保留原有只读 GET 传输策略，失败不会更换实例或提升权限。
-- 错误包含有界的 `source`、`stage`、`dispatch`（`not-dispatched`、`dispatched`、`unknown`）、`outcome` 和 `retry` 事实，以及实际观察到的 HTTP 状态和选定上游诊断。`outcome: "unknown"` 不代表写入失败或已回滚。若 `retry.replay` 为 `"unsafe"` 或 `"unknown"`，请先核实上游状态，再决定是否重新写入。重试建议本身不会执行请求。
+- Code Mode 的 `requestCount` 统计获准进入执行队列的 `safeline.request()` 调用。传统模式的业务操作成功时该值为 `1`，`feedback` 等本地工具省略该字段。`httpAttempts` 统计实际 HTTP 尝试次数，包含重试。本地校验或权限检查拒绝时不派发业务请求。只有符合条件的 GET 请求会在同一实例、相同权限下自动重试。
+- 错误包含有界的 `source`、`stage`、`dispatch`（`not-dispatched`、`dispatched`、`unknown`）、`outcome` 和 `retry` 事实，以及实际观察到的 HTTP 状态和选定上游诊断。`outcome: "unknown"` 不代表写入失败或已回滚；`retry.replay: "unsafe"` 表示不得盲目重放。重试建议本身不会执行请求。
 - Code Mode 捕获到的请求错误提供脱敏后的 `error.detail`；未捕获的宿主错误在 MCP 外层保留同样事实。脚本自行创建或修改的异常仍是不可信脚本错误。原始错误正文、HTML、stack、调用方 URL、凭据及未列入白名单的响应头不会透传。
 - 每次 Code Mode 执行包含冻结的 `executionSummary`：`requested = succeeded + failed + unknown + unsettled`，且 `notDispatched = requested - dispatched - unknownDispatch`。等待统计与可选 `termination` 描述预算、超时、取消及宿主失败。这些事实不推断未来循环迭代、已确认业务副作用或安全重放。`runtime.budget()` 只是观察值，不是预留许可或上游成功保证。遇到 `429` 时可读取 `retry.afterSeconds`，显式选择有界等待或停止；不会自动重新提交请求。
 - 支持的查询序列化：OpenAPI form 的重复键或 CSV、空格/竖线/Tab 分隔、deepObject 及 JSON 参数 content；Swagger 2.0 `multi`、`csv`、`ssv`、`tsv`、`pipes`。路径支持标量/数组 `simple`、`label`、`matrix`；已声明 `simple` header 支持标量、数组及对象，使用 JSON `content` 的 header 按 JSON 发送。`allowReserved` 保留普通查询保留字符；包含 `&`、`=`、`?`、`#` 的值仍编码，不能制造查询参数或 fragment 结构。
@@ -361,7 +366,10 @@ HTML/XML/SVG 仅作为纯文本处理。PNG 支持保守子集：有界、非交
 
 ## CLI 参数与多实例配置
 
-### 单实例参数
+### CLI 参数
+
+`--codemode`、`--approval`、`--log`、`--log-level` 和 `--log-dir` 作用于整个进程，可与
+`--instance` 同用。表中其他参数用于配置单个实例。
 
 | 参数                       | 默认值           | 说明                                                                                                                                                         |
 | -------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -375,14 +383,16 @@ HTML/XML/SVG 仅作为纯文本处理。PNG 支持保守子集：有界、非交
 | `--ssh-key <path>`         | -                | 显式私钥路径（支持 `~`）。未指定时先探测并尝试可达的 `SSH_AUTH_SOCK`，再依次回退 `~/.ssh/id_{ed25519,ecdsa,rsa}`。                                           |
 | `--ssh-fingerprint <fp>`   | -                | OpenSSH `SHA256:...` 主机密钥指纹；未指定时校验系统 `known_hosts` 并拒绝未知主机。                                                                           |
 | `--insecure`               | `false`          | **仅跳过当前实例的 HTTPS 证书校验**（会在 `stderr` 打印警告，不影响 SSH 主机校验）。                                                                         |
-| `--swagger-url <url>`      | 自动发现         | 可选同源 Swagger/OpenAPI JSON 路径或完整 URL 覆盖。                                                                                                          |
+| `--swagger-url <url>`      | 自动发现         | 指定后只读取该同源 Swagger/OpenAPI JSON 路径或 URL，失败时该实例的接口发现不可用。                                                                           |
 | `--log <mode>`             | `memory`         | 本地诊断：`memory`（默认）、`file`（内存 + 本地 JSONL）或 `off`。不影响安全脱敏。                                                                            |
-| `--log-level <level>`      | `info`           | 诊断详细程度：`debug`、`info`、`warn` 或 `error`。仅影响可选宿主诊断；核心生命周期事实始终保留。                                                             |
+| `--log-level <level>`      | `info`           | 可选 `debug`、`info`、`warn` 或 `error`。启用日志时，仅过滤 `host.diagnostic` 事件。                                                                         |
 | `--log-dir <path>`         | 平台默认目录     | `--log=file` 的日志目录。必须与 `--log=file` 同用；不安全位置会被拒绝，不会回退到当前目录或系统临时目录。                                                    |
 
 ### 多实例模式（`--instance`）
 
-可重复传入 `--instance <json>`（与单实例参数互斥），支持键：`name`、`url`、`tokenEnv`、`permission`、`ssh`、`sshKey`、`sshFingerprint`、`insecure`、`swaggerUrl`。启动时严格拒绝未知字段、重复实例名及空 Token。
+每个目标传入一项 `--instance <json>`。对象必填 `name` 和 `url`，可选 `tokenEnv`、`permission`、
+`ssh`、`sshKey`、`sshFingerprint`、`insecure`、`swaggerUrl`。仅在需要的目标上设置 `"permission":"full"`。
+与单实例参数混用、字段未知、实例名重复或缺少 Token 都会导致启动失败。
 
 ### 操作链按需查询（#15）
 
@@ -391,7 +401,11 @@ MCP 工具；在 `execute` 中使用：
 
 ```javascript
 return await chain.list({ limit: 5 });
-// 取得 callId 后，在另一次 execute 中查询：
+```
+
+列表有记录时，从 `structuredContent.value.items` 中选取目标 `callId`，替换下方占位符，在同一连接内另调一次 `execute`。
+
+```javascript
 return await chain.read({ callId: "<列表返回的 callId>", limit: 5 });
 ```
 
@@ -404,7 +418,7 @@ return await chain.read({ callId: "<列表返回的 callId>", limit: 5 });
 
 列表默认最近 24 小时的 5 次调用，最多 20 次、时间窗口最多 7 天；详情默认 5 个操作，最多 10 个，
 优先显示失败或未知证据。每个操作的尝试、审批和证据引用也有限额，`omitted` 表示省略数量。
-使用相同查询参数和 `nextCursor` 继续分页；游标 60 秒过期，绑定证据成员和截止点，证据保留状态或权限
+翻页时保留原查询参数，把返回的 `nextCursor` 传给输入字段 `cursor`。游标 60 秒过期，绑定证据成员和截止点，证据保留状态或权限
 变化后返回 unavailable。`hasMore`、`display`、`continuation` 表达分页，与证据缺失分开。
 每次查询最多 48 KiB；每次执行最多 8 次、2 个并发查询，累计查询响应最多 256 KiB，仍受原有宿主调用、
 取消、时间和响应预算约束。链结果采用有界分页，不资源化；执行中查询过链时最终输出也不进入资源存储。
@@ -430,35 +444,37 @@ return await feedback.draft({ kind: "bug", diagnostics: { area: "discovery" } })
 
 传统模式下调用 `feedback`，例如 `{"kind":"enhancement"}` 或
 `{"kind":"compatibility","instance":"test","diagnostics":{"area":"validation"}}`。
-省略 `diagnostics` 就不会读取诊断记录。多实例环境需要选定一个实例才能附上证据。日志关闭或记录缺失时仍可生成草稿。
+只有传统模式的 `feedback` 接受内层 `instance`。多实例环境需要选定一个目标才能附上证据。
+省略 `diagnostics` 就会跳过读取。即使传入 `diagnostics: {}` 也会请求诊断摘要。
 
 可选的筛选条件包括 `area`（`startup`、`discovery`、`transport`、`validation`、`permissions` 或 `execution`）、
 当前连接的 `callId`，以及包含起止时刻的 `since` 和 `until`，时间格式如 `2026-01-01T00:00:00.000Z`。
-请尽量缩小范围。返回值包含 `draft.title`、`draft.body`、填写建议、诊断状态和
-[GitHub 新建 Issue 链接](https://github.com/ZeyrMe/SafeLine-MCP/issues/new)。单份结果最多 4 KiB，无需 GitHub 凭据，不会上传或自动提交。
+请尽量缩小范围。两个示例的 `structuredContent.value` 都包含 `draft.title`、`draft.body`、`guidance`、
+`diagnostics.status` 和 [GitHub 新建 Issue 链接](https://github.com/ZeyrMe/SafeLine-MCP/issues/new)。
+`not_requested` 表示跳过读取，`available` 和 `partial` 表示有可用或部分证据。关闭日志等情况下，
+`unavailable` 仍会返回模板。服务无需 GitHub 凭据，不会上传或自动提交。每份草稿最多 4 KiB。
+每次 `execute` 最多起草四次，同时最多两次。调用后，本次执行的最终输出不会另存为资源。
 
 **公开前请逐项复核。** 用确认过的事实补全占位内容，只复制审阅后的标题和 Markdown 正文。
 外层工具结果可能包含实例名和脚本输出。请移除个人信息、内部环境标识、业务数据、凭据及其编码形式。
 即使简短的版本和故障摘要也可能透露环境信息。敏感安全问题请按 [SECURITY.md](SECURITY.md) 私下报告。
 由你决定是否打开链接并手动提交。
 
-### 本地诊断（#9 / #12 / #16）
+### 本地诊断
 
-SafeLine MCP 保留一组有界、最小化的运行时事件用于本地排障。它是尽力而为的诊断，不是审计账本，也不会改变工具结果、权限、请求校验或脱敏行为。
+服务保留有限的运行时记录用于本地排障。[操作链](#操作链按需查询15)展示已观察到的操作，
+[反馈草稿](#在本地起草-github-issue17)可按需附上简短摘要。完整诊断报告仅供宿主内部使用。缺少记录时，操作结果可能仍然未知。
 
 - **默认（`--log=memory`）**：最近 `2,048` 条事件（最多 `2 MiB`）保存在进程内存中。不写入磁盘、不创建目录、不提供任何网络端点。
-- **`--log=file`**：同时把事件以 JSONL 追加到 `~/.local/state/safeline-mcp`（Linux）、`~/Library/Logs/SafeLine-MCP`（macOS）或 `%LOCALAPPDATA%/SafeLine-MCP/Logs`（Windows），或 `--log-dir` 指定目录。文件仅当前用户可读写（POSIX 上文件 `0600`、目录 `0700`），单段 `4 MiB` 轮转、每进程最多 `2` 段、保留 `7` 天，并以 `64 MiB` 作为尽力而为的目录容量目标（每进程上限是硬限制；多进程并发时目录总量可能暂时超过目标）。若目录缺失、不安全或不可写，服务会降级为仅内存诊断并输出一条有界 `stderr` 警告。
+- **`--log=file`** 同时写入本地 JSONL。Linux 在 `XDG_STATE_HOME` 为绝对路径时使用 `$XDG_STATE_HOME/safeline-mcp`，否则使用 `~/.local/state/safeline-mcp`。macOS 使用 `~/Library/Logs/SafeLine-MCP`，Windows 使用 `%LOCALAPPDATA%/SafeLine-MCP/Logs`。可用 `--log-dir` 指定目录。POSIX 文件权限为 `0600`，目录为 `0700`。单段 `4 MiB` 轮转，每进程最多 `2` 段，保留 `7` 天。目录容量目标为 `64 MiB`，多进程并发时可能短暂超出。服务会尝试创建缺失的目录。创建、检查或写入失败时会降级为仅内存诊断，并通过 `stderr` 警告。
 - **`--log=off`**：不保留可选事件。安全脱敏、权限检查和关键 `stderr` 诊断不受影响。
-
-事件只包含宿主控制的元数据：进程/会话/调用/操作/尝试标识、HTTP 状态、字节数、耗时、有界错误类别、dispatch/resolution 事实和截断标记。请求路径、查询串、请求头、请求体、脚本、沙箱控制台输出、堆栈、实例地址和凭据永远不会被记录。事件使用宿主生成的显式 ID 和进程内单调序号关联；序号缺口可能来自过滤、范围选择、内存淘汰、截断或丢失，不能据此认定某个操作丢失。`dispatch: "dispatched"` 仅表示观察到响应字节或请求 `finish` 事件，不代表上游已接收或已执行；本地 `write` 成功也不代表客户端或模型已读取结果。每个返回结果的工具调用（包括错误结果）都恰好记录一条
-单独的协议探测不计为会话。客户端探测后回退到旧协议并完成初始化时，只记录一次会话。传统模式下，调用未注册的工具只记为 `unknown`，不记录客户端传入的工具名。
 
 事件只包含宿主控制的元数据：进程/会话/调用/操作/尝试标识、HTTP 状态、字节数、耗时、有界错误类别、dispatch/resolution 事实和截断标记。请求路径、查询串、请求头、请求体、脚本、沙箱控制台输出、堆栈、实例地址和凭据永远不会被记录。事件使用宿主生成的显式 ID 和进程内单调序号关联；序号缺口可能来自过滤、范围选择、内存淘汰、截断或丢失，不能据此认定某个操作丢失。`dispatch: "dispatched"` 仅表示观察到响应字节或请求 `finish` 事件，不代表上游已接收或已执行；本地 `write` 成功也不代表客户端或模型已读取结果。每个返回结果的工具调用（包括错误结果）都恰好记录一条
 `output.end`；GET 重试的各次尝试依次编号为 `1`、`2`。最后一条 `process.end` 事件只记录关闭时观察到的
 持久化状态（`off`、`memory`、`file` 或 `degraded`）；由于该事件写于最后一次刷盘之前，刷盘是否成功
-会输出到 `stderr`。
-stdin EOF 或关闭信号到来时，会先取消并等待发现流程和在途工具调用结束，再记录 `process.end`
-并执行最终刷盘。已返回的沙箱错误不计为输出丢弃；调用事件保留宿主观察到的终止分类，不采信脚本伪造的值。
+会输出到 `stderr`。最终刷盘超时或失败时，CLI 也会通过 `stderr` 警告。
+单独的协议探测不计为会话。客户端探测后回退到旧协议并完成初始化时，只记录一次会话。传统模式下，调用未注册的工具只记为 `unknown`，不记录客户端传入的工具名。
+stdin EOF 或关闭信号到来时，会先取消并等待发现流程和在途工具调用结束，再记录 `process.end` 并执行最终刷盘。已返回的沙箱错误不计为输出丢弃；调用事件保留宿主观察到的终止分类，不采信脚本伪造的值。
 
 脱敏在数据跨越信任边界（QuickJS 宿主桥、工具结果、协议错误）前执行，并在每个输出边界再次防御性处理。它会遮蔽已知实例 Token（含常见 Base64、hex、JSON 转义和 URL 编码变体）以及凭据形态内容，例如 `Authorization`、`Cookie`、`Bearer`、JWT、PEM 私钥和 password/token 键值对。合法的 WAF 数据——攻击源 IP、域名、规则、统计信息以及形如 `token=rule-037` 的占位文本——会被保留。未知的 opaque 秘密、跨字段拆分的值、任意多层编码和加密值不在检测范围内；因此诊断策略从根本上不记录原始值。
 
@@ -488,13 +504,7 @@ Node.js 24.0.0，Node 类型定义保持在 24.x。工具链、CI 与依赖维�
 | [CONTRIBUTING.md](CONTRIBUTING.md)                                 | 开发环境、测试覆盖率门槛与提交流程                           |
 | [CHANGELOG.md](CHANGELOG.md)                                       | 版本变更记录                                                 |
 
-```bash
-corepack pnpm install --frozen-lockfile
-corepack pnpm run check        # Biome 格式/Lint + tsc + knip + Vitest 覆盖率
-corepack pnpm run test:e2e     # STDIO 与 HTTP/HTTPS/SSH2 端到端测试
-corepack pnpm run build        # 编译 dist/
-corepack pnpm run verify:pack  # 精确 tarball 安装；通过 STDIO 验证两种工具模式与 QuickJS
-```
+验证本地源码时，请按贡献指南完成[环境配置](CONTRIBUTING.md#development-setup)和[提交前检查](CONTRIBUTING.md#quality--security-gates)。
 
 ## 许可证
 
