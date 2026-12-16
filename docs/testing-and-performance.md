@@ -52,7 +52,13 @@ GitHub Actions supports `cooldown.default-days`; see the
 
 ## Test Suites & Quality Gates
 
-The `test`, `test:coverage`, and `test:e2e` scripts build the CLI before running Vitest, so the STDIO E2E tests work from a fresh checkout and exercise current build output.
+Start with the [local checks](../CONTRIBUTING.md#quality--security-gates). The `test`, `test:coverage`
+and `test:e2e` scripts rebuild the CLI before Vitest. Coverage includes `tests/e2e`. The separate
+E2E gate repeats those cases without coverage instrumentation.
+
+Use a physical temporary path for file logging tests. On macOS, `export TMPDIR="$(realpath "$TMPDIR")"`
+resolves a symlinked `/var` prefix. If timer tests fail under parallel load, record the failure and
+repeat with `VITEST_MAX_WORKERS=1` to check for contention while keeping the same deadlines.
 
 The independent raw STDIO suites exercise both tool modes without importing an MCP SDK client:
 legacy revisions `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, and modern
@@ -65,8 +71,10 @@ assert the actual revision. The pack verifier invokes both modes in both eras fr
 
 SDK v2's split packages are pinned at `2.5.0`; the client is development-only, core and the OTel API
 are transitive dependencies. Their presence does not enable telemetry. Strict compilation and
-declaration emission no longer require the v1 HeadersInit ambient shim. Production installs must
-still pass the unchanged release-age and other workspace policies, including frozen lockfile checks.
+declaration emission no longer require the v1 HeadersInit ambient shim. The repository's frozen
+install must satisfy the [workspace policy](../pnpm-workspace.yaml). A script may run with existing
+dependencies after an install warning. Record that outcome separately and repeat all gates after a
+successful frozen install.
 
 Redaction (#9) and runtime diagnostics (#12) are covered by focused suites plus real-path
 integration. `tests/security/redact*.test.ts` exercises known-secret variants, mixed-case
@@ -78,18 +86,13 @@ covers the strict event validator, recorder correlation/sequence behavior, the b
 buffer, JSONL rotation/retention/fault isolation, and platform log-path safety with an injectable
 file-system port. `tests/observability/integration.test.ts` runs the real manager and both server
 adapters to prove one correlated `call` -> `operation` -> `http.attempt` chain, zero attempts for
-rejected operations, and monotonic sequence numbers. `tests/observability/server-events.test.ts`
-checks both tool modes against two instances, linking each operation and HTTP attempt to its
-discovery ID without logging the instance name.
+rejected operations, and monotonic sequence numbers.
 
 `tests/e2e/diagnostics-jsonl.e2e.test.ts` spawns the built CLI with `--log=file` against a loopback
 mock, drives a real Code Mode tool call, then parses the actual JSONL output. It asserts the
 expected event family is present and scans the raw bytes for the configured synthetic token and
-credential shapes; the request path must not appear. Both modes also exercise repeated probes,
-legacy fallback, and modern listing, direct calls or a resource method as the first request.
-The JSONL must contain zero sessions for
-probes alone, one for the selected revision, and no unregistered conventional tool name.
-The default `memory` and `off` modes are asserted to create no log directory.
+credential shapes; the request path must not appear. The default `memory` and `off` modes are
+asserted to create no log directory.
 
 Operation chains (#15) have independent pure reconstruction fixtures in `tests/chains/`, covering
 explicit parent attribution, overlap, approval-only evidence, absent terminals, retries, conflicts,
@@ -108,35 +111,50 @@ logging, missing prefixes, malformed records, changed permissions, cross-instanc
 unknown writes and bounded reports. Reader and server-event tests cover cancellation during queueing,
 host-only startup and discovery scope, and attribution of failed QuickJS searches.
 
-`corepack pnpm run check` also runs `test:performance` after the coverage suite exits. This builds the CLI and runs `scripts/benchmark-output.mjs` and `scripts/benchmark-conventional-tools.mjs` in separate Node processes against compiled output, without coverage instrumentation or concurrent Vitest workers. The three truncation fixtures retain the P95 `< 20 ms` gate and the linear-scaling check (four times the input must take less than six times the median plus 1 ms), using 40 samples after 10 warmups. The conventional benchmark checks union deduplication, unique stable names, lower union payload than duplicated per-instance registration, and a generation median below 250 ms. Run `corepack pnpm run test:performance` to repeat these gates independently.
+For #17, `tests/feedback/` exercises all three templates, explicit evidence selection, hostile
+records, encoded private values and cancellation. `tests/codemode/feedback.test.ts` checks QuickJS
+admission, accounting and output isolation. `tests/e2e/feedback.e2e.test.ts` exercises both tool
+modes with memory logging over all five STDIO revisions and repeats the modern revision with logging
+off. It covers unavailable discovery, absent evidence and upstream request counts.
 
-File-logging fixtures create unique scratch directories beneath the host user's home and remove
-them after each test. The log-path safety checks reject temporary directories and symlink
-components. Pure path-resolution tests inject each platform and use its path semantics
-independently of the host; actual POSIX permission-bit tests run only on POSIX hosts, since Windows
-relies on profile ACLs instead.
+### Performance gates
 
-`corepack pnpm run check` also runs `test:performance` after the coverage suite exits. This builds the CLI and runs `scripts/benchmark-output.mjs` and `scripts/benchmark-conventional-tools.mjs` in separate Node processes against compiled output, without coverage instrumentation or concurrent Vitest workers. The three truncation fixtures and the redacted-key collision fixture retain the P95 `< 20 ms` gate and the linear-scaling check (four times the input must take less than six times the median plus 1 ms), using 40 samples after 10 warmups. The conventional benchmark checks union deduplication, unique stable names, lower union payload than duplicated per-instance registration, and a generation median below 250 ms. Run `corepack pnpm run test:performance` to repeat these gates independently.
+`check` runs `corepack pnpm run test:performance` after coverage exits. This rebuilds the CLI and
+runs each benchmark against compiled output in a separate Node process without instrumentation.
 
-| Command                           | Scope                                                                 | Pass Criteria                                                                                                                                                                                           |
-| --------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `corepack pnpm run format:check`  | Biome formatting                                                      | Zero diffs (`LF`, 2 spaces, width 100)                                                                                                                                                                  |
-| `corepack pnpm run lint`          | Biome lint                                                            | Zero errors/warnings                                                                                                                                                                                    |
-| `corepack pnpm run typecheck`     | `tsc -p tsconfig.json --noEmit`                                       | Zero errors under strict TS (`skipLibCheck: false`, `exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`)                                                                               |
-| `corepack pnpm run knip`          | Unused files, deps, exports                                           | Zero unused exports/dependencies                                                                                                                                                                        |
-| `corepack pnpm run test:coverage` | All unit/integration/E2E and artifact-integrity suites                | Global `lines >= 85%`, `statements >= 85%`, `functions >= 85%`, `branches >= 80%`; `src/security/**/*.ts` `branches >= 95%`. Current counts and results are emitted by Vitest.                          |
-| `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2                              | Full Code Mode flow plus conventional `--codemode=false` tool discovery and invocation                                                                                                                  |
-| `corepack pnpm run verify:pack`   | Exact `pnpm pack` tarball -> clean temp consumer install -> STDIO MCP | Required/forbidden files, LF shebang, executable bin, both modes and protocol eras, QuickJS discovery and request execution, text/structured equivalence, clean EOF shutdown, unchanged archive digest. |
+- [Output](../scripts/benchmark-output.mjs) covers IP groups, resources, rules and colliding redacted
+  keys. Each fixture uses 10 warmups and 40 samples. P95 must stay below 20 ms. The full-input median
+  must be less than six times the quarter-input median plus 1 ms.
+- [Conventional tools](../scripts/benchmark-conventional-tools.mjs) compares dynamic operation
+  definitions across three instances. The union must contain one tool per operation, have unique
+  names and serialize to fewer bytes than per-instance registration. After five warmups the median
+  of 20 generations must stay below 250 ms. Fixed tools and protocol framing are outside this measure.
 
-### Redacted keys and truncation
+### Package verification
 
-The collision benchmark includes both credential matching and output allocation. The matcher
-folds fullwidth ASCII one UTF-16 code unit at a time. Each match starts with its key and ends
-with the captured value or its closing quote. Keep those invariants when changing either pattern:
-the replacement offsets refer to the original, unmodified text. Regression tests cover mixed
-delimiters, adjacent matches, short secrets and non-BMP characters. Fixed-size scalars already
-fit their minimum allocation; truncation tests check the retained values, key order, omitted
-counts and host approval notices together.
+`corepack pnpm run verify:pack` packs the existing `dist` directory. Run `corepack pnpm run build`
+first. Passing a tarball path uses that archive directly. Use the corresponding checkout because
+the [verifier](../scripts/verify-pack.mjs) compares its package name and version with `package.json`
+and checks the installed CLI version. It installs with npm in a temporary consumer directory with
+lifecycle scripts enabled. This step may contact the registry and is independent of pnpm's frozen
+repository install.
+
+The installed CLI must open both Code Mode and conventional STDIO sessions on `2024-11-05` and
+`2026-07-28`. The fixture checks the three Code Mode tools, all four fixed conventional tools and
+one discovered operation. Both modes draft an `enhancement` without diagnostics and close on EOF.
+
+### Command reference
+
+| Command                              | Scope                                                | Pass Criteria                                                                                                                                           |
+| ------------------------------------ | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `corepack pnpm run format:check`     | Biome formatting                                     | No formatting differences under the repository configuration                                                                                            |
+| `corepack pnpm run lint`             | Biome lint                                           | No errors. Review reported warnings separately.                                                                                                         |
+| `corepack pnpm run typecheck`        | `tsc -p tsconfig.json --noEmit`                      | Zero errors under strict TS (`skipLibCheck: false`, `exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`)                               |
+| `corepack pnpm run knip`             | Unused files, deps, exports                          | Zero unused exports/dependencies                                                                                                                        |
+| `corepack pnpm run test:coverage`    | Unit, integration, E2E and artifact-integrity suites | [Vitest thresholds](../vitest.config.ts) require 85% lines, statements and functions, 80% branches globally and 95% branches in `src/security/**/*.ts`. |
+| `corepack pnpm run test:e2e`         | Real spawned STDIO CLI + HTTP/HTTPS/SSH2             | Full Code Mode flow plus conventional `--codemode=false` tool discovery and invocation                                                                  |
+| `corepack pnpm run test:performance` | Compiled output and tool aggregation                 | Both [performance gates](#performance-gates) pass.                                                                                                      |
+| `corepack pnpm run verify:pack`      | [Installed archive](#package-verification)           | Correct inventory, LF shebang and executable bin. STDIO checks pass and the archive digest stays unchanged.                                             |
 
 ## Release Procedure
 
@@ -154,7 +172,12 @@ For the first npm publication, verify the downloaded checksums and use an npm ac
 
 After the package exists, configure its npm Trusted Publisher for GitHub owner `ZeyrMe`, repository `SafeLine-MCP`, workflow filename `release.yml`, and environment `npm-release`, allowing direct `npm publish`. Configure it when ready for the next release: npm requires the first successful publish from a new trusted publisher within two days. The GitHub environment should require maintainer approval and permit only release tags. No long-lived npm token is needed; npm >= 11.5.1 is required for OIDC.
 
-For subsequent releases, update the package version and changelog, commit with Conventional Commits, push to `main`, and wait for CI to pass for that commit. Create and push the matching `vX.Y.Z` tag, then approve the `npm-release` deployment. Manual publishing runs must also be dispatched **from that release tag**, with `tag=vX.Y.Z` and `publish=true`, to satisfy the environment's tag policy. Stable versions only are supported.
+For subsequent releases, update `package.json`, `PACKAGE_VERSION` in [src/version.ts](../src/version.ts),
+the changelog and version assertions in the CLI, baseline and STDIO tests. When changing the MCP SDK,
+also align `SDK_VERSION` with the server dependency. Diagnostics and issue drafts report these values.
+Merge the reviewed change into `main` and wait for successful push CI on that commit. Create and push
+the matching stable `vX.Y.Z` tag, then approve the `npm-release` deployment. Dispatch manual publishing
+runs **from that release tag** with `tag=vX.Y.Z` and `publish=true`.
 
 The publish job checks SHA-256 manifests and refuses to reuse an existing npm version unless its SHA-512 integrity matches the verified tarball. A retry can finish GitHub Release attachment upload after npm already succeeded. Use the original workflow artifacts when retrying the initial local bootstrap; a rebuilt archive is not assumed to be identical. After publication, install the exact registry version in a clean directory and verify CLI startup and the three-tool STDIO handshake. A failed published version cannot be overwritten: stop promotion and release a corrected new version; never move a release tag or silently replace package contents.
 
@@ -162,17 +185,20 @@ Workflow fixes merged after a release tag do not change that tag's workflow. Re-
 
 ## Supply-Chain & License Verification
 
-- **Package manager**: `pnpm@12.26.0` pinned via `packageManager` and `.node-version` (`24`).
-- **Workspace policy (`pnpm-workspace.yaml`)**: `minimumReleaseAge: 10080` (7 days), `minimumReleaseAgeStrict: true`, `minimumReleaseAgeIgnoreMissingTime: false`, `trustPolicy: no-downgrade`, `trustLockfile: false`, `blockExoticSubdeps: true`, `strictDepBuilds: true`, `allowBuilds: { ssh2: false, cpu-features: false }`, `verifyStoreIntegrity: true`, `strictPeerDependencies: true`, `saveExact: true`; CI uses frozen lockfiles.
-- **Audits**:
+- [package.json](../package.json) pins pnpm. [.node-version](../.node-version) selects the development Node major.
+- [Workspace policy](../pnpm-workspace.yaml) defines release age, dependency trust, build permissions and integrity checks. CI uses frozen lockfiles and `corepack pnpm audit --prod --audit-level=high` on Linux with current Node 24.
+- **Historical audit** at `a87db1f` on 2026-12-11. Re-run the relevant commands for the revision under review. Registry findings and dependency counts can change.
   - `corepack pnpm audit --prod --registry=https://registry.npmjs.org` — 0 known vulnerabilities.
-  - `corepack pnpm audit signatures --registry=https://registry.npmjs.org` — all audited packages must have verified registry signatures.
+  - `corepack pnpm audit signatures --registry=https://registry.npmjs.org` — 262 packages with verified registry signatures.
   - `corepack pnpm licenses list --prod --json` — 61 production package entries (`42 MIT`, `3 Apache-2.0`, `9 BSD-3-Clause`, `5 ISC`, `1 BSD-2-Clause`, `1 Unlicense`); zero copyleft dependencies. The MCP packages' distributed LICENSE files describe retained MIT contributions during their Apache transition; see NOTICE.
-- **SBOM**: Generated in `.github/workflows/release.yml` via `anchore/sbom-action` (`spdx-json`) alongside SHA-256 manifests (`syft`/`cdxgen` are not pre-installed in the local dev container).
+- The [release workflow](../.github/workflows/release.yml) generates the SPDX JSON SBOM via `anchore/sbom-action` alongside SHA-256 manifests.
 - **CI secret scanning**: Gitleaks `8.24.3` is downloaded with a pinned SHA-256 checksum and scans the complete history reachable from the checked-out commit, including the root commit, on both pushes and pull requests. `.gitleaksignore` identifies reviewed synthetic redaction-test findings by commit, file, rule, and line. Redacted SARIF reports are retained as workflow artifacts for 7 days; detected secrets or scanner errors fail the job.
 - **CodeQL**: The CI workflow uses workflow-based (advanced) setup and uploads analysis results to GitHub Code scanning with `security-events: write`. Code scanning is available for this public repository; private repositories require an eligible GitHub Code Security plan.
 
 ## Live SafeLine Read-Only Verification
+
+The following results describe a previous manual check against one deployment. Local verification
+gates use controlled fixtures. Operation counts depend on the target's live document and permission.
 
 Verified non-destructively (`--permission readonly` and read-only `GET` queries under explicit `--permission full`) against a live SafeLine WAF instance over both direct HTTPS tunnel and `ssh2` bastion (`<user>@<bastion>:2201` -> `127.0.0.1:9443`):
 
@@ -183,77 +209,9 @@ Verified non-destructively (`--permission readonly` and read-only `GET` queries 
 
 ## Measured Benchmarks (Local Baseline)
 
-### Observability Overhead (#9 / #12)
-
-Measured on 2026-12-16 with Node.js `24.22.3`, macOS `darwin/arm64`, without coverage or
-concurrent test workers. Baseline: `main` at `c8af7e592275`; candidate: PR #32 `aef6458` plus
-the shutdown/termination fixes (before the subsequent text-scan optimization).
-`scripts/benchmark-observability.mjs` alternates baseline and
-candidate formatter order, uses 10 warmups and 40 samples, and checks serialized output and
-credential suppression. It measures the existing public formatter including redaction and
-truncation, rather than claiming an isolated regex cost.
-
-| Formatter fixture       | Baseline median / P95 | Candidate median / P95 |
-| ----------------------- | --------------------: | ---------------------: |
-| Small WAF result        |    0.0075 / 0.0110 ms |     0.0232 / 0.0514 ms |
-| 1,000 WAF rules         |    1.5193 / 1.6802 ms |     6.5855 / 7.0145 ms |
-| Credential-shaped error |    0.0027 / 0.0030 ms |     0.0099 / 0.0118 ms |
-
-This is a real CPU regression in exchange for broader bounded redaction, not a performance win.
-The large fixture remains below the existing 20 ms P95 output gate on this machine. Different
-machines and payloads need their own measurement; these samples do not establish production
-latency or leakage coverage beyond the asserted canary.
-
-The later `a2a2a11` CI run exposed this cost on hosted runners: the IP-group fixture reached
-21.397 ms P95 on Linux and 27.999 ms on macOS, failing the unchanged 20 ms gate despite passing all
-674 tests. Profiling identified repeated fullwidth folding and credential scans on strings lacking
-the required separators. The follow-up keeps fullwidth matching, known-secret replacement and all
-budgets, skips scans only when their delimiters are absent, and folds fullwidth characters without
-rebuilding every ASCII string. On the same local Node 24.22.3/macOS arm64 setup, the isolated output
-gate then measured P95 3.519 ms (IP groups), 1.420 ms (resources), and 1.992 ms (rules). These are local
-post-fix samples, not evidence that the hosted CI rerun has passed.
-
-The same script records seven core lifecycle events per simulated call, with real host ID
-generation, validation and default retention limits. Memory is exercised at steady capacity.
-`off` runs the same scope-building path with recording disabled. File mode uses ten calls per
-batch to stay within the default 256-event queue, writes real files under a unique user-home
-scratch directory, checks zero sink loss, drains and removes them. Fifty such batches include
-the ten warmups. No HTTP or QuickJS work is included in these event-only timings.
-
-| Mode                             | Host time per call: median / P95 | File drain per ten-call batch: median / P95 |
-| -------------------------------- | -------------------------------: | ------------------------------------------: |
-| off                              |               0.0039 / 0.0049 ms |                                           — |
-| memory                           |               0.0500 / 0.0587 ms |                                           — |
-| file (includes memory retention) |               0.0590 / 0.0648 ms |                         9.3857 / 13.4065 ms |
-
-The host columns are batch-normalized costs, not individual-call tail latency. The file drain
-includes queued writes, first-segment setup, sync and close; it is not a sustained throughput or
-rotation benchmark. Retention limits are tested separately. No Pino/Winston/OTel runtime was
-installed for comparison; [ADR 0001](adr/0001-local-diagnostics.md) distinguishes dependency
-evaluation from measured project overhead. `package.json` and `pnpm-lock.yaml` are unchanged
-against the baseline, so the implementation adds zero resolved runtime dependencies.
-
-To reproduce with already-installed project dependencies and Node 24 (no baseline checkout or
-dependency installation is needed):
-
-```sh
-corepack pnpm run build
-baseline_dir=$(mktemp -d)
-trap 'rm -rf "$baseline_dir"' EXIT
-git archive c8af7e592275 src tsconfig.json tsconfig.build.json package.json | tar -x -C "$baseline_dir"
-ln -s "$PWD/node_modules" "$baseline_dir/node_modules"
-corepack pnpm exec tsc -p "$baseline_dir/tsconfig.build.json"
-node scripts/benchmark-observability.mjs "$baseline_dir/dist"
-```
-
-Omit the argument to measure the current build's formatter and event modes alone. This is an
-opt-in diagnostic benchmark, not a new timing gate. Record the baseline commit and candidate
-revision beside results when repeating it.
-
-### Historical SafeLine v9.4.7 Baseline
-
-These measurements predate SDK v2 and session resources. In particular, `tools/list` sizes are
-historical observations, not the size of the current tool descriptions or schemas.
+These historical measurements were recorded in `d855f13`. The single `tools/list` comparison used
+a naive per-API baseline. Current tool definitions, SDK envelopes and serialized sizes can differ.
+Use the [performance gates](#performance-gates) for current acceptance criteria.
 
 Measured on **macOS `darwin/arm64`**, **Node.js `v24.13.0`**, using the complete SafeLine `v9.4.7` Swagger 2.0 specification (`156` paths, `236` operations, `270` definitions -> `83 readonly` / `79 full` / `74 denied`, `162` exposed in `full` mode). Token counts are estimated via `UTF-8 JSON bytes / 4` (`approx_chars_div_4`).
 
@@ -284,7 +242,9 @@ The deterministic synthetic benchmark uses `162` operations across three instanc
 | Payload reduction from union deduplication |                      `61.84%` |
 | Union generation median                    |                    `4.757 ms` |
 
-These figures measure metadata generation for the fixture, not model billing or a live SafeLine deployment. They are reproduced by `corepack pnpm run test:performance`; the benchmark also asserts unique names, a smaller union payload, and a generation median below `250 ms`.
+These measurements from `996e3ca` predate the `requestApproval` field on generated schemas.
+Run `corepack pnpm run test:performance` for the current fixture sizes and median. The measurement
+covers generated metadata only.
 
 ### Enhancement Benchmarks (Synthetic Local Mock Fixtures, Node.js `v24.13.0`)
 
@@ -302,7 +262,7 @@ Measured on **macOS `darwin/arm64`** (`40` runs after `10` warmups for truncatio
 | Readonly `catalog()` vs full `schema()` (`approx_chars_div_4`) |       `34,564` tokens |      `3,654` tokens | **89.43% reduction** |
 | Full `catalog()` vs full `schema()` (`approx_chars_div_4`)     |       `86,043` tokens |      `7,318` tokens | **91.50% reduction** |
 
-### Output Resource Verification
+## Output Resource Verification
 
 `tests/resources-store.test.ts`, `tests/resources-detect.test.ts`,
 `tests/output-resources.test.ts`, and `tests/e2e/output-resources.test.ts` cover the shared
@@ -316,83 +276,36 @@ Code Mode batches whose final read projection cannot fit return a controlled err
 partially formatted payload/cursor objects. One Code Mode-only batch test is deliberately skipped
 in conventional mode; both modes run the encoded-secret rejection case.
 
-#### Preview and retrieval costs
+The isolated performance gate also includes 2,000 colliding redacted keys, retaining the existing
+P95 and linear-scaling limits. Broader comparisons must use the same runtime, source baseline,
+fixtures and budgets; report media record retention together with output size and read accuracy.
+The checks do not claim model billing/token savings, real assistant link following, or upstream
+bandwidth reduction. Resource handling happens after the upstream response and guest projection.
 
-The optional benchmark compares `main` at `13452f8` with the resource-enabled formatter in #33
-on Node.js 24.22.3, macOS arm64. Both receive the same single fixture credential for redaction.
-The script alternates the order, discards 10 warmups, measures 30 samples per fixture and verifies
-byte cursors, text/structured equivalence and full reconstruction using a fresh store per result.
-The normal frozen install passed with the seven-day release-age policy.
-
-| Generated fixture       | Preview bytes: baseline → #33 | Format P95 (ms): baseline → #33 | Store bytes | Full read: chunks / JSON bytes / P95 (ms) |
-| ----------------------- | ----------------------------: | ------------------------------: | ----------: | ----------------------------------------: |
-| 18 sites with PNG icons |                23,998 → 3,998 |                   1.568 → 7.393 |     112,536 |                     108 / 147,672 / 0.095 |
-| 5,000 IPs               |               24,000 → 23,997 |                  15.265 → 2.785 |      66,265 |                      64 / 100,701 / 0.046 |
-| 347 routes              |               23,997 → 23,897 |                   6.089 → 1.726 |      81,430 |                      79 / 124,141 / 0.085 |
-| 1,000 rules             |               23,999 → 23,996 |                  14.794 → 4.119 |     286,915 |                     280 / 441,914 / 0.121 |
-| 800 orders              |               23,974 → 23,996 |                  11.658 → 2.124 |     148,915 |                     145 / 228,529 / 0.054 |
-
-The site preview retains 18 records instead of 4 (roughly 1,000 vs 6,000 tokens using
-`ceil(UTF-8 bytes / 4)`). Preview bytes count `output.text`, not a tokenizer, bill, duplicated
-structured content or the entire JSON-RPC frame. Non-media snapshots mainly improve recovery:
-the preview can be slightly larger and metadata takes space away from rows. Reading everything
-costs extra context. The last column totals independently serialized chunk JSON and times only
-the sum of direct `session.read` calls per reconstruction, excluding serialization, MCP, Worker
-and HTTP overhead. This processing occurs after the response; upstream bandwidth does not change.
-
-The baseline has no store. Store bytes include the retained payload and 1,024 bytes of logical
-metadata per entry. In separate processes formatting all five fixtures 40 times without reads,
-median peak RSS across three runs was 208.8 MiB (baseline) and 120.4 MiB (#33). The new formatter
-prepares credential variants once per output instead of once per key or string. The table measures
-this optimization together with resource handling, not the cost of storage alone. PNG validation
-adds CPU work. RSS includes Node, fixtures, allocation and GC effects; the 32 MiB store quota is
-not a process memory limit. These measurements do not change the isolated performance gates.
-
-Reproduce from a checkout with the baseline commit and installed project dependencies:
-
-```sh
-corepack pnpm run build
-baseline_dir=$(mktemp -d)
-trap 'rm -rf "$baseline_dir"' EXIT
-git archive 13452f8 src tsconfig.json tsconfig.build.json package.json | tar -x -C "$baseline_dir"
-ln -s "$PWD/node_modules" "$baseline_dir/node_modules"
-corepack pnpm exec tsc -p "$baseline_dir/tsconfig.build.json"
-node scripts/benchmark-output-resources.mjs "$baseline_dir/dist"
-for mode in baseline resources baseline resources baseline resources; do
-  node scripts/benchmark-output-resources.mjs "$baseline_dir/dist" "$mode"
-done
-```
-
-#### Processing choices
-
-- **Project first.** In a separate QuickJS check with one mock request per run, `JSON.parse` of
-  800 orders returned a truncated 23,999-byte preview. Indexing prior prices with `Map` and
-  filtering by changed price returned the eight expected IDs in 342 bytes without truncation.
-  QuickJS already provides JSON traversal, `filter`, `map`, `atob` and `btoa`. The caller chooses
-  the comparison key and meaning of a change; no dedicated diff or query tool was needed.
-- **Decode without rendering.** File signatures alone cannot validate CRCs, complete zlib input
-  consumption or reconstructed pixels. Node's `inflateSync({ info: true })` behavior is self-tested
-  before PNG admission. HTML and XML stay inert; no browser, document parser, network fetcher or
-  native image dependency was added. This is a scope decision, not a speed comparison with other
-  libraries. The package manifest, license inventory and lockfile are unchanged from the baseline.
-- **Refuse rather than spill.** A full store refuses new entries instead of evicting a live link
-  or writing data to disk. This avoids file permission and crash-cleanup requirements. Clients
-  must handle partial recovery and expiry; a link is not durable storage.
+PNG admission relies on a self-test of Node 24's consumed-input `inflateSync({ info: true })`
+behavior. Verify it on the minimum Node version as well as the current development runtime.
 
 ## Approval Verification
 
-Run `corepack pnpm run build` before the STDIO fixtures. For focused coverage, run
-`corepack pnpm exec vitest run tests/approval tests/server/approval-adapter.test.ts tests/server/conventional-server.test.ts tests/e2e/approval-adapter.e2e.test.ts tests/e2e/operation-confirmation.e2e.test.ts`.
+Approval tests cover the common manager boundary, immutable snapshot and strict affirmative
+content, bounded pending state, connection-owned SDK adapter and real STDIO application paths.
+Legacy `2024-11-05` / `2025-03-26` are tested as unavailable even though the SDK's shared legacy
+codec can exchange newer messages. Standard Form paths use `2025-06-18`, `2025-11-25` and modern
+`2026-07-28` in both tool modes. Loopback counters distinguish pre-approval zero dispatch, one
+approved operation, original-job sequential/parallel continuation and rejected replay. Native
+resource readers remain unprompted. SDK clients and raw fixtures are protocol evidence, not a
+human UI compatibility claim.
 
-The service and manager tests check validation before approval, immutable snapshots, exact
-affirmative content, single use and bounded capacity. The adapter tests check cancellation before
-start, expiry after an approved write, and shutdown while a job is held between modern rounds.
-The original job must resume without a second start. A logical timeout after dispatch cannot
-promise that replay is safe.
+The modern idle interval has no active request ID to cancel. Verify finite wait/logical deadlines,
+EOF cleanup and active-handler cancellation separately; assert worker exit and independent side
+effect counters. Do not emulate continuation by rerunning a script. Negative controls should kill
+missing-content acceptance, duplicate consume/replay, parameter substitution, missing final abort
+check, error fallback and permission bypass. Keep all mutations outside the production checkout
+and restore source before the final gates.
 
-Both tool modes treat `2024-11-05` and `2025-03-26` as unavailable and exercise standard Form
-paths for `2025-06-18`, `2025-11-25` and `2026-07-28`. Loopback counters distinguish refusal
-before dispatch from cancellation after a write reached the server. JSONL assertions check that
-each logical call ends once, no intermediate or abandoned result claims delivery, and `process.end`
-comes last. Native resource reads remain unprompted. These fixtures test the protocol, not whether
-a particular client displays a human confirmation dialog.
+For fast-path comparisons use the same baseline/source, Node runtime and loopback fixture, at
+least ten warmups and thirty hot samples per tool mode/policy. Record actual STDIO bytes, tool
+schema/instructions size, HTTP counts and timing separately from human waiting. External RSS
+samples describe observations, not a process ceiling. Existing output/conventional performance
+thresholds remain unchanged. Supply-chain release-age acceptance and the Linux/Windows/minimum
+Node CI matrix remain independent of an isolated development result.

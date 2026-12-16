@@ -57,6 +57,7 @@ const SEARCH_CATALOG_GLOBAL_NAME = "safeline.catalog";
 const SEARCH_OPERATION_GLOBAL_NAME = "safeline.operation";
 const EXECUTE_GLOBAL_NAME = "safeline.request";
 const ARTIFACT_READ_GLOBAL_NAME = "artifact.read";
+const FEEDBACK_DRAFT_GLOBAL_NAME = "feedback.draft";
 const SLEEP_GLOBAL_NAME = "runtime.sleep";
 const BUDGET_GLOBAL_NAME = "runtime.budget";
 const CATALOG_SIGNATURE =
@@ -70,6 +71,8 @@ const BUDGET_SIGNATURE =
   "(): Promise<{ remainingTimeMs: number; remainingRequests: number; remainingResponseBytes: number; remainingWaitMs: number; remainingWaitCalls: number; maxConcurrentRequests: number; availableRequestSlots: number; remainingHostCalls: number }>; // Read-only snapshot, not a reservation or guarantee of upstream success.";
 const ARTIFACT_READ_SIGNATURE =
   "(input: { uri: string; offset?: number; length?: number }): Promise<{ uri: string; kind: 'text' | 'json' | 'binary'; mimeType: string; encoding: 'base64'; data: string; offset: number; nextOffset: number; total: number; eof: boolean }>; // Reads one independently decodable Base64 chunk (maximum 1024 stored bytes) from an output resource. Not an API request and not counted as one.";
+const FEEDBACK_DRAFT_SIGNATURE =
+  "(input: { kind: 'bug' | 'compatibility' | 'enhancement'; diagnostics?: { area?: 'startup' | 'discovery' | 'transport' | 'validation' | 'permissions' | 'execution'; callId?: string; since?: string; until?: string } }): Promise<{ kind: 'bug' | 'compatibility' | 'enhancement'; draft: { title: string; body: string }; guidance: string; issueUrl: 'https://github.com/ZeyrMe/SafeLine-MCP/issues/new'; diagnostics: { status: 'not_requested' | 'available' | 'partial' | 'unavailable' } }>";
 
 export interface WorkerPoolOptions {
   readonly maxQueueLength?: number;
@@ -399,6 +402,8 @@ interface ExecuteRequestResponse {
   readonly httpAttempts?: number;
 }
 
+type LocalQuery = (input: unknown, signal: AbortSignal) => Promise<Record<string, unknown>>;
+
 export interface RunSearchSandboxOptions {
   readonly instanceName: string;
   readonly schemaDocument?: SanitizedSchemaDocument;
@@ -430,7 +435,8 @@ export interface RunExecuteSandboxOptions {
   readonly maxCumulativeBytes?: number;
   readonly waitBudgetMs?: number;
   readonly secrets?: readonly string[];
-  readonly chainQuery?: (input: unknown, signal: AbortSignal) => Promise<Record<string, unknown>>;
+  readonly chainQuery?: LocalQuery;
+  readonly feedbackDraft?: LocalQuery;
   readonly approvalNotices?: () => ApprovalNotices;
   /** Host-global resource reader; never a fourth MCP tool. */
   readonly resourceRead?: ResourceReadOptions;
@@ -515,7 +521,7 @@ export async function runExecuteSandbox(
   const maxCumulativeBytes = options.maxCumulativeBytes ?? MAX_CUMULATIVE_RESPONSE_BYTES;
   let httpAttempts = 0;
   let artifactReadSucceeded = false;
-  let chainQueryInvoked = false;
+  let localQueryInvoked = false;
   const deliveryObservers = new WeakMap<object, DeliveryObserver>();
   const executionController = new AbortController();
 
@@ -558,12 +564,13 @@ export async function runExecuteSandbox(
         execute: () => runtime.budget(),
       },
     ];
+    const onLocalQuery = () => {
+      localQueryInvoked = true;
+    };
     if (options.chainQuery !== undefined)
-      globals.push(
-        ...createChainGlobals(options.chainQuery, runtime, () => {
-          chainQueryInvoked = true;
-        }),
-      );
+      globals.push(...createChainGlobals(options.chainQuery, runtime, onLocalQuery));
+    if (options.feedbackDraft !== undefined)
+      globals.push(createFeedbackDraftGlobal(options.feedbackDraft, runtime, onLocalQuery));
     if (options.resourceRead !== undefined) {
       const artifactRead = createArtifactReadGlobal(options.resourceRead, runtime, () => {
         artifactReadSucceeded = true;
@@ -588,7 +595,7 @@ export async function runExecuteSandbox(
     // A script that used artifact.read is recovering already-retained bytes.
     // Never snapshot that projection: a second resource would recurse and a
     // truncated chunk array would expose inconsistent payload/cursor pairs.
-    const outputResources = chainQueryInvoked
+    const outputResources = localQueryInvoked
       ? undefined
       : artifactReadSucceeded
         ? options.resourceRead
@@ -676,6 +683,11 @@ export function getExecuteDeclarations(): string {
           ARTIFACT_READ_GLOBAL_NAME,
           "Read one bounded chunk of an output resource retained by the host. Each Base64 chunk decodes independently; offsets count stored bytes, not Base64 characters.",
           ARTIFACT_READ_SIGNATURE,
+        ),
+        declarationTool(
+          FEEDBACK_DRAFT_GLOBAL_NAME,
+          "Use feedback.draft to prepare a local issue draft for the selected instance. Omit diagnostics to skip local evidence. The user reviews, edits and submits manually. Nothing is sent automatically. Limit 4 calls per execution, 2 pending and 256 KiB total.",
+          FEEDBACK_DRAFT_SIGNATURE,
         ),
       ],
     }) +
@@ -1607,40 +1619,67 @@ function safeErrorMessage(error: unknown): string {
   return String(error);
 }
 
-function createChainGlobals(
-  query: NonNullable<RunExecuteSandboxOptions["chainQuery"]>,
+function createLocalQueryRunner(
+  kind: "chain" | "feedback",
   runtime: ExecutionRuntime,
   onInvoke: () => void,
-): StructuredGlobal[] {
+): (invoke: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>> {
+  const maxCalls = kind === "chain" ? 8 : 4;
+  const errorKind = kind === "chain" ? "chain_query_limit" : "feedback_draft_limit";
   let calls = 0;
   let bytes = 0;
   let pending = 0;
-  return (["list", "read"] as const).map((action) => ({
-    name: `chain.${action}`,
-    execute: async (args, context) => {
-      onInvoke();
-      if (++calls > 8 || pending >= 2)
-        throw localExecutionError("chain_query_limit", "Local chain query budget exceeded", {
+  return async (invoke) => {
+    onInvoke();
+    if (++calls > maxCalls || pending >= 2)
+      throw localExecutionError(errorKind, `Local ${kind} query budget exceeded`, {
+        source: "budget",
+        stage: "budget",
+      });
+    pending++;
+    try {
+      const result = await invoke();
+      const size = Buffer.byteLength(JSON.stringify(result), "utf8");
+      bytes += size;
+      if (bytes > 256 * 1024)
+        throw localExecutionError(errorKind, `Local ${kind} byte budget exceeded`, {
           source: "budget",
           stage: "budget",
         });
-      if (!isRecordArgument(args) || Object.hasOwn(args, "action"))
-        throw localExecutionError("invalid_chain_query", "Invalid chain query");
-      pending++;
-      try {
-        const result = await query({ ...args, action }, context.signal);
-        const size = Buffer.byteLength(JSON.stringify(result), "utf8");
-        bytes += size;
-        if (bytes > 256 * 1024)
-          throw localExecutionError("chain_query_limit", "Local chain byte budget exceeded", {
-            source: "budget",
-            stage: "budget",
-          });
-        runtime.chargeResponse(size);
-        return result;
-      } finally {
-        pending--;
-      }
-    },
+      runtime.chargeResponse(size);
+      return result;
+    } finally {
+      pending--;
+    }
+  };
+}
+
+function createChainGlobals(query: LocalQuery, runtime: ExecutionRuntime, onInvoke: () => void) {
+  const run = createLocalQueryRunner("chain", runtime, onInvoke);
+  return (["list", "read"] as const).map((action) => ({
+    name: `chain.${action}`,
+    execute: (args: unknown, context: { readonly signal: AbortSignal }) =>
+      run(() => {
+        if (!isRecordArgument(args) || Object.hasOwn(args, "action"))
+          throw localExecutionError("invalid_chain_query", "Invalid chain query");
+        return query({ ...args, action }, context.signal);
+      }),
   }));
+}
+
+function createFeedbackDraftGlobal(
+  draft: LocalQuery,
+  runtime: ExecutionRuntime,
+  onInvoke: () => void,
+): StructuredGlobal {
+  const run = createLocalQueryRunner("feedback", runtime, onInvoke);
+  return {
+    name: FEEDBACK_DRAFT_GLOBAL_NAME,
+    execute: (args: unknown, context: { readonly signal: AbortSignal }) =>
+      run(() => {
+        if (!isRecordArgument(args) || Object.hasOwn(args, "instance"))
+          throw localExecutionError("invalid_feedback_draft", "Invalid feedback draft input");
+        return draft(args, context.signal);
+      }),
+  };
 }

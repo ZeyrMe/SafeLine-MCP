@@ -386,6 +386,7 @@ export function isTool(value: unknown): value is string {
   if (typeof value !== "string" || value.length > 120) return false;
   if (
     value === "operation_chain" ||
+    value === "feedback" ||
     value === "instances" ||
     value === "search" ||
     value === "execute" ||

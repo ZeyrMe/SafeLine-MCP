@@ -15,20 +15,34 @@ exposes at most `162` operations (`83 readonly` + `79 full`), because the 20 his
 are absent from its document. Operations present in neither list are denied by default, and no
 version number is inspected at runtime.
 
-Full permission permits only the audited full tier. `--approval=required` adds a separate host gate
-after validation; accepting a Form never promotes denied, unknown or readonly-instance operations.
-See [operation approval](architecture.md#operation-approval-8).
+The default `readonly` permission exposes the audited `readonly` tier. The `full` permission
+includes both `readonly` and `full` operations. Set `--permission full` for a single instance or
+`"permission":"full"` inside the selected `--instance` JSON object. With `--approval=required`,
+each authorized `full` operation also needs [Form approval](architecture.md#operation-approval-8)
+after validation. Approval cannot extend the instance's permissions.
+
+## Reviewing an operation
+
+1. Match the method and normalized path against the source Swagger document. Inspect the request
+   and response schemas, including authentication and password fields, and confirm side effects.
+   Leave unverified operations denied. Keep proprietary documents out of Git and packages.
+2. Record the tier, category, rationale and any response fields in the [whitelist](../src/security/whitelist.ts)
+   and the applicable table below. `Redact Fields` lists additional response fields for allowed
+   operations and documents sensitive fields on denied entries. A dash leaves shared redaction in effect.
+3. Check that each method and path appears once, the two tables sum to the tier totals and the
+   [whitelist tests](../tests/security/whitelist.test.ts) cover the change. Verify the selected
+   instance's exposure and any field masking with synthetic fixtures.
 
 ## Summary
 
 | Tier       |  v9.4.7 | Historical | Audited | Policy                                                                                                                                 |
 | ---------- | ------: | ---------: | ------: | -------------------------------------------------------------------------------------------------------------------------------------- |
 | `readonly` |      83 |         10 |      93 | Safe read-only operations with no business side effects and no secrets/credentials/license/auth data                                   |
-| `full`     |      79 |          4 |      83 | WAF/site/policy/rule/IP-group/rate-limit/waiting-room/anti-tamper/challenge mutations allowed only with `--permission full`            |
+| `full`     |      79 |          4 |      83 | Operations with side effects, available only to instances explicitly configured with `full` permission                                 |
 | `denied`   |      74 |          6 |      80 | Blocked in all modes (auth/tokens/secrets/users/TOTP/licenses/certs with private keys/SSRF/binary downloads/undocumented side effects) |
 | **Total**  | **236** |     **20** | **256** | Unknown operations not listed here are **denied by default**                                                                           |
 
-> **High-impact `full`-mode endpoints**: Operations such as `PUT /api/open/site/{id}/nginx_config` (Tengine custom location directives), `POST /api/open/site/{id}/static` (static file/zip upload), and `PUT /api/open/site/defense` (`PutWebsiteDefenseReq`: references `auth_source_ids` and TFA settings, no user credentials) are blocked in default `readonly` mode and only enabled when an operator explicitly opts into `--permission full`.
+> **High-impact operations** include `PUT /api/open/site/{id}/nginx_config` (Tengine custom location directives), `POST /api/open/site/{id}/static` (static file/zip upload) and `PUT /api/open/site/defense` (`PutWebsiteDefenseReq` references `auth_source_ids` and TFA settings). Each requires `full` permission on the target instance.
 
 ## Complete Classification Table
 

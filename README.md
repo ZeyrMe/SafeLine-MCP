@@ -18,10 +18,12 @@ Both tool modes use the official MCP SDK STDIO serving entry to automatically se
 `2026-07-28` clients using discovery and per-request envelopes. Existing command and CLI
 configuration stays the same. Protocol tests cover raw clients and the SDK client; they do not
 establish compatibility with every assistant application. OpenTelemetry is disabled, and SDK
-diagnostics use controlled stderr output. No telemetry exporter is enabled. Local diagnostics
-are off by default except for a bounded in-memory event buffer (see
-[Local Diagnostics](#local-diagnostics-9--12)); nothing is written to disk unless `--log=file`
-is passed explicitly.
+diagnostics use controlled stderr output. [Local diagnostics](#local-diagnostics) default to a
+bounded memory buffer. Only `--log=file` writes diagnostic files.
+
+This README describes the source in this checkout. For `npx` installations, check the installed
+version against the [changelog](CHANGELOG.md). Features under [Unreleased](CHANGELOG.md#unreleased)
+require a build containing those changes.
 
 ## Why Code Mode?
 
@@ -38,7 +40,7 @@ MCP Client (STDIO JSON-RPC)
 ## Key Capabilities
 
 - **Code Mode by Default**: `instances`, `search`, and `execute` over STDIO (`stdout` strictly JSON-RPC).
-- **Optional Conventional Tools**: `--codemode=false` registers one native JSON Schema tool per authorized operation, deduplicated across instances, while keeping `instances` and the fixed `artifacts_read` reader available.
+- **Optional conventional tools**. `--codemode=false` registers one native JSON Schema tool per authorized operation across instances, along with `instances`, `artifacts_read`, `operation_chain` and `feedback`.
 - **Read-Only by Default**: Every instance defaults to `readonly`; mutating operations require explicit `--permission full`.
 - **256-Operation Audited Whitelist**: `93 readonly`, `83 full`, `80 denied` ([docs/api-audit.md](docs/api-audit.md)). Auth, tokens, users, TOTP, licenses, private-key certificates, SSRF, and raw binary downloads are blocked in all modes.
 - **Cross-Version Compatibility**: `256` is the cumulative audit total across SafeLine versions (`236` from `v9.4.7` plus `20` historical operations). An instance only exposes the intersection of its own live Swagger document and the whitelist, so a `v9.4.7` instance still exposes at most `162` operations. No version detection, path aliases, or method translation is involved.
@@ -63,7 +65,7 @@ claude mcp add safeline \
   -- npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443
 ```
 
-### Codex / Cursor / Claude Desktop (`mcpServers` JSON)
+### Clients using `mcpServers` JSON
 
 ```json
 {
@@ -195,7 +197,7 @@ Once connected, you can ask your assistant:
 - _"Check which SafeLine instances are ready and inspect their permission level."_ → calls `instances()`
 - _"List all protected sites with request/deny counts, without returning icon blobs."_ → calls `search()` then projects fields in `execute()`
 - _"Find the 20 latest attack events and group them by rule or source IP."_ → paginates `/api/open/events` in `execute()`
-- _"Try creating a site on the readonly instance."_ → blocked locally by `RequestGuard` (`PERMISSION_DENIED`) before any network I/O
+- _"Try creating a site on the readonly instance."_ → the local guard rejects the operation with `error.kind` set to `permission_denied` before dispatch.
 
 For example, SafeLine's `GET /api/open/site` returns a double-enveloped payload `{ data: { data: [...], total }, err, msg }` where each site may carry a large `icon` data URL. Inside `execute()`, the model retrieves only what matters:
 
@@ -221,13 +223,17 @@ return {
 
 | Tool        | Inputs                           | Behavior                                                                                                                                                                           |
 | ----------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `instances` | _(none)_                         | Returns `[{ name, status, permission, docsStatus, availableOperations, error? }]`. Never exposes tokens or internal host addresses.                                                |
+| `instances` | _(none)_                         | Both modes return `{ instances: [{ name, status, permission, docsStatus, availableOperations, error? }] }` in `structuredContent`.                                                 |
 | `search`    | `{ instance?, code, truncate? }` | Runs async JS in a networkless QuickJS WASM worker with `safeline.catalog()`, `safeline.operation()`, and `safeline.schema()` to discover endpoints and inspect permitted schemas. |
-| `execute`   | `{ instance?, code, truncate? }` | Runs async JS in QuickJS WASM with `await safeline.request({ method, path, query?, body?, headers?, requestApproval? })` validated against the whitelist and `Ajv2020`.            |
+| `execute`   | `{ instance?, code, truncate? }` | Runs async JS with `await safeline.request({ method, path, query?, body?, headers?, requestApproval? })` subject to instance permissions and schema validation.                    |
+
+With multiple instances, pass `instance` on `search` and `execute`. Inside `execute` you can also
+[read stored output](#bounded-output-resources), [inspect a chain](#operation-chain-inspection-15)
+or [draft an issue](#draft-a-github-issue-locally-17). These helpers make no SafeLine API requests.
 
 Within `execute`, `await runtime.sleep(ms)` provides a cancellable host-controlled wait for bounded sampling, and `await runtime.budget()` returns a read-only snapshot of remaining execution time, API requests, response bytes, waits, request slots, and host calls. Sleeps accept integer `0`–`30000` ms, with at most `100` waits and `15000` ms of wait budget per execution. The existing `50` API requests, `60s` timeout, and `16 MiB` cumulative response limits remain unchanged. Up to four requests hold HTTP slots; additional admitted requests use a bounded per-execution FIFO queue. Host calls are capped at `256` total and `64` pending. No Node timers, background work, cross-call scheduling, automatic pacing, or write replay are exposed.
 
-Conventional mode replaces `search` and `execute` with `artifacts_read`, the local `operation_chain` inspector, and one tool per distinct operation discovered and authorized on at least one instance. `instances` remains available. Operation arguments are `{ instance?, path?, query?, headers?, body?, truncate?, requestApproval? }`; `path`, `query`, and `headers` are nested objects keyed by declared parameter names.
+Conventional mode provides `instances`, `artifacts_read`, `operation_chain`, `feedback` and one tool per successfully discovered, authorized operation across instances. Operation arguments are `{ instance?, path?, query?, headers?, body?, requestApproval?, truncate? }`. The `path`, `query` and `headers` objects use declared parameter names as keys.
 
 ---
 
@@ -255,8 +261,8 @@ Shared schemas can accept arguments that only some instances support, so a call 
 ### Request & Result Semantics
 
 - Code Mode preserves `safeline.request()` success as `{ data: <upstream body> }`; conventional tools preserve it as `value`. Empty arrays, `null`, zero, `false`, `201`, `204`, and `206` remain successful results rather than inferred business failures.
-- `requestCount` counts calls to the host request API in a Code Mode script (one per conventional API operation). `httpAttempts` counts actual HTTP attempts observed by transport. Resource reads increment neither count. A local validation or permission rejection has no dispatch and makes no HTTP request. Automatic retry is limited to the existing read-only GET transport policy; a failed operation never changes instance or permission.
-- Failures expose bounded `source`, `stage`, `dispatch` (`not-dispatched`, `dispatched`, or `unknown`), `outcome`, and `retry` facts, plus HTTP status and selected upstream diagnostics when observed. `outcome: "unknown"` does not prove a write failed or was rolled back. If `retry.replay` is `"unsafe"` or `"unknown"`, verify the upstream state before considering another write. Retry guidance never performs another request by itself.
+- `requestCount` counts admitted `safeline.request()` calls in Code Mode. A successful conventional API operation reports `1`. Local tools such as `feedback` omit the field. `httpAttempts` counts actual HTTP attempts, including retries. Local validation and permission rejections dispatch no business request. Only eligible GET requests can retry automatically, on the same instance with the same permissions.
+- Failures expose bounded `source`, `stage`, `dispatch` (`not-dispatched`, `dispatched`, or `unknown`), `outcome`, and `retry` facts, plus HTTP status and selected upstream diagnostics when observed. `outcome: "unknown"` does not prove a write failed or was rolled back; `retry.replay: "unsafe"` means do not blindly repeat it. Retry guidance never performs another request by itself.
 - A caught Code Mode request error exposes sanitized `error.detail`. Uncaught host errors retain the same facts at the MCP boundary; errors deliberately created or modified by a script remain untrusted script errors. Raw error bodies, HTML, stack traces, caller URLs, credentials, and unlisted response headers are not forwarded.
 - Every Code Mode execution includes a frozen `executionSummary`: `requested = succeeded + failed + unknown + unsettled`, and `notDispatched = requested - dispatched - unknownDispatch`. Wait counts/accounting and an optional `termination` describe budget, timeout, cancellation, and host failures. These facts do not infer unexecuted future loop iterations, confirmed business side effects, or safe replay. `runtime.budget()` is an observation, not a reservation or a guarantee of upstream success. For a `429`, inspect its `retry.afterSeconds` and explicitly choose a bounded wait or stop; no request is automatically resubmitted.
 - Supported query serialization: OpenAPI form with repeated or CSV values, space/pipe/tab delimiters, deepObject, and JSON parameter content; Swagger 2.0 `multi`, `csv`, `ssv`, `tsv`, and `pipes`. Path parameters support scalar/array `simple`, `label`, and `matrix`; declared `simple` headers support scalar/array/object forms, and headers with JSON `content` are sent as JSON. `allowReserved` passes ordinary reserved query characters; values containing `&`, `=`, `?`, or `#` remain encoded so they cannot create query or fragment structure.
@@ -387,7 +393,10 @@ real Codex/PI/Zed resource UI and model-driven retrieval have not been verified.
 
 ## Configuration & CLI Options
 
-### Single-Instance Flags
+### CLI flags
+
+`--codemode`, `--approval`, `--log`, `--log-level` and `--log-dir` apply to the whole process,
+including when using `--instance`. The other flags in this table configure a single instance.
 
 | Flag                       | Default          | Description                                                                                                                                                             |
 | -------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -401,14 +410,17 @@ real Codex/PI/Zed resource UI and model-driven retrieval have not been verified.
 | `--ssh-key <path>`         | -                | Explicit SSH private key path (supports `~`). If omitted, tries reachable `SSH_AUTH_SOCK`, then falls back across `~/.ssh/id_{ed25519,ecdsa,rsa}`.                      |
 | `--ssh-fingerprint <fp>`   | -                | OpenSSH `SHA256:...` host key fingerprint. When omitted, verifies against system `known_hosts` and rejects unknown hosts.                                               |
 | `--insecure`               | `false`          | Skip TLS verification **only for this instance's HTTPS requests** (logs a `stderr` warning; does not affect SSH host verification).                                     |
-| `--swagger-url <url>`      | Auto-discover    | Same-origin Swagger/OpenAPI JSON path or URL override.                                                                                                                  |
+| `--swagger-url <url>`      | Auto-discover    | Use only this same-origin Swagger/OpenAPI JSON path or URL. Failure leaves discovery unavailable for that instance.                                                     |
 | `--log <mode>`             | `memory`         | Local diagnostics: `memory` (default), `file` (memory + local JSONL), or `off`. Does not change security redaction.                                                     |
-| `--log-level <level>`      | `info`           | Diagnostic verbosity: `debug`, `info`, `warn`, or `error`. Affects optional host diagnostics only; core lifecycle facts are always retained.                            |
+| `--log-level <level>`      | `info`           | `debug`, `info`, `warn` or `error`. Filters only `host.diagnostic` events when logging is enabled.                                                                      |
 | `--log-dir <path>`         | Platform default | Log directory for `--log=file`. Requires `--log=file`; unsafe locations are rejected without a cwd or temp-dir fallback.                                                |
 
 ### Multi-Instance Mode (`--instance`)
 
-Pass `--instance <json>` repeatedly (mutually exclusive with single-instance flags). Supports keys: `name`, `url`, `tokenEnv`, `permission`, `ssh`, `sshKey`, `sshFingerprint`, `insecure`, `swaggerUrl`. Unknown properties, duplicate names, and missing env tokens fail fast at startup.
+Pass one `--instance <json>` per target. Each object requires `name` and `url`. Optional fields are
+`tokenEnv`, `permission`, `ssh`, `sshKey`, `sshFingerprint`, `insecure` and `swaggerUrl`. Set
+`"permission":"full"` only on the intended target. Mixing these objects with single-instance
+flags, unknown keys, duplicate names or missing tokens causes startup to fail.
 
 ### Operation Chain Inspection (#15)
 
@@ -417,7 +429,12 @@ attempts and missing evidence. Code Mode keeps its three MCP tools; inside `exec
 
 ```javascript
 return await chain.list({ limit: 5 });
-// Then, in another execute call:
+```
+
+Choose a `callId` from `structuredContent.value.items` if the list has entries. In a new `execute`
+call on the same connection, replace the placeholder with that ID.
+
+```javascript
 return await chain.read({ callId: "<callId from list>", limit: 5 });
 ```
 
@@ -431,8 +448,8 @@ they grant no access to other connections, earlier runs, removed instances or re
 
 Lists default to 5 calls in the last 24 hours (maximum 20 calls and a 7-day window). Details default
 to 5 operations (maximum 10), prioritize failure/unknown evidence, and bound attempts, approvals
-and evidence references per operation; `omitted` reports those limits. Supply the same query and
-`nextCursor` to continue. Cursors expire after 60 seconds, pin observed membership and cutoff,
+and evidence references per operation. `omitted` reports those limits. To continue, repeat the same
+query with the returned `nextCursor` in the `cursor` field. Cursors expire after 60 seconds, pin observed membership and cutoff,
 and become unavailable if retained evidence or authority changes. `hasMore`, `display` and
 `continuation` describe pagination separately from missing evidence. Results are capped at
 48 KiB. Each execution allows 8 chain queries, 2 pending and 256 KiB cumulative query responses,
@@ -456,22 +473,53 @@ view without disk supplementation. It never scans arbitrary logs or grants cross
 Inspection sends no business HTTP, requests no approval, and never retries, resumes or rolls back
 work. Bodies and before/after configurations are not captured; no diff or extra GET is performed.
 
-### Local Diagnostics (#9 / #12)
+### Draft a GitHub issue locally (#17)
 
-SafeLine MCP keeps a bounded, minimized set of runtime events for local troubleshooting. It is
-best-effort diagnostics, not an audit ledger, and it never changes tool results, permissions,
-request validation, or redaction.
+Ask the assistant to prepare a bug report, compatibility report or feature request. In Code Mode,
+run this in a separate `execute` call with the target `instance` on the outer tool call.
+
+```javascript
+return await feedback.draft({ kind: "bug", diagnostics: { area: "discovery" } });
+```
+
+In conventional mode, call `feedback` with `{"kind":"enhancement"}` or
+`{"kind":"compatibility","instance":"test","diagnostics":{"area":"validation"}}`.
+Only conventional `feedback` accepts `instance` in its input. Select one target to include
+evidence. Omit `diagnostics` to skip reading evidence. Even `diagnostics: {}` opts in.
+
+The optional selector accepts `area` (`startup`, `discovery`, `transport`, `validation`,
+`permissions` or `execution`), a `callId` from this connection, and inclusive `since` / `until`
+timestamps such as `2026-01-01T00:00:00.000Z`. Narrow the selection to the problem at hand.
+Both examples return `draft.title`, `draft.body`, `guidance`, `diagnostics.status` and a
+[plain issue link](https://github.com/ZeyrMe/SafeLine-MCP/issues/new) under `structuredContent.value`.
+`not_requested` means the reader was skipped. `available` and `partial` describe the observed
+evidence. `unavailable` still returns a template, including when logging is off. The server never
+uploads the draft or needs GitHub credentials. Each draft is limited to 4 KiB. One `execute` allows
+four draft calls with two pending at once. Using the helper disables resource storage for that execution.
+
+**Review before sharing.** Fill in the placeholders with confirmed facts. Share only the reviewed
+title and Markdown body. The surrounding tool result may include an instance name or script output.
+Remove identifying details, private infrastructure, payloads and credentials, including encoded data.
+Even a short version or failure summary can disclose context. For sensitive security reports follow
+[SECURITY.md](SECURITY.md). You decide whether to open the link and submit the issue yourself.
+
+### Local Diagnostics
+
+SafeLine MCP retains limited runtime evidence for troubleshooting. Use [chain inspection](#operation-chain-inspection-15)
+for observed operations. A [feedback draft](#draft-a-github-issue-locally-17) can include a short
+summary on request. The full diagnostic report stays internal. Missing events leave outcomes uncertain.
 
 - **Default (`--log=memory`)**: the last `2,048` events (up to `2 MiB`) stay in process memory.
   Nothing is written to disk, no directory is created, and no network endpoint exists.
 - **`--log=file`**: the same events are also appended as JSONL to
-  `~/.local/state/safeline-mcp` (Linux), `~/Library/Logs/SafeLine-MCP` (macOS), or
+  `$XDG_STATE_HOME/safeline-mcp` on Linux when the variable is an absolute path (otherwise
+  `~/.local/state/safeline-mcp`), `~/Library/Logs/SafeLine-MCP` (macOS), or
   `%LOCALAPPDATA%/SafeLine-MCP/Logs` (Windows), or to `--log-dir`. Files are private to the
   user (`0600`, directory `0700` on POSIX), rotated at `4 MiB` with up to `2` segments per
   process, pruned after `7` days, and capped by a best-effort `64 MiB` directory target (the
   per-process cap is hard; concurrent processes can transiently exceed the directory target).
-  If the directory is missing, unsafe, or unwritable, the server continues with memory-only
-  diagnostics and one bounded `stderr` warning.
+  The server tries to create missing directories. If creation, validation or writing fails,
+  it continues with memory-only diagnostics and a bounded `stderr` warning.
 - **`--log=off`**: no optional event retention. Security redaction, permission checks, and
   critical `stderr` diagnostics are unaffected.
 
@@ -494,6 +542,7 @@ flush succeeded is printed to `stderr`, because the event is written before that
 On stdin EOF or a shutdown signal, discovery and in-flight tool calls are cancelled and awaited
 before `process.end` and the final flush. Returned sandbox errors are not counted as dropped
 output; call events retain host-observed termination classifications, not script-supplied values.
+The CLI also warns on `stderr` if the final drain fails or times out.
 
 Redaction is applied before model-visible data crosses a trust boundary (QuickJS host bridge,
 tool results, protocol errors) and again defensively at each output boundary. It masks known
@@ -530,13 +579,7 @@ starts at Node.js 24.0.0; Node declarations stay on 24.x. See the
 | [CONTRIBUTING.md](CONTRIBUTING.md)                                 | Setup, conventions, and coverage requirements                                      |
 | [CHANGELOG.md](CHANGELOG.md)                                       | Release history                                                                    |
 
-```bash
-corepack pnpm install --frozen-lockfile
-corepack pnpm run check        # Biome format/lint + tsc + knip + Vitest coverage
-corepack pnpm run test:e2e     # Spawned STDIO & HTTP/HTTPS/SSH2 E2E suite
-corepack pnpm run build        # Compile dist/
-corepack pnpm run verify:pack  # Install the exact tarball; verify both tool modes and QuickJS over STDIO
-```
+Follow the [development setup](CONTRIBUTING.md#development-setup) and [pre-PR checks](CONTRIBUTING.md#quality--security-gates) to verify a checkout.
 
 ## License
 

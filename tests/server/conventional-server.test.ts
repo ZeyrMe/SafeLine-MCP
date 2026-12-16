@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { buildConventionalTools } from "../../src/conventional/tools.js";
 import { ApiExecutionError } from "../../src/execution/results.js";
 import { InstanceManager } from "../../src/instances/manager.js";
+import { type ObservabilitySetup, setupObservability } from "../../src/observability/setup.js";
 import { createSafeLineMcpServer } from "../../src/server/mcp-server.js";
 import type {
   InstanceConfig,
@@ -16,6 +17,7 @@ import type {
 type RequestInput = Parameters<SafeLineClient["request"]>[0];
 
 interface MockControl {
+  readonly observability?: ObservabilitySetup;
   readonly request?: (
     config: InstanceConfig,
     request: RequestInput,
@@ -139,6 +141,7 @@ async function connectConventional(
 ) {
   const { approval, ...serverOptions } = options;
   const manager = new InstanceManager(configs, {
+    ...(control.observability === undefined ? {} : { recorder: control.observability.recorder }),
     ...(approval === undefined ? {} : { approval }),
     clientFactory: (config) => ({
       async fetchText(path) {
@@ -181,6 +184,7 @@ async function connectConventional(
   const server = createSafeLineMcpServer(manager, {
     version: "1.0.0",
     codemode: false,
+    ...(control.observability === undefined ? {} : { eventReader: control.observability.reader }),
     ...serverOptions,
   });
   const client = new Client({ name: "conventional-test-client", version: "1.0.0" });
@@ -246,6 +250,83 @@ function errorMessage(result: unknown): string {
 }
 
 describe("conventional MCP server", () => {
+  it("drafts local feedback without selecting a default instance or starting an operation", async () => {
+    const observability = await setupObservability({ mode: "memory", level: "info" });
+    let discoveries = 0;
+    let requests = 0;
+    const ctx = await connectConventional(
+      [makeInstance({ name: "a" }), makeInstance({ name: "b" })],
+      {
+        observability,
+        async fetchText(config) {
+          discoveries++;
+          return { status: 200, contentType: "application/json", text: swaggerFor(config.name) };
+        },
+        async request() {
+          requests++;
+          return successResponse();
+        },
+      },
+    );
+    try {
+      const { tools } = await ctx.client.listTools();
+      expect(tools.slice(0, 4).map((tool) => tool.name)).toEqual([
+        "instances",
+        "artifacts_read",
+        "operation_chain",
+        "feedback",
+      ]);
+      expect(tools[3]).toMatchObject({
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        inputSchema: { required: ["kind"], additionalProperties: false },
+      });
+      const draft = await ctx.client.callTool({
+        name: "feedback",
+        arguments: { kind: "enhancement" },
+      });
+      expect(draft.isError).not.toBe(true);
+      expect(JSON.parse(textOf(draft))).toEqual(draft.structuredContent);
+      expect(draft.structuredContent).toMatchObject({
+        instance: "local",
+        mode: "tool",
+        ok: true,
+        value: {
+          kind: "enhancement",
+          draft: { title: expect.stringMatching(/\S/), body: expect.stringMatching(/\S/) },
+          guidance: expect.stringMatching(/\S/),
+          issueUrl: "https://github.com/ZeyrMe/SafeLine-MCP/issues/new",
+          diagnostics: { status: "not_requested" },
+        },
+      });
+      const rejected = await ctx.client.callTool({
+        name: "feedback",
+        arguments: { kind: "bug", requestApproval: true, body: "private-feedback-text" },
+      });
+      expect(rejected.isError).toBe(true);
+      expect(JSON.stringify(rejected)).not.toContain("private-feedback-text");
+      const events = observability.memory.snapshot().filter((event) => event.callId !== undefined);
+      expect(events).toMatchObject([
+        { eventName: "call.start", tool: "feedback" },
+        { eventName: "output.end" },
+        { eventName: "call.end", tool: "feedback", outcome: "success" },
+        { eventName: "call.start", tool: "feedback" },
+        { eventName: "output.end" },
+        { eventName: "call.end", tool: "feedback", outcome: "failure" },
+      ]);
+      expect(JSON.stringify(events)).not.toContain("private-feedback-text");
+      expect(discoveries).toBe(2);
+      expect(requests).toBe(0);
+    } finally {
+      await ctx.cleanup();
+      await observability.close();
+    }
+  });
+
   it("enforces the tool argument byte limit before reading a resource", async () => {
     const ctx = await connectConventional([makeInstance()]);
     try {
@@ -306,7 +387,8 @@ describe("conventional MCP server", () => {
     try {
       const list = await ctx.client.listTools();
       expect(list.tools.map((tool) => tool.name)).toContain("instances");
-      expect(list.tools).toHaveLength(6);
+      expect(list.tools).toHaveLength(7);
+      expect(list.tools.map((tool) => tool.name)).toContain("feedback");
       expect(list.tools.map((tool) => tool.name)).toContain("artifacts_read");
       expect(list.tools.some((tool) => tool.description?.includes("POST /api/open/site"))).toBe(
         false,
@@ -485,7 +567,8 @@ describe("conventional MCP server", () => {
     ]);
     try {
       const list = await ctx.client.listTools();
-      expect(list.tools).toHaveLength(7);
+      expect(list.tools).toHaveLength(8);
+      expect(list.tools.map((tool) => tool.name)).toContain("feedback");
       expect(list.tools.map((tool) => tool.name)).toContain("artifacts_read");
       const postName = await ctx.operationName("POST /api/open/site");
       const postTool = list.tools.find((tool) => tool.name === postName);
@@ -747,6 +830,9 @@ describe("conventional MCP server", () => {
       });
       expect(third.isError).toBe(true);
       expect(errorMessage(third)).toContain("queue full");
+      const feedback = await ctx.client.callTool({ name: "feedback", arguments: { kind: "bug" } });
+      expect(feedback.isError).toBe(true);
+      expect(errorMessage(feedback)).toContain("queue full");
 
       pending[0]?.resolve(successResponse());
       await expect.poll(() => pending.length).toBe(2);
@@ -827,7 +913,8 @@ describe("conventional MCP server", () => {
     );
     try {
       const list = await ctx.client.listTools();
-      expect(list.tools).toHaveLength(6);
+      expect(list.tools).toHaveLength(7);
+      expect(list.tools.map((tool) => tool.name)).toContain("feedback");
       expect(list.tools.map((tool) => tool.name)).toContain("artifacts_read");
       for (const tool of list.tools.slice(1)) {
         expect(tool.description).not.toContain("broken");

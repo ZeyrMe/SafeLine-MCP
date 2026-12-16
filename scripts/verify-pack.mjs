@@ -198,10 +198,11 @@ async function verifyMcpStdioHandshake(binPath, mockUrl, conventional = false, m
     const operation = tools.find((tool) => tool.description?.includes("GET /api/open/events"));
     if (
       conventional
-        ? tools.length !== 4 ||
+        ? tools.length !== 5 ||
           !toolNames.includes("instances") ||
           !toolNames.includes("artifacts_read") ||
           !toolNames.includes("operation_chain") ||
+          !toolNames.includes("feedback") ||
           !operation
         : JSON.stringify(toolNames) !== JSON.stringify(["execute", "instances", "search"])
     ) {
@@ -272,6 +273,21 @@ async function verifyMcpStdioHandshake(binPath, mockUrl, conventional = false, m
       detail.value?.items?.[0]?.serviceOutcome !== "success"
     )
       throw new Error("Packed chain detail changed observed facts");
+    const feedback = await call(
+      7,
+      conventional ? "feedback" : "execute",
+      conventional
+        ? { kind: "enhancement" }
+        : { code: "return await feedback.draft({kind:'enhancement'});" },
+    );
+    if (
+      feedback.value?.kind !== "enhancement" ||
+      feedback.value?.diagnostics?.status !== "not_requested" ||
+      !feedback.value?.draft?.title ||
+      !feedback.value?.draft?.body ||
+      feedback.value?.issueUrl !== "https://github.com/ZeyrMe/SafeLine-MCP/issues/new"
+    )
+      throw new Error("Packed feedback draft changed its local output contract");
   } finally {
     child.stdin.end();
     await new Promise((resolve, reject) => {

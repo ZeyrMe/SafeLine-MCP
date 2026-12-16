@@ -11,6 +11,7 @@ import {
   type WorkerPool,
 } from "../codemode/sandbox.js";
 import { executionFailurePayload } from "../execution/results.js";
+import { FEEDBACK_DESCRIPTION, FeedbackDrafts } from "../feedback/draft.js";
 import type { InstanceManager } from "../instances/manager.js";
 import {
   type CallScope,
@@ -70,6 +71,8 @@ function buildServerInstructions(manager: InstanceManager): string {
     "5. Empty arrays/null are successful data; `truncated: true` means local output was cut. Failures include source/stage/dispatch/outcome and retry guidance. `executionSummary` retains observed sibling success, local non-dispatch, unknown results, and unsettled requests; use text() before risky work if partial results matter. Never replay a write when outcome is unknown. A caught request Error exposes sanitized `error.detail`; inspect `safeline.operation()` before correcting parameters.",
     CHAIN_QUERY_DESCRIPTION,
     "Use `await chain.list({ limit: 5 })` then `await chain.read({ callId })` inside execute for local operation evidence. Queries do not repeat API requests.",
+    "Use `return await feedback.draft({ kind: 'bug' })` inside execute to prepare a local issue draft. Select the instance on execute only.",
+    FEEDBACK_DESCRIPTION,
     "Readonly instances allow only audited non-mutating operations; auth/token/user/TOTP/license/private-key endpoints are denied in all modes.",
     `Approval policy: ${manager.approvalMode}. Form capability is checked for each request. required blocks every full-tier operation without confirmation. auto preserves existing permissions without explicit intent, and can continue with approvalUnavailable only when Form is known unavailable before asking. off ignores approval intent with approvalIgnored.`,
     "For an operation that warrants confirmation, set requestApproval: true inside safeline.request. This asks the user; it is never approval itself. On refusal or approval error, stop and explain the reason; never remove the field, change parameters, or quietly retry. Auto is discretionary; use required for mandatory approval.",
@@ -207,6 +210,7 @@ export function createSafeLineMcpServer(
     options.processStartEventId,
   );
   const chains = new ChainInspector(manager, session, options.eventReader);
+  const drafts = new FeedbackDrafts(manager, session, options.eventReader);
   const resourceSession = createResourceSession(manager);
   const previousClose = server.server.onclose;
   server.server.onclose = () => {
@@ -214,6 +218,7 @@ export function createSafeLineMcpServer(
       previousClose?.call(server.server);
     } finally {
       chains.close();
+      drafts.close();
       approvals.close();
     }
   };
@@ -461,6 +466,8 @@ export function createSafeLineMcpServer(
                   instanceName: resolvedInstance,
                   chainQuery: (input, readSignal) =>
                     chains.query(input, readSignal, resolvedInstance),
+                  feedbackDraft: (input, readSignal) =>
+                    drafts.draft(input, readSignal, resolvedInstance),
                   code: args.code,
                   executeRequest: (request, requestSignal, onResponseBytes, onHttpAttempt) =>
                     manager.executeRequest(
