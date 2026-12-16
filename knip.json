@@ -1,5 +1,5 @@
 {
-  "$schema": "https://unpkg.com/knip@6.49.0/schema.json",
+  "$schema": "./node_modules/knip/schema.json",
   "entry": ["src/cli/index.ts", "src/observability/index.ts", "scripts/*.mjs"],
   "project": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.mjs"],
   "ignoreDependencies": []

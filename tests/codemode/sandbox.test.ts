@@ -1082,6 +1082,29 @@ describe("worker pool", () => {
 });
 
 describe("sandbox isolation", () => {
+  it.each([
+    ["search", "catalog"],
+    ["execute", "request"],
+  ])("allows local tools and console bindings in %s", async (mode, member) => {
+    const options = {
+      instanceName: "prod",
+      code: `
+        const tools = Object.keys(safeline);
+        const console = globalThis.console;
+        console.log("guest");
+        return tools;
+      `,
+    };
+    const result =
+      mode === "search"
+        ? await runSearchSandbox(options)
+        : await runExecuteSandbox({ ...options, executeRequest: async () => ({ data: null }) });
+
+    expect(result.isError).toBe(false);
+    expect(contentOf(result)["value"]).toContain(member);
+    expect(contentOf(result)["logs"]).toEqual(["guest"]);
+  });
+
   it("hides Node and web globals", async () => {
     const probes = await runSearchSandbox({
       instanceName: "prod",
