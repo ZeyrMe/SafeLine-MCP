@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import http from "node:http";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import http from "node:http";
 import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -15,6 +15,14 @@ import {
 
 const execFileAsync = promisify(execFile);
 const CLI_ENTRY = path.resolve(process.cwd(), "dist/cli/index.js");
+const MODERN_ENVELOPE = {
+  _meta: {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+    "io.modelcontextprotocol/clientInfo": { name: "diagnostic-session", version: "1" },
+  },
+};
+const UNKNOWN_TOOL = "safeline_private_canary_0123456789abcdef";
 
 const SWAGGER = {
   swagger: "2.0",
@@ -53,8 +61,121 @@ function startMockSafeLine(): Promise<number> {
   });
 }
 
+async function readEvents(logDir: string): Promise<Record<string, unknown>[]> {
+  const events: Record<string, unknown>[] = [];
+  for (const file of await readdir(logDir)) {
+    if (!file.endsWith(".jsonl")) continue;
+    const content = await readFile(path.join(logDir, file), "utf8");
+    expect(content).not.toContain(UNKNOWN_TOOL);
+    events.push(
+      ...content
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>),
+    );
+  }
+  return events;
+}
+
 describe("local diagnostics JSONL", () => {
   for (const conventional of [false, true]) {
+    const mode = conventional ? "conventional" : "Code Mode";
+    for (const opening of ["probe", "legacy", "modern"] as const) {
+      for (const call of opening === "probe" ? [false] : [false, true]) {
+        it(`records only negotiated sessions (${mode}, ${opening}, call=${call})`, async () => {
+          const logRoot = await mkdtemp(path.join(homedir(), ".safeline-session-"));
+          const logDir = path.join(logRoot, "logs");
+          let upstream: SyntheticSafeLineServer | undefined;
+          let child: RawStdioServer | undefined;
+          try {
+            upstream = await SyntheticSafeLineServer.start();
+            child = await RawStdioServer.start({
+              label: "diagnostic-session",
+              args: [
+                CLI_ENTRY,
+                "--url",
+                upstream.url,
+                "--log=file",
+                "--log-dir",
+                logDir,
+                ...(conventional ? ["--codemode=false"] : []),
+              ],
+            });
+            for (let probe = 0; probe < 2; probe += 1) {
+              const discovery = await child.request("server/discover", MODERN_ENVELOPE);
+              expect(discovery.result).toMatchObject({ resultType: "complete" });
+            }
+            if (opening === "legacy") {
+              const initialized = await child.request("initialize", {
+                protocolVersion: "2025-11-25",
+                capabilities: {},
+                clientInfo: { name: "diagnostic-session", version: "1" },
+              });
+              expect(initialized.result).toMatchObject({ protocolVersion: "2025-11-25" });
+              await child.notify("notifications/initialized");
+            } else if (opening === "modern" && !call) {
+              const listed = await child.request("tools/list", MODERN_ENVELOPE);
+              expect(listed.result).toMatchObject({ resultType: "complete" });
+            }
+            if (call) {
+              const response = await child.request("tools/call", {
+                ...(opening === "modern" ? MODERN_ENVELOPE : {}),
+                name: conventional ? UNKNOWN_TOOL : "instances",
+                arguments: {},
+              });
+              expect(response.error).toBeUndefined();
+              if (conventional) expect(response.result).toMatchObject({ isError: true });
+            }
+            child.closeStdin();
+            expect(await child.waitForExit()).toEqual({ code: 0, signal: null });
+            child.assertProtocolClean();
+            const events = await readEvents(logDir);
+            expect(events.at(-1)?.["eventName"]).toBe("process.end");
+            const sessions = events.filter((event) => event["eventName"] === "session.negotiated");
+            expect(sessions).toHaveLength(opening === "probe" ? 0 : 1);
+            if (opening !== "probe") {
+              const started = events.find((event) => event["eventName"] === "process.start");
+              expect(started?.["eventId"]).toBeTypeOf("string");
+              expect(sessions[0]).toMatchObject({
+                protocolRevision: opening === "legacy" ? "2025-11-25" : "2026-07-28",
+                toolMode: conventional ? "conventional" : "codemode",
+                parentId: started?.["eventId"],
+              });
+            }
+            const starts = events.filter((event) => event["eventName"] === "call.start");
+            const ends = events.filter((event) => event["eventName"] === "call.end");
+            expect(starts).toHaveLength(call ? 1 : 0);
+            expect(ends).toHaveLength(call ? 1 : 0);
+            if (call) {
+              const sessionId = sessions[0]?.["sessionId"];
+              const callId = starts[0]?.["callId"];
+              expect(sessionId).toBeTypeOf("string");
+              expect(callId).toBeTypeOf("string");
+              const tool = conventional ? "unknown" : "instances";
+              expect(starts[0]).toMatchObject({
+                sessionId,
+                tool,
+                parentId: sessions[0]?.["eventId"],
+              });
+              expect(ends[0]).toMatchObject({
+                sessionId,
+                callId,
+                tool,
+                parentId: starts[0]?.["eventId"],
+              });
+            }
+          } finally {
+            try {
+              await child?.stop();
+            } finally {
+              await upstream?.close();
+              await rm(logRoot, { recursive: true, force: true, maxRetries: 3 });
+            }
+          }
+        });
+      }
+    }
+
     for (const duringDiscovery of [false, true]) {
       for (const shutdown of ["eof", "SIGTERM"] as const) {
         it.skipIf(shutdown === "SIGTERM" && process.platform === "win32")(
@@ -108,17 +229,7 @@ describe("local diagnostics JSONL", () => {
               else expect(child.kill(shutdown)).toBe(true);
               expect(await child.waitForExit()).toEqual({ code: 0, signal: null });
               child.assertProtocolClean();
-              const events: Record<string, unknown>[] = [];
-              for (const file of await readdir(logDir)) {
-                if (!file.endsWith(".jsonl")) continue;
-                const content = await readFile(path.join(logDir, file), "utf8");
-                events.push(
-                  ...content
-                    .split("\n")
-                    .filter(Boolean)
-                    .map((line) => JSON.parse(line) as Record<string, unknown>),
-                );
-              }
+              const events = await readEvents(logDir);
               const names = events.map((event) => event["eventName"]);
               expect(names.at(-1)).toBe("process.end");
               expect(names.filter((name) => name === "process.end")).toHaveLength(1);

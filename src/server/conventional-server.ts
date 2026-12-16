@@ -16,12 +16,12 @@ import {
   endCall,
   recordOutput,
   startCall,
-  startSession,
   toEventTermination,
   type CallScope,
   type SessionScope,
 } from "../observability/context.js";
 import { PACKAGE_VERSION } from "../version.js";
+import { observeSession } from "./session-events.js";
 import { ToolCallTracker } from "./tool-call-tracker.js";
 
 const MAX_CONCURRENT_TOOL_CALLS = 4;
@@ -40,7 +40,7 @@ function beginCall(session: SessionScope, toolName: string): ObservedCall {
   const started = startCall(session, toolName);
   return {
     scope: started.scope,
-    tool: started.tool ?? "instances",
+    tool: started.tool,
     startedAtMs: performance.now(),
   };
 }
@@ -149,12 +149,12 @@ export function createConventionalMcpServer(
       instructions: buildConventionalInstructions(manager, tools.length),
     },
   );
-  const session = startSession(manager.recorder, {
-    toolMode: "conventional",
-    ...(options.processStartEventId === undefined
-      ? {}
-      : { processStartEventId: options.processStartEventId }),
-  });
+  const session = observeSession(
+    server,
+    manager.recorder,
+    "conventional",
+    options.processStartEventId,
+  );
 
   server.setRequestHandler("tools/list", async () => ({
     tools: publishedTools,
@@ -177,7 +177,7 @@ export function createConventionalMcpServer(
 
       const definition = toolDefinitions.get(name);
       if (definition === undefined) {
-        const call = beginCall(session, name);
+        const call = beginCall(session, "unknown");
         return failCall(
           call,
           "failure",
@@ -185,7 +185,7 @@ export function createConventionalMcpServer(
         );
       }
 
-      const call = beginCall(session, name);
+      const call = beginCall(session, definition.name);
       let resolvedInstance: string | undefined;
       try {
         const args = parseToolArguments(request.params.arguments);

@@ -1,6 +1,6 @@
 # ADR 0001: Bounded local diagnostics and shared redaction
 
-Date: 2026-12-16. Status: implemented in PR #32, pending merge.
+Date: 2026-12-16. Status: accepted and implemented in PR #32 (merged as `7810ca4`).
 
 This records the implementation decision and a retrospective dependency evaluation for
 [#9](https://github.com/ZeyrMe/SafeLine-MCP/issues/9) and

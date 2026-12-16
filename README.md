@@ -309,6 +309,10 @@ request validation, or redaction.
 - **`--log=off`**: no optional event retention. Security redaction, permission checks, and
   critical `stderr` diagnostics are unaffected.
 
+Discovery probes alone do not count as sessions. A client that probes and then initializes
+with the legacy protocol produces one session event. Conventional calls to unregistered tools
+are logged as `unknown`, not under the name sent by the client.
+
 Events contain only host-controlled metadata: process/session/call/operation/attempt IDs,
 HTTP status, byte counts, durations, bounded error categories, dispatch/resolution facts, and
 truncation flags. Request paths, query strings, headers, bodies, scripts, sandbox console
