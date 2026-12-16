@@ -243,6 +243,23 @@ function errorMessage(result: unknown): string {
 }
 
 describe("conventional MCP server", () => {
+  it("enforces the tool argument byte limit before reading a resource", async () => {
+    const ctx = await connectConventional([makeInstance()]);
+    try {
+      const result = await ctx.client.callTool({
+        name: "artifacts_read",
+        arguments: {
+          uri: `safeline-resource://${"0".repeat(48)}`,
+          offset: "0".repeat(4 * 1024 * 1024),
+        },
+      });
+      expect(result.isError).toBe(true);
+      expect(errorMessage(result)).toContain("maximum is 4194304 bytes");
+    } finally {
+      await ctx.cleanup();
+    }
+  });
+
   it("publishes and invokes path placeholders omitted from Swagger parameter declarations", async () => {
     const ctx = await connectConventional([makeInstance()], {
       fetchText: async (_config, path) => ({
@@ -286,7 +303,8 @@ describe("conventional MCP server", () => {
     try {
       const list = await ctx.client.listTools();
       expect(list.tools.map((tool) => tool.name)).toContain("instances");
-      expect(list.tools).toHaveLength(4);
+      expect(list.tools).toHaveLength(5);
+      expect(list.tools.map((tool) => tool.name)).toContain("artifacts_read");
       expect(list.tools.some((tool) => tool.description?.includes("POST /api/open/site"))).toBe(
         false,
       );
@@ -464,7 +482,8 @@ describe("conventional MCP server", () => {
     ]);
     try {
       const list = await ctx.client.listTools();
-      expect(list.tools).toHaveLength(5);
+      expect(list.tools).toHaveLength(6);
+      expect(list.tools.map((tool) => tool.name)).toContain("artifacts_read");
       const postName = await ctx.operationName("POST /api/open/site");
       const postTool = list.tools.find((tool) => tool.name === postName);
       expect(postTool?.inputSchema.required).toContain("instance");
@@ -749,7 +768,8 @@ describe("conventional MCP server", () => {
     );
     try {
       const list = await ctx.client.listTools();
-      expect(list.tools).toHaveLength(4);
+      expect(list.tools).toHaveLength(5);
+      expect(list.tools.map((tool) => tool.name)).toContain("artifacts_read");
       for (const tool of list.tools.slice(1)) {
         expect(tool.description).not.toContain("broken");
         expect(tool.description).not.toContain("Unavailable on: broken");

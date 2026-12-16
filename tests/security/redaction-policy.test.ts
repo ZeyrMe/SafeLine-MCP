@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  createTextRedactor,
   DEFAULT_REDACTION_BUDGET,
   REDACTED_MARKER,
   REDACTION_TRUNCATION_MARKER,
@@ -34,6 +35,24 @@ function fullPercent(value: string, uppercase: boolean): string {
 }
 
 describe("known secrets", () => {
+  it("prepares variants per output while keeping text budgets independent", () => {
+    const canary = "local-example+42";
+    const report = { truncated: false };
+    const redact = createTextRedactor("business", {
+      secrets: [secret(canary)],
+      budget: { maxTextChars: 64 },
+      report,
+    });
+    expect(redact("x".repeat(65))).toEqual({ text: REDACTION_TRUNCATION_MARKER, truncated: true });
+    expect(redact(Buffer.from(canary).toString("base64"))).toEqual({
+      text: REDACTED_MARKER,
+      truncated: false,
+    });
+    expect(redact("next field")).toEqual({ text: "next field", truncated: false });
+    expect(report.truncated).toBe(true);
+    expect(createTextRedactor("business")(canary).text).toBe(canary);
+  });
+
   it("replaces exact values anywhere, including URL userinfo and query values", () => {
     const value = "sk-synthetic-alpha-7f3c9d";
     const ref = secret(value);

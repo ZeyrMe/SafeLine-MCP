@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import type { ResourceFact } from "../resources/contracts.js";
 import type { HttpMethod } from "../types/contracts.js";
 import { isTool } from "./events.js";
 import type {
@@ -322,6 +323,21 @@ export function recordOutput(
     ...(scope.callStartEventId === undefined ? {} : { parentId: scope.callStartEventId }),
     ...fields,
   } satisfies RuntimeEventInput);
+}
+
+/** Closed facts only: resource identities and contents never enter diagnostics. */
+export function recordResource(scope: CallScope, fact: ResourceFact): void {
+  scope.recorder.record({
+    eventName: "resource.activity",
+    callId: scope.callId,
+    ...(scope.sessionId === undefined ? {} : { sessionId: scope.sessionId }),
+    ...(scope.callStartEventId === undefined ? {} : { parentId: scope.callStartEventId }),
+    action: fact.action,
+    outcome: fact.outcome,
+    bytes: fact.bytes,
+    count: fact.count,
+    ...(fact.kind === undefined ? {} : { kind: fact.kind }),
+  });
 }
 
 export function startDiscovery(

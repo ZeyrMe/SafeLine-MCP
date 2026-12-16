@@ -13,14 +13,23 @@ import { buildConventionalTools, type ConventionalToolDefinition } from "../conv
 import { executionFailurePayload } from "../execution/results.js";
 import type { InstanceManager } from "../instances/manager.js";
 import {
+  type CallScope,
   endCall,
   recordOutput,
+  recordResource,
+  type SessionScope,
   startCall,
   toEventTermination,
-  type CallScope,
-  type SessionScope,
 } from "../observability/context.js";
 import { PACKAGE_VERSION } from "../version.js";
+import {
+  assertSafeChunkData,
+  attachResourceLifecycle,
+  createResourceSession,
+  describeResourceError,
+  installResourceHandlers,
+  resourceLinkBlocks,
+} from "./resources.js";
 import { observeSession } from "./session-events.js";
 import { ToolCallTracker } from "./tool-call-tracker.js";
 
@@ -86,6 +95,8 @@ export interface CreateConventionalMcpServerOptions {
   readonly maxConcurrentCalls?: number;
   readonly maxQueuedCalls?: number;
   readonly queueWaitTimeoutMs?: number;
+  /** When false, operation tool results are not offloaded into resources. */
+  readonly outputResources?: boolean;
   readonly callTracker?: ToolCallTracker;
   /** Event id of this process's `process.start`, used as the session's causal parent. */
   readonly processStartEventId?: string;
@@ -99,6 +110,13 @@ interface ParsedToolArguments {
   readonly bodyProvided: boolean;
   readonly body?: unknown;
   readonly truncate?: boolean;
+}
+
+interface ParsedArtifactsReadArguments {
+  readonly instance?: string;
+  readonly uri: string;
+  readonly offset?: unknown;
+  readonly length?: unknown;
 }
 
 const INSTANCES_TOOL: Tool = {
@@ -119,13 +137,55 @@ const INSTANCES_TOOL: Tool = {
   },
 };
 
+const ARTIFACTS_READ_TOOL: Tool = {
+  name: "artifacts_read",
+  title: "Read Output Resource",
+  description:
+    "Read one bounded chunk of an output resource retained by this server. Each returned Base64 chunk decodes independently; offsets and lengths count stored bytes, not Base64 characters. Use nextOffset and eof to continue. Reads do not call the SafeLine API.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      instance: {
+        type: "string",
+        description:
+          "Target SafeLine instance name (optional for single-instance setups, required for multi-instance).",
+      },
+      uri: {
+        type: "string",
+        description: "Private safeline-resource:// URI from a previous tool result.",
+      },
+      offset: {
+        type: "integer",
+        minimum: 0,
+        description: "Stored byte offset; defaults to 0.",
+      },
+      length: {
+        type: "integer",
+        minimum: 0,
+        description: "Requested stored bytes; clamped to at most 1024.",
+      },
+    },
+    required: ["uri"],
+    additionalProperties: false,
+  },
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+};
+
 export function createConventionalMcpServer(
   manager: InstanceManager,
   options: CreateConventionalMcpServerOptions = {},
 ): Server {
   const calls = options.callTracker ?? new ToolCallTracker();
   const tools = buildConventionalTools(manager.getOperationSnapshots(), manager.secrets);
-  const publishedTools = [INSTANCES_TOOL, ...tools.map(toMcpTool)];
+  if (tools.some((definition) => definition.name === ARTIFACTS_READ_TOOL.name)) {
+    throw new Error(`Conventional tool name collision: ${ARTIFACTS_READ_TOOL.name}`);
+  }
+  const publishedTools = [INSTANCES_TOOL, ARTIFACTS_READ_TOOL, ...tools.map(toMcpTool)];
   const toolDefinitions = new Map<string, ConventionalToolDefinition>();
   for (const definition of tools) {
     toolDefinitions.set(definition.name, definition);
@@ -155,6 +215,9 @@ export function createConventionalMcpServer(
     "conventional",
     options.processStartEventId,
   );
+  const resourceSession = createResourceSession(manager);
+  attachResourceLifecycle(server, resourceSession);
+  installResourceHandlers(server, resourceSession, session, manager.secretRefs);
 
   server.setRequestHandler("tools/list", async () => ({
     tools: publishedTools,
@@ -173,6 +236,69 @@ export function createConventionalMcpServer(
           content: [{ type: "text", text }],
           structuredContent: structured,
         };
+      }
+
+      if (name === ARTIFACTS_READ_TOOL.name) {
+        const call = beginCall(session, ARTIFACTS_READ_TOOL.name);
+        let resolvedInstance: string;
+        let args: ParsedArtifactsReadArguments;
+        try {
+          args = parseArtifactsReadArguments(request.params.arguments);
+          resolvedInstance = manager.resolveInstanceName(args.instance);
+        } catch (error) {
+          return failCall(
+            call,
+            ctx.mcpReq.signal.aborted ? "cancelled" : "failure",
+            buildToolErrorResult(undefined, error, manager.secrets),
+          );
+        }
+        try {
+          const chunk = await limiter.run(ctx.mcpReq.signal, async () =>
+            resourceSession.read(
+              resolvedInstance,
+              args.uri,
+              args.offset,
+              args.length,
+              ctx.mcpReq.signal,
+              (fact) => recordResource(call.scope, fact),
+            ),
+          );
+          assertSafeChunkData(chunk, manager.secretRefs);
+          const payload = {
+            ok: true,
+            uri: chunk.uri,
+            kind: chunk.kind,
+            mimeType: chunk.mimeType,
+            encoding: chunk.encoding,
+            data: chunk.data,
+            offset: chunk.offset,
+            nextOffset: chunk.nextOffset,
+            total: chunk.total,
+            eof: chunk.eof,
+          };
+          const text = JSON.stringify(payload);
+          recordTextOutput(call, text, false);
+          finishCall(call, "success", false);
+          return {
+            content: [{ type: "text", text }],
+            structuredContent: payload,
+          };
+        } catch (error) {
+          const info = describeResourceError(error);
+          const payload = { ok: false, error: info };
+          const text = JSON.stringify(payload);
+          recordTextOutput(call, text, false);
+          finishCall(
+            call,
+            info.code === "aborted" || ctx.mcpReq.signal.aborted ? "cancelled" : "failure",
+            true,
+          );
+          return {
+            isError: true,
+            content: [{ type: "text", text }],
+            structuredContent: payload,
+          };
+        }
       }
 
       const definition = toolDefinitions.get(name);
@@ -216,11 +342,25 @@ export function createConventionalMcpServer(
           httpAttempts: result.httpAttempts,
           ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
           secrets: manager.secrets,
+          ...(options.outputResources === false
+            ? {}
+            : {
+                resources: {
+                  session: resourceSession,
+                  instance: resolvedInstance,
+                  signal: ctx.mcpReq.signal,
+                  observe: (fact: Parameters<typeof recordResource>[1]) =>
+                    recordResource(call.scope, fact),
+                },
+              }),
         });
         recordTextOutput(call, formatted.text, formatted.structuredContent["truncated"] === true);
         finishCall(call, "success", false);
         return {
-          content: [{ type: "text", text: formatted.text }],
+          content: [
+            { type: "text", text: formatted.text },
+            ...resourceLinkBlocks(server, formatted.structuredContent),
+          ],
           structuredContent: formatted.structuredContent,
         };
       } catch (error) {
@@ -248,7 +388,8 @@ function buildConventionalInstructions(manager: InstanceManager, toolCount: numb
     "Operation tools bind their HTTP method and path. Supply path parameters as path.{name}, query parameters as query.{name}, declared request headers as headers.{name}, and JSON requests as body.",
     "Availability notes only consider instances whose OpenAPI documents loaded successfully; use instances to inspect failed or pending instances.",
     "Shared schemas are discovery aids. The selected instance validates the final request, so instance-specific schema differences can produce correctable validation errors.",
-    "Successful calls return the upstream body as value. Empty arrays/null are success; truncated:true means local output was cut. Errors include source/stage/dispatch/outcome/retry. requestCount counts host calls; httpAttempts counts HTTP attempts. Do not replay a write when outcome is unknown.",
+    "Large permitted results can include a host-generated resources table. Read it with artifacts_read({ instance?, uri, offset?, length? }); each response is one independently decodable Base64 chunk and reads never repeat the API request.",
+    "Successful operations return the upstream body as value. Empty arrays/null are success; truncated:true means local output was cut. Errors include source/stage/dispatch/outcome/retry. requestCount counts API operations; httpAttempts counts HTTP attempts. Resource reads count toward neither. Do not replay a write when outcome is unknown.",
     "Readonly instances allow only audited non-mutating operations. Unknown, denied, and unauthorized operations are not exposed.",
   ].join("\n");
 }
@@ -280,6 +421,15 @@ function toMcpTool(definition: ConventionalToolDefinition): Tool {
   return result.value;
 }
 
+function checkArgumentSize(raw: object): void {
+  const bytes = Buffer.byteLength(JSON.stringify(raw), "utf8");
+  if (bytes > MAX_TOOL_ARGUMENT_BYTES) {
+    throw new Error(
+      `Tool arguments are ${bytes} bytes; maximum is ${MAX_TOOL_ARGUMENT_BYTES} bytes`,
+    );
+  }
+}
+
 function parseToolArguments(raw: unknown): ParsedToolArguments {
   if (raw === undefined) {
     return { bodyProvided: false };
@@ -287,13 +437,7 @@ function parseToolArguments(raw: unknown): ParsedToolArguments {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new Error("Tool arguments must be an object");
   }
-  const bytes = Buffer.byteLength(JSON.stringify(raw), "utf8");
-  if (bytes > MAX_TOOL_ARGUMENT_BYTES) {
-    throw new Error(
-      `Tool arguments are ${bytes} bytes; maximum is ${MAX_TOOL_ARGUMENT_BYTES} bytes`,
-    );
-  }
-
+  checkArgumentSize(raw);
   const args = raw as Record<string, unknown>;
   const allowed = new Set(["instance", "path", "query", "headers", "body", "truncate"]);
   for (const key of Object.keys(args)) {
@@ -324,6 +468,40 @@ function parseToolArguments(raw: unknown): ParsedToolArguments {
     bodyProvided: Object.hasOwn(args, "body"),
     ...(Object.hasOwn(args, "body") ? { body: args["body"] } : {}),
     ...(truncate === undefined ? {} : { truncate }),
+  };
+}
+
+function invalidArtifactsReadArgument(message: string): Error {
+  const error = new Error(message);
+  Object.assign(error, { code: "invalid_resource_range" });
+  return error;
+}
+
+function parseArtifactsReadArguments(raw: unknown): ParsedArtifactsReadArguments {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw invalidArtifactsReadArgument("artifacts_read arguments must be an object");
+  }
+  checkArgumentSize(raw);
+  const args = raw as Record<string, unknown>;
+  const allowed = new Set(["instance", "uri", "offset", "length"]);
+  for (const key of Object.keys(args)) {
+    if (!allowed.has(key)) {
+      throw invalidArtifactsReadArgument(`Unknown argument "${key}"`);
+    }
+  }
+  const instance = args["instance"];
+  if (instance !== undefined && typeof instance !== "string") {
+    throw invalidArtifactsReadArgument('Argument "instance" must be a string');
+  }
+  const uri = args["uri"];
+  if (typeof uri !== "string" || uri.length === 0) {
+    throw invalidArtifactsReadArgument('Argument "uri" must be a non-empty string');
+  }
+  return {
+    ...(instance === undefined ? {} : { instance }),
+    uri,
+    ...(Object.hasOwn(args, "offset") ? { offset: args["offset"] } : {}),
+    ...(Object.hasOwn(args, "length") ? { length: args["length"] } : {}),
   };
 }
 

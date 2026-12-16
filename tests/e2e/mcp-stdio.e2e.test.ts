@@ -409,7 +409,8 @@ describe("MCP STDIO end-to-end", () => {
         const list = await client.listTools();
         expect(list.tools.map((tool) => tool.name)).not.toContain("search");
         expect(list.tools.map((tool) => tool.name)).not.toContain("execute");
-        expect(list.tools).toHaveLength(3);
+        expect(list.tools).toHaveLength(4);
+        expect(list.tools.map((tool) => tool.name)).toContain("artifacts_read");
 
         const eventsTool = list.tools.find((tool) =>
           tool.description?.includes("GET /api/open/events"),

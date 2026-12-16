@@ -198,7 +198,10 @@ async function verifyMcpStdioHandshake(binPath, mockUrl, conventional = false, m
     const operation = tools.find((tool) => tool.description?.includes("GET /api/open/events"));
     if (
       conventional
-        ? tools.length !== 2 || !toolNames.includes("instances") || !operation
+        ? tools.length !== 3 ||
+          !toolNames.includes("instances") ||
+          !toolNames.includes("artifacts_read") ||
+          !operation
         : JSON.stringify(toolNames) !== JSON.stringify(["execute", "instances", "search"])
     ) {
       throw new Error(`Unexpected tools/list result: ${JSON.stringify(toolNames)}`);

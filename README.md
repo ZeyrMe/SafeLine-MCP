@@ -25,7 +25,7 @@ is passed explicitly.
 
 ## Why Code Mode?
 
-Registering all `162` allowed SafeLine WAF APIs as individual MCP tools balloons `tools/list` to **`54,320` bytes (~`13,580` tokens)**, and endpoints like `GET /api/open/site` embed `~130 KB+` of Base64 app icons in raw responses. SafeLine MCP keeps `tools/list` at **`3,668` bytes (~`917` tokens — a 93.25% reduction)** and lets the model filter, aggregate, and project only needed fields inside a stateless QuickJS WASM worker before anything reaches the context window.
+Code Mode keeps `tools/list` at three tools regardless of the number of authorized operations. Use API filters first, then select or aggregate fields inside the stateless QuickJS WASM worker. If you need the full result later, both tool modes can retain large values as [session resources](#bounded-output-resources). In a [local benchmark](docs/testing-and-performance.md#output-resource-verification), replacing inline PNGs with references kept all 18 sites in a 3,998-byte preview instead of 4 sites in 23,998 bytes. This saves context, not upstream bandwidth.
 
 ```text
 MCP Client (STDIO JSON-RPC)
@@ -38,7 +38,7 @@ MCP Client (STDIO JSON-RPC)
 ## Key Capabilities
 
 - **Code Mode by Default**: `instances`, `search`, and `execute` over STDIO (`stdout` strictly JSON-RPC).
-- **Optional Conventional Tools**: `--codemode=false` registers one native JSON Schema tool per authorized operation, deduplicated across instances, while keeping `instances` available.
+- **Optional Conventional Tools**: `--codemode=false` registers one native JSON Schema tool per authorized operation, deduplicated across instances, while keeping `instances` and the fixed `artifacts_read` reader available.
 - **Read-Only by Default**: Every instance defaults to `readonly`; mutating operations require explicit `--permission full`.
 - **256-Operation Audited Whitelist**: `93 readonly`, `83 full`, `80 denied` ([docs/api-audit.md](docs/api-audit.md)). Auth, tokens, users, TOTP, licenses, private-key certificates, SSRF, and raw binary downloads are blocked in all modes.
 - **Cross-Version Compatibility**: `256` is the cumulative audit total across SafeLine versions (`236` from `v9.4.7` plus `20` historical operations). An instance only exposes the intersection of its own live Swagger document and the whitelist, so a `v9.4.7` instance still exposes at most `162` operations. No version detection, path aliases, or method translation is involved.
@@ -227,7 +227,7 @@ return {
 
 Within `execute`, `await runtime.sleep(ms)` provides a cancellable host-controlled wait for bounded sampling, and `await runtime.budget()` returns a read-only snapshot of remaining execution time, API requests, response bytes, waits, request slots, and host calls. Sleeps accept integer `0`–`30000` ms, with at most `100` waits and `15000` ms of wait budget per execution. The existing `50` API requests, `60s` timeout, and `16 MiB` cumulative response limits remain unchanged. Up to four requests hold HTTP slots; additional admitted requests use a bounded per-execution FIFO queue. Host calls are capped at `256` total and `64` pending. No Node timers, background work, cross-call scheduling, automatic pacing, or write replay are exposed.
 
-`search` and `execute` are absent in conventional mode. Instead, `instances` remains, and the server registers one tool per operation in the union of successfully discovered, authorized operations. Tool arguments are `{ instance?, path?, query?, headers?, body?, truncate? }`; `path`, `query`, and `headers` are nested objects keyed by declared parameter names.
+Conventional mode replaces `search` and `execute` with `artifacts_read` and one tool per distinct operation discovered and authorized on at least one instance. `instances` remains available. Operation arguments are `{ instance?, path?, query?, headers?, body?, truncate? }`; `path`, `query`, and `headers` are nested objects keyed by declared parameter names.
 
 ---
 
@@ -255,7 +255,7 @@ Shared schemas can accept arguments that only some instances support, so a call 
 ### Request & Result Semantics
 
 - Code Mode preserves `safeline.request()` success as `{ data: <upstream body> }`; conventional tools preserve it as `value`. Empty arrays, `null`, zero, `false`, `201`, `204`, and `206` remain successful results rather than inferred business failures.
-- `requestCount` counts calls to the host request API in a Code Mode script (one per conventional tool call). `httpAttempts` counts actual HTTP attempts observed by transport. A local validation or permission rejection has no dispatch and makes no HTTP request. Automatic retry is limited to the existing read-only GET transport policy; a failed operation never changes instance or permission.
+- `requestCount` counts calls to the host request API in a Code Mode script (one per conventional API operation). `httpAttempts` counts actual HTTP attempts observed by transport. Resource reads increment neither count. A local validation or permission rejection has no dispatch and makes no HTTP request. Automatic retry is limited to the existing read-only GET transport policy; a failed operation never changes instance or permission.
 - Failures expose bounded `source`, `stage`, `dispatch` (`not-dispatched`, `dispatched`, or `unknown`), `outcome`, and `retry` facts, plus HTTP status and selected upstream diagnostics when observed. `outcome: "unknown"` does not prove a write failed or was rolled back. If `retry.replay` is `"unsafe"` or `"unknown"`, verify the upstream state before considering another write. Retry guidance never performs another request by itself.
 - A caught Code Mode request error exposes sanitized `error.detail`. Uncaught host errors retain the same facts at the MCP boundary; errors deliberately created or modified by a script remain untrusted script errors. Raw error bodies, HTML, stack traces, caller URLs, credentials, and unlisted response headers are not forwarded.
 - Every Code Mode execution includes a frozen `executionSummary`: `requested = succeeded + failed + unknown + unsettled`, and `notDispatched = requested - dispatched - unknownDispatch`. Wait counts/accounting and an optional `termination` describe budget, timeout, cancellation, and host failures. These facts do not infer unexecuted future loop iterations, confirmed business side effects, or safe replay. `runtime.budget()` is an observation, not a reservation or a guarantee of upstream success. For a `429`, inspect its `retry.afterSeconds` and explicitly choose a bounded wait or stop; no request is automatically resubmitted.
@@ -263,6 +263,62 @@ Shared schemas can accept arguments that only some instances support, so a call 
 - Cookie parameters, unsupported Swagger collection locations, parameter content with unsupported media types, and unsafe or ambiguous nested serializations are rejected with a deterministic local error rather than silently stringified. Unknown query/header keys, including keys on operations with no declarations, are rejected in both modes. `null` must satisfy the declared schema and uses an empty query value; empty arrays are omitted after validation.
 
 Compatibility note: callers that previously relied on arbitrary unknown query keys, scalar-or-array coercion for a scalar declaration, `"001"`/`"1e3"`/`"0x10"` numeric conversion, or `String(value)` object/array coercion must supply the declared shape instead. Existing successful response wrapping and tool names are unchanged. A `Promise.all()` batch that previously failed on its fifth concurrent API call now queues it; concurrent calls are still not a transaction or ordered-write guarantee.
+
+---
+
+## Bounded Output Resources
+
+Large permitted results can include an envelope `resources` table. It is separate from upstream
+fields (including a field named `artifacts`). Only entries in this host-generated table are resource
+references. A media value replaced with `[Resource]` is located by its RFC 6901 `path`; a snapshot
+at `/value` lets you recover the safe text or JSON behind a truncated preview. Small results keep
+the existing shape. `truncate: false` still has the 120,000-character / 262,144-byte hard ceiling.
+
+Use the returned URI on the **same connection and instance**. In Code Mode, call `execute` with:
+
+```js
+return await artifact.read({ uri: "<uri from resources>", offset: 0, length: 1024 });
+```
+
+Conventional mode provides `artifacts_read({ instance?, uri, offset?, length? })`. Each response
+has `encoding: "base64"`, `data`, `offset`, `nextOffset`, `total`, and `eof`. Decode each block
+independently and concatenate the bytes; decode UTF-8 or parse JSON only after reassembly. Offsets
+count stored bytes, including when a block divides a Unicode character. Advance using the delivered
+`nextOffset`. Reads are capped at 1,024 bytes and never repeat the upstream request. In Code Mode,
+reads consume host-call and cumulative response budgets, rather than API-request counts. After a
+successful read, that execution cannot publish new resources. If a batch would be truncated or
+includes media requiring separate handling, `resource_read_output_limit` asks you to return a
+smaller result without media. Read only the bytes you need: retrieving every chunk can cost more
+context than the original data.
+
+`truncated` records local loss or a partial preview. `recovery: "complete"` means the complete safe
+representation is available across the returned preview and resources; `partial` and `unavailable`
+explicitly mark remaining loss. Recovery returns the permitted normalized representation;
+it cannot restore redacted secrets, unsupported values, or fields already discarded by the script.
+The original HTTP binary bytes are unavailable when transport already decoded a response as text.
+
+Resources stay in memory for at most 15 minutes and expire on connection/instance/process closure.
+The store refuses new admissions when full: 4 MiB per resource, 16 MiB per connection, 32 MiB and
+256 entries per process, with metadata and reservations charged. No files, remote resource server,
+URL fetching, or live-entry capacity eviction are used. Expiry starts at reservation. Unknown,
+expired, and unauthorized references all return the same unavailable result. A failed resource
+read never replays an API operation.
+
+Media detection examines complete strings of at least 2,048 UTF-8 bytes. Supported text data URLs
+are decoded and redacted as whole content. `application/json` data URLs also undergo structural
+redaction: the stored JSON may be reserialized, and invalid or over-budget documents are omitted.
+HTML/XML/SVG remain inert plain text. PNG support
+is deliberately narrow: bounded non-interlaced images, checked chunks/CRC and decompression, no
+ancillary/trailing data, and complete compressed/pixel secret checks. Unsupported or unsafe media
+is explicitly omitted. Signatures do not certify rendering safety, and unknown encrypted or hidden
+secrets are outside detection coverage. Native image content is not emitted.
+
+MCP Resources uses the same store and authorization. Private dynamic resources are not listed.
+Negotiated revisions from `2025-06-18` onward also receive `resource_link` blocks.
+Native `resources/read` serves only a complete resource of at most 1,024 bytes; larger values return
+an explicit instruction to use the chunk reader. There is no custom range parameter on the standard
+method. SDK/wire compatibility does not prove that an assistant follows links or renders media;
+real Codex/PI/Zed resource UI and model-driven retrieval have not been verified.
 
 ---
 

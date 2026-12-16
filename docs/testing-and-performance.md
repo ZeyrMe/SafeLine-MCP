@@ -86,7 +86,8 @@ discovery ID without logging the instance name.
 mock, drives a real Code Mode tool call, then parses the actual JSONL output. It asserts the
 expected event family is present and scans the raw bytes for the configured synthetic token and
 credential shapes; the request path must not appear. Both modes also exercise repeated probes,
-legacy fallback, and modern listing or direct calls. The JSONL must contain zero sessions for
+legacy fallback, and modern listing, direct calls or a resource method as the first request.
+The JSONL must contain zero sessions for
 probes alone, one for the selected revision, and no unregistered conventional tool name.
 The default `memory` and `off` modes are asserted to create no log directory.
 
@@ -96,7 +97,7 @@ components. Pure path-resolution tests inject each platform and use its path sem
 independently of the host; actual POSIX permission-bit tests run only on POSIX hosts, since Windows
 relies on profile ACLs instead.
 
-`corepack pnpm run check` also runs `test:performance` after the coverage suite exits. This builds the CLI and runs `scripts/benchmark-output.mjs` and `scripts/benchmark-conventional-tools.mjs` in separate Node processes against compiled output, without coverage instrumentation or concurrent Vitest workers. The three truncation fixtures retain the P95 `< 20 ms` gate and the linear-scaling check (four times the input must take less than six times the median plus 1 ms), using 40 samples after 10 warmups. The conventional benchmark checks union deduplication, unique stable names, lower union payload than duplicated per-instance registration, and a generation median below 250 ms. Run `corepack pnpm run test:performance` to repeat these gates independently.
+`corepack pnpm run check` also runs `test:performance` after the coverage suite exits. This builds the CLI and runs `scripts/benchmark-output.mjs` and `scripts/benchmark-conventional-tools.mjs` in separate Node processes against compiled output, without coverage instrumentation or concurrent Vitest workers. The three truncation fixtures and the redacted-key collision fixture retain the P95 `< 20 ms` gate and the linear-scaling check (four times the input must take less than six times the median plus 1 ms), using 40 samples after 10 warmups. The conventional benchmark checks union deduplication, unique stable names, lower union payload than duplicated per-instance registration, and a generation median below 250 ms. Run `corepack pnpm run test:performance` to repeat these gates independently.
 
 | Command                           | Scope                                                                 | Pass Criteria                                                                                                                                                                                           |
 | --------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -220,6 +221,11 @@ Omit the argument to measure the current build's formatter and event modes alone
 opt-in diagnostic benchmark, not a new timing gate. Record the baseline commit and candidate
 revision beside results when repeating it.
 
+### Historical SafeLine v9.4.7 Baseline
+
+These measurements predate SDK v2 and session resources. In particular, `tools/list` sizes are
+historical observations, not the size of the current tool descriptions or schemas.
+
 Measured on **macOS `darwin/arm64`**, **Node.js `v24.13.0`**, using the complete SafeLine `v9.4.7` Swagger 2.0 specification (`156` paths, `236` operations, `270` definitions -> `83 readonly` / `79 full` / `74 denied`, `162` exposed in `full` mode). Token counts are estimated via `UTF-8 JSON bytes / 4` (`approx_chars_div_4`).
 
 The static whitelist now audits `256` operations across versions (`236` from `v9.4.7` plus `20` historical entries, see [API Audit](api-audit.md)). These baselines stay unchanged because they measure one `v9.4.7` document: an instance exposes only the intersection of its own live Swagger document and the whitelist, so the 20 historical operations are absent from this fixture and `162` remains the exposed count.
@@ -266,3 +272,80 @@ Measured on **macOS `darwin/arm64`** (`40` runs after `10` warmups for truncatio
 | Sites payload gzip wire bytes                                  |           `259,716 B` |           `2,742 B` | **98.94% reduction** |
 | Readonly `catalog()` vs full `schema()` (`approx_chars_div_4`) |       `34,564` tokens |      `3,654` tokens | **89.43% reduction** |
 | Full `catalog()` vs full `schema()` (`approx_chars_div_4`)     |       `86,043` tokens |      `7,318` tokens | **91.50% reduction** |
+
+### Output Resource Verification
+
+`tests/resources-store.test.ts`, `tests/resources-detect.test.ts`,
+`tests/output-resources.test.ts`, and `tests/e2e/output-resources.test.ts` cover the shared
+store, decoded-data safety, atomic output selection and real STDIO readers. The protocol suite
+covers both tool modes with all four legacy revisions and modern `2026-07-28`. Native resource
+links are gated at `2025-06-18`; earlier clients retain the independent text/structured fallback.
+`resources/read` does not invent a range extension: whole reads above 1,024 bytes return an
+explicit fallback error. EOF, one-byte Base64 chunks, Unicode reassembly, unknown references,
+foreign sessions/instances, expiry, cancellation and probe disposal have targeted regressions.
+Code Mode batches whose final read projection cannot fit return a controlled error rather than
+partially formatted payload/cursor objects. One Code Mode-only batch test is deliberately skipped
+in conventional mode; both modes run the encoded-secret rejection case.
+
+#### Preview and retrieval costs
+
+The optional benchmark compares `main` at `13452f8` with the resource-enabled formatter in #33
+on Node.js 24.22.3, macOS arm64. Both receive the same single fixture credential for redaction.
+The script alternates the order, discards 10 warmups, measures 30 samples per fixture and verifies
+byte cursors, text/structured equivalence and full reconstruction using a fresh store per result.
+The normal frozen install passed with the seven-day release-age policy.
+
+| Generated fixture       | Preview bytes: baseline → #33 | Format P95 (ms): baseline → #33 | Store bytes | Full read: chunks / JSON bytes / P95 (ms) |
+| ----------------------- | ----------------------------: | ------------------------------: | ----------: | ----------------------------------------: |
+| 18 sites with PNG icons |                23,998 → 3,998 |                   1.568 → 7.393 |     112,536 |                     108 / 147,672 / 0.095 |
+| 5,000 IPs               |               24,000 → 23,997 |                  15.265 → 2.785 |      66,265 |                      64 / 100,701 / 0.046 |
+| 347 routes              |               23,997 → 23,897 |                   6.089 → 1.726 |      81,430 |                      79 / 124,141 / 0.085 |
+| 1,000 rules             |               23,999 → 23,996 |                  14.794 → 4.119 |     286,915 |                     280 / 441,914 / 0.121 |
+| 800 orders              |               23,974 → 23,996 |                  11.658 → 2.124 |     148,915 |                     145 / 228,529 / 0.054 |
+
+The site preview retains 18 records instead of 4 (roughly 1,000 vs 6,000 tokens using
+`ceil(UTF-8 bytes / 4)`). Preview bytes count `output.text`, not a tokenizer, bill, duplicated
+structured content or the entire JSON-RPC frame. Non-media snapshots mainly improve recovery:
+the preview can be slightly larger and metadata takes space away from rows. Reading everything
+costs extra context. The last column totals independently serialized chunk JSON and times only
+the sum of direct `session.read` calls per reconstruction, excluding serialization, MCP, Worker
+and HTTP overhead. This processing occurs after the response; upstream bandwidth does not change.
+
+The baseline has no store. Store bytes include the retained payload and 1,024 bytes of logical
+metadata per entry. In separate processes formatting all five fixtures 40 times without reads,
+median peak RSS across three runs was 208.8 MiB (baseline) and 120.4 MiB (#33). The new formatter
+prepares credential variants once per output instead of once per key or string. The table measures
+this optimization together with resource handling, not the cost of storage alone. PNG validation
+adds CPU work. RSS includes Node, fixtures, allocation and GC effects; the 32 MiB store quota is
+not a process memory limit. These measurements do not change the isolated performance gates.
+
+Reproduce from a checkout with the baseline commit and installed project dependencies:
+
+```sh
+corepack pnpm run build
+baseline_dir=$(mktemp -d)
+trap 'rm -rf "$baseline_dir"' EXIT
+git archive 13452f8 src tsconfig.json tsconfig.build.json package.json | tar -x -C "$baseline_dir"
+ln -s "$PWD/node_modules" "$baseline_dir/node_modules"
+corepack pnpm exec tsc -p "$baseline_dir/tsconfig.build.json"
+node scripts/benchmark-output-resources.mjs "$baseline_dir/dist"
+for mode in baseline resources baseline resources baseline resources; do
+  node scripts/benchmark-output-resources.mjs "$baseline_dir/dist" "$mode"
+done
+```
+
+#### Processing choices
+
+- **Project first.** In a separate QuickJS check with one mock request per run, `JSON.parse` of
+  800 orders returned a truncated 23,999-byte preview. Indexing prior prices with `Map` and
+  filtering by changed price returned the eight expected IDs in 342 bytes without truncation.
+  QuickJS already provides JSON traversal, `filter`, `map`, `atob` and `btoa`. The caller chooses
+  the comparison key and meaning of a change; no dedicated diff or query tool was needed.
+- **Decode without rendering.** File signatures alone cannot validate CRCs, complete zlib input
+  consumption or reconstructed pixels. Node's `inflateSync({ info: true })` behavior is self-tested
+  before PNG admission. HTML and XML stay inert; no browser, document parser, network fetcher or
+  native image dependency was added. This is a scope decision, not a speed comparison with other
+  libraries. The package manifest, license inventory and lockfile are unchanged from the baseline.
+- **Refuse rather than spill.** A full store refuses new entries instead of evicting a live link
+  or writing data to disk. This avoids file permission and crash-cleanup requirements. Clients
+  must handle partial recovery and expiry; a link is not durable storage.

@@ -11,6 +11,7 @@ import {
   WorkerPool,
 } from "../../src/codemode/sandbox.js";
 import { localExecutionError } from "../../src/execution/results.js";
+import { ResourceStore } from "../../src/resources/store.js";
 import type {
   ApiCatalog,
   ApiOperation,
@@ -92,6 +93,28 @@ async function waitForActiveCount(
 }
 
 describe("search sandbox", () => {
+  it("preserves credential-named schema definitions but redacts annotation values", async () => {
+    const operation = schemaDocument.operations[0];
+    if (operation === undefined) throw new Error("Missing operation fixture");
+    const properties = { password: { type: "string" }, token: false, cookie: true };
+    const result = await runSearchSandbox({
+      instanceName: "prod",
+      operation: () => ({
+        ...operation,
+        responseSchema: {
+          properties,
+          examples: [{ properties: { token: "annotation-canary" } }],
+        },
+      }),
+      code: 'return (await safeline.operation("GET", "/api/status")).responseSchema;',
+    });
+    expect(result.isError).toBe(false);
+    expect(contentOf(result)["value"]).toEqual({
+      properties,
+      examples: [{ properties: { token: "[REDACTED]" } }],
+    });
+  });
+
   it("exposes catalog, operation, and schema globals without request access", async () => {
     const result = await runSearchSandbox({
       instanceName: schemaDocument.instance,
@@ -157,6 +180,66 @@ describe("search sandbox", () => {
 });
 
 describe("execute sandbox", () => {
+  it("preserves host facts when the guest result exhausts the node budget", async () => {
+    const result = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        await safeline.request({ method: "GET", path: "/api/status" });
+        console.log("complete");
+        return Array(100000).fill(0);
+      `,
+      executeRequest: async () => ({ data: null, httpAttempts: 1 }),
+    });
+    expect(contentOf(result)).toMatchObject({
+      ok: true,
+      requestCount: 1,
+      httpAttempts: 1,
+      executionSummary: { requested: 1, succeeded: 1 },
+      logs: ["complete"],
+      truncated: true,
+      normalizationLoss: ["node-budget"],
+    });
+  });
+
+  it("checks media after failed and successful reads without republishing chunks", async () => {
+    const store = new ResourceStore();
+    try {
+      const resources = { instance: "prod", session: store.createSession(() => true) };
+      const transaction = resources.session.reserve("prod", [
+        { path: "/value", kind: "text", mimeType: "text/plain", bytes: Buffer.from("stored") },
+      ]);
+      const uri = transaction.references[0]?.uri;
+      if (uri === undefined) throw new Error("Missing resource fixture");
+      transaction.commit([uri]);
+      const run = (read: string) =>
+        runExecuteSandbox({
+          instanceName: "prod",
+          resourceRead: resources,
+          outputResources: resources,
+          code: `
+            ${read}
+            const response = await safeline.request({ method: "GET", path: "/api/status" });
+            return response.data;
+          `,
+          executeRequest: async () => ({ data: `data:application/zip;base64,${"A".repeat(3000)}` }),
+        });
+      const failed = await run("try { await artifact.read({}); } catch {}");
+      expect(contentOf(failed)).toMatchObject({
+        ok: true,
+        value: "[Resource omitted]",
+        recovery: "unavailable",
+        requestCount: 1,
+      });
+      const success = await run(`await artifact.read({ uri: ${JSON.stringify(uri)} });`);
+      expect(errorKind(success)).toBe("resource_read_output_limit");
+      expect(contentOf(success)["requestCount"]).toBe(1);
+      expect(success.text).not.toContain("data:application/zip");
+      expect(store.stats().entries).toBe(1);
+    } finally {
+      store.close();
+    }
+  });
+
   it("supports sequential and concurrent requests", async () => {
     const seenPaths: string[] = [];
     const executeRequest = async (request: unknown) => {

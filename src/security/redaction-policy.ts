@@ -135,7 +135,7 @@ const GENERIC_KV_PATTERN =
 
 const WAF_PLACEHOLDER_PATTERN = /^\{\{[A-Za-z0-9_]{1,128}\}\}$/;
 const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-type ValueStructure = "value" | "metadata" | "schema-map";
+export type ValueStructure = "value" | "metadata" | "schema-map";
 const SCHEMA_MAP_KEYS = new Set([
   "properties",
   "patternProperties",
@@ -169,6 +169,23 @@ const DEFAULT_SENSITIVE_FIELDS: readonly string[] = [
   "jwt",
 ];
 
+const DEFAULT_SENSITIVE_FIELD_SET = buildSensitiveFieldSet(undefined);
+
+/** Shared field policy for descriptor-based output normalization. */
+export function isSensitiveFieldName(
+  key: string,
+  structure: ValueStructure,
+  fields: ReadonlySet<string> = DEFAULT_SENSITIVE_FIELD_SET,
+): boolean {
+  return structure !== "schema-map" && isSensitiveKey(key, fields);
+}
+
+export function childValueStructure(structure: ValueStructure, key: string): ValueStructure {
+  if (structure === "schema-map") return "metadata";
+  if (structure === "value" || SCHEMA_VALUE_KEYS.has(key)) return "value";
+  return SCHEMA_MAP_KEYS.has(key) ? "schema-map" : "metadata";
+}
+
 export function redactText(
   text: string,
   context: RedactionContext,
@@ -182,21 +199,31 @@ export function redactTextDetailed(
   context: RedactionContext,
   options: RedactionTextOptions = {},
 ): RedactedText {
-  const state = createState(options);
-  const prepared = prepareSecrets(options.secrets ?? [], state);
-  if (prepared === null) {
-    return { text: budgetFailure(state, "variant budget exceeded"), truncated: true };
-  }
-  const result = redactTextInternal(
-    text,
-    context,
-    prepared.variants,
-    prepared.shortSecrets,
-    REDACTED_MARKER,
-    FULL_TEXT_RULES,
-    state,
-  );
-  return { text: result, truncated: state.truncated };
+  return createTextRedactor(context, options)(text);
+}
+
+export function createTextRedactor(
+  context: RedactionContext,
+  options: RedactionTextOptions = {},
+): (text: string) => RedactedText {
+  const initial = createState(options);
+  const prepared = prepareSecrets(options.secrets ?? [], initial);
+  return (text) => {
+    const state = { ...initial };
+    if (prepared === null) {
+      return { text: budgetFailure(state, "variant budget exceeded"), truncated: true };
+    }
+    const result = redactTextInternal(
+      text,
+      context,
+      prepared.variants,
+      prepared.shortSecrets,
+      REDACTED_MARKER,
+      FULL_TEXT_RULES,
+      state,
+    );
+    return { text: result, truncated: state.truncated };
+  };
 }
 
 export function redactCredentialPatternsText(text: string, marker: string): string {
@@ -231,7 +258,10 @@ export function redactValueDetailed(
   if (prepared === null) {
     return { value: budgetFailure(state, "variant budget exceeded"), truncated: true };
   }
-  const sensitiveFields = buildSensitiveFieldSet(options.sensitiveFields);
+  const sensitiveFields =
+    options.sensitiveFields === undefined
+      ? DEFAULT_SENSITIVE_FIELD_SET
+      : buildSensitiveFieldSet(options.sensitiveFields);
   const result = redactValueInternal(
     value,
     context,
@@ -827,15 +857,7 @@ function cloneObject(
     if (isDangerousKey(safeKey)) {
       continue;
     }
-    const sensitive = structure !== "schema-map" && isSensitiveKey(key, sensitiveFields);
-    const childStructure =
-      structure === "schema-map"
-        ? "metadata"
-        : structure === "metadata" && !SCHEMA_VALUE_KEYS.has(key)
-          ? SCHEMA_MAP_KEYS.has(key)
-            ? "schema-map"
-            : "metadata"
-          : "value";
+    const sensitive = isSensitiveFieldName(key, structure, sensitiveFields);
     const child = sensitive
       ? UNSUPPORTED_MARKER
       : !("value" in descriptor)
@@ -850,7 +872,7 @@ function cloneObject(
             state,
             depth + 1,
             ancestors,
-            childStructure,
+            childValueStructure(structure, key),
           );
     defineCloneKey(clone, safeKey, child, suffixes);
   }

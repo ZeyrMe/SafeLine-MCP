@@ -1,4 +1,5 @@
 import type { DispatchState, ExecutionSource, ExecutionStage } from "../execution/results.js";
+import type { ResourceFact } from "../resources/contracts.js";
 import type { HttpMethod } from "../types/contracts.js";
 
 export const EVENT_SCHEMA_VERSION = 1 as const;
@@ -40,6 +41,7 @@ export const EVENT_NAMES = [
   "http.attempt.start",
   "http.attempt.end",
   "output.end",
+  "resource.activity",
   "host.diagnostic",
   "sink.gap",
 ] as const;
@@ -177,6 +179,10 @@ export interface HostDiagnosticEvent extends EventEnvelope {
     | "startup.warning";
 }
 
+interface ResourceActivityEvent extends EventEnvelope, ResourceFact {
+  readonly eventName: "resource.activity";
+}
+
 export interface SinkGapEvent extends EventEnvelope {
   readonly eventName: "sink.gap";
   readonly gap: "memory" | "queue" | "size" | "sink" | "reader";
@@ -196,6 +202,7 @@ export type RuntimeEvent =
   | HttpAttemptStartEvent
   | HttpAttemptEndEvent
   | OutputEndEvent
+  | ResourceActivityEvent
   | HostDiagnosticEvent
   | SinkGapEvent;
 
@@ -228,6 +235,7 @@ export const CORE_EVENT_NAMES: ReadonlySet<EventName> = new Set<EventName>([
   "http.attempt.start",
   "http.attempt.end",
   "output.end",
+  "resource.activity",
   "sink.gap",
 ]);
 
@@ -339,7 +347,14 @@ const isBoolean: FieldValidator = (value) => typeof value === "boolean";
 
 export function isTool(value: unknown): value is string {
   if (typeof value !== "string" || value.length > 120) return false;
-  if (value === "instances" || value === "search" || value === "execute" || value === "unknown") {
+  if (
+    value === "instances" ||
+    value === "search" ||
+    value === "execute" ||
+    value === "unknown" ||
+    value === "artifacts_read" ||
+    value === "resources_read"
+  ) {
     return true;
   }
   return CONVENTIONAL_TOOL_PATTERN.test(value);
@@ -512,6 +527,17 @@ const EVENT_SHAPES: Readonly<Record<EventName, EventShape>> = {
       outputBytes: isNonNegativeInteger,
     },
     optional: { outputChars: isNonNegativeInteger },
+  },
+  "resource.activity": {
+    required: {
+      action: isEnumOf(new Set(["admission", "read", "release"])),
+      outcome: isEnumOf(
+        new Set(["accepted", "refused", "success", "unavailable", "expired", "closed"]),
+      ),
+      bytes: isNonNegativeInteger,
+      count: isNonNegativeInteger,
+    },
+    optional: { kind: isEnumOf(new Set(["text", "json", "binary"])) },
   },
   "host.diagnostic": { required: { diagnostic: isDiagnostic }, optional: {} },
   "sink.gap": {

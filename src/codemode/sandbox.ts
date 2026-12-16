@@ -15,6 +15,14 @@ import {
   isApiExecutionError,
   localExecutionError,
 } from "../execution/results.js";
+import type { ResourceChunk, ResourceObserver } from "../resources/contracts.js";
+import type { ResourceSession } from "../resources/store.js";
+import {
+  type RedactionBudget,
+  redactTextDetailed,
+  redactValue,
+  type SecretRef,
+} from "../security/redaction-policy.js";
 import type {
   ApiCatalog,
   ApiCatalogFilter,
@@ -22,7 +30,6 @@ import type {
   SanitizedSchemaDocument,
 } from "../types/contracts.js";
 import { type FormattedOutput, formatAndTruncateOutput } from "./output.js";
-import { type RedactionBudget, redactValue, type SecretRef } from "../security/redaction-policy.js";
 import {
   EXECUTION_TIMEOUT_MS,
   ExecutionRuntime,
@@ -47,6 +54,7 @@ const SEARCH_SCHEMA_GLOBAL_NAME = "safeline.schema";
 const SEARCH_CATALOG_GLOBAL_NAME = "safeline.catalog";
 const SEARCH_OPERATION_GLOBAL_NAME = "safeline.operation";
 const EXECUTE_GLOBAL_NAME = "safeline.request";
+const ARTIFACT_READ_GLOBAL_NAME = "artifact.read";
 const SLEEP_GLOBAL_NAME = "runtime.sleep";
 const BUDGET_GLOBAL_NAME = "runtime.budget";
 const CATALOG_SIGNATURE =
@@ -58,6 +66,8 @@ const EXECUTE_SIGNATURE =
 const SLEEP_SIGNATURE = `(ms: number): Promise<void>; // Non-negative integer, 0-${MAX_WAIT_MS} ms. Bounded, cancellable host wait; not a background task.`;
 const BUDGET_SIGNATURE =
   "(): Promise<{ remainingTimeMs: number; remainingRequests: number; remainingResponseBytes: number; remainingWaitMs: number; remainingWaitCalls: number; maxConcurrentRequests: number; availableRequestSlots: number; remainingHostCalls: number }>; // Read-only snapshot, not a reservation or guarantee of upstream success.";
+const ARTIFACT_READ_SIGNATURE =
+  "(input: { uri: string; offset?: number; length?: number }): Promise<{ uri: string; kind: 'text' | 'json' | 'binary'; mimeType: string; encoding: 'base64'; data: string; offset: number; nextOffset: number; total: number; eof: boolean }>; // Reads one independently decodable Base64 chunk (maximum 1024 stored bytes) from an output resource. Not an API request and not counted as one.";
 
 export interface WorkerPoolOptions {
   readonly maxQueueLength?: number;
@@ -408,6 +418,18 @@ export interface RunExecuteSandboxOptions {
   readonly maxCumulativeBytes?: number;
   readonly waitBudgetMs?: number;
   readonly secrets?: readonly string[];
+  /** Host-global resource reader; never a fourth MCP tool. */
+  readonly resourceRead?: ResourceReadOptions;
+  /** Only the final projected response may publish resource references. */
+  readonly outputResources?: ResourceReadOptions;
+}
+
+interface ResourceReadOptions {
+  readonly session: ResourceSession;
+  readonly instance: string;
+  readonly signal?: AbortSignal;
+  readonly observe?: ResourceObserver;
+  readonly secrets?: readonly string[];
 }
 
 export async function runSearchSandbox(options: RunSearchSandboxOptions): Promise<FormattedOutput> {
@@ -478,6 +500,7 @@ export async function runExecuteSandbox(
   const maxConcurrency = options.maxConcurrency ?? MAX_EXECUTE_CONCURRENCY;
   const maxCumulativeBytes = options.maxCumulativeBytes ?? MAX_CUMULATIVE_RESPONSE_BYTES;
   let httpAttempts = 0;
+  let artifactReadSucceeded = false;
   const executionController = new AbortController();
 
   let reservation: WorkerReservation | undefined;
@@ -504,31 +527,44 @@ export async function runExecuteSandbox(
         httpAttempts += attempt;
       },
     );
+    const globals: StructuredGlobal[] = [
+      {
+        name: EXECUTE_GLOBAL_NAME,
+        execute: (request, context) => executeGlobal.execute(request, context) as Promise<unknown>,
+      },
+      {
+        name: SLEEP_GLOBAL_NAME,
+        execute: (milliseconds) => runtime.sleep(milliseconds),
+      },
+      {
+        name: BUDGET_GLOBAL_NAME,
+        execute: () => runtime.budget(),
+      },
+    ];
+    if (options.resourceRead !== undefined) {
+      const artifactRead = createArtifactReadGlobal(options.resourceRead, runtime, () => {
+        artifactReadSucceeded = true;
+      });
+      globals.push({
+        name: ARTIFACT_READ_GLOBAL_NAME,
+        execute: artifactRead.execute,
+      });
+    }
     const result = await executeStructuredSandbox(sandbox, options.code, {
       signal: runtime.signal,
       timeoutMs: options.timeoutMs ?? SANDBOX_TIMEOUT_MS,
       ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
-      globals: [
-        {
-          name: EXECUTE_GLOBAL_NAME,
-          execute: (request, context) =>
-            executeGlobal.execute(request, context) as Promise<unknown>,
-        },
-        {
-          name: SLEEP_GLOBAL_NAME,
-          execute: (milliseconds) => runtime.sleep(milliseconds),
-        },
-        {
-          name: BUDGET_GLOBAL_NAME,
-          execute: () => runtime.budget(),
-        },
-      ],
+      globals,
       runtime,
     });
     termination ??= runtime.termination;
     termination ??= resultTermination(result);
     summary = runtime.finish(termination);
 
+    // A script that used artifact.read is recovering already-retained bytes.
+    // Never snapshot that projection: a second resource would recurse and a
+    // truncated chunk array would expose inconsistent payload/cursor pairs.
+    const outputResources = artifactReadSucceeded ? options.resourceRead : options.outputResources;
     return formatResult("execute", options.instanceName, result, {
       requestCount: summary.requested,
       httpAttempts,
@@ -536,6 +572,8 @@ export async function runExecuteSandbox(
       ...(termination === undefined ? {} : { termination }),
       ...(options.truncate === undefined ? {} : { truncate: options.truncate }),
       ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
+      ...(outputResources === undefined ? {} : { resources: outputResources }),
+      readOccurred: artifactReadSucceeded,
     });
   } catch (error) {
     termination ??= runtime.termination;
@@ -603,6 +641,11 @@ export function getExecuteDeclarations(): string {
         BUDGET_GLOBAL_NAME,
         "Read this execution's current time, request, response-byte, wait and host-call budget. No network request or reservation.",
         BUDGET_SIGNATURE,
+      ),
+      declarationTool(
+        ARTIFACT_READ_GLOBAL_NAME,
+        "Read one bounded chunk of an output resource retained by the host. Each Base64 chunk decodes independently; offsets count stored bytes, not Base64 characters.",
+        ARTIFACT_READ_SIGNATURE,
       ),
     ],
   });
@@ -756,6 +799,87 @@ function createExecuteGlobal(
       } finally {
         lease?.();
       }
+    },
+  };
+}
+
+function isRecordArgument(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function resourceReadExecutionError(error: unknown): Error {
+  if (error instanceof Error && error.name === "AbortError") return error;
+  const code =
+    typeof error === "object" &&
+    error !== null &&
+    typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code.toLowerCase()
+      : "";
+  if (code.includes("range")) {
+    return localExecutionError("invalid_resource_range", "Invalid resource range", {
+      source: "local",
+      stage: "validation",
+    });
+  }
+  if (code.includes("chunk")) {
+    return localExecutionError(
+      "resource_requires_chunked_read",
+      "Resource requires a chunked read",
+      { source: "local", stage: "validation" },
+    );
+  }
+  return localExecutionError("resource_unavailable", "Resource unavailable", {
+    source: "local",
+    stage: "validation",
+  });
+}
+
+function createArtifactReadGlobal(
+  options: ResourceReadOptions,
+  runtime: ExecutionRuntime,
+  onRead: () => void,
+): CodemodeTool {
+  return {
+    name: ARTIFACT_READ_GLOBAL_NAME,
+    description:
+      "Read one bounded chunk of an output resource retained by the host. Each Base64 chunk decodes independently; offsets count stored bytes, not Base64 characters.",
+    signature: ARTIFACT_READ_SIGNATURE,
+    execute: async (args, context) => {
+      if (!isRecordArgument(args) || typeof args["uri"] !== "string") {
+        throw localExecutionError(
+          "invalid_resource_range",
+          "artifact.read requires { uri, offset?, length? }",
+          { source: "local", stage: "validation" },
+        );
+      }
+      let chunk: ResourceChunk;
+      try {
+        chunk = options.session.read(
+          options.instance,
+          args["uri"],
+          args["offset"],
+          args["length"],
+          context.signal,
+          options.observe,
+        );
+      } catch (error) {
+        throw resourceReadExecutionError(error);
+      }
+      const checked = redactTextDetailed(chunk.data, "business", {
+        secrets: bridgeSecretRefs(options.secrets),
+        budget: BRIDGE_REDACTION_BUDGET,
+      });
+      if (checked.text !== chunk.data || checked.truncated) {
+        throw localExecutionError("resource_unavailable", "Resource unavailable", {
+          source: "local",
+          stage: "validation",
+        });
+      }
+      // Resource bytes consume the same per-execution response budget as API
+      // bytes, but never the request count or HTTP-attempt count.
+      runtime.chargeResponse(Buffer.byteLength(JSON.stringify(chunk), "utf8"));
+      onRead();
+      return chunk;
     },
   };
 }
@@ -1116,22 +1240,48 @@ function formatResult(
     readonly termination?: ExecutionTermination;
     readonly truncate?: boolean;
     readonly secrets?: readonly string[];
+    readonly resources?: ResourceReadOptions;
+    readonly readOccurred?: boolean;
   },
 ): FormattedOutput {
-  return formatAndTruncateOutput({
+  const counts = {
     instance: instanceName,
     mode,
-    ok: result.ok,
-    ...(result.ok && result.value !== undefined ? { value: result.value } : {}),
-    logs: collectLogs(result.output),
-    ...(result.ok ? {} : { error: scriptErrorPayload(result) }),
     ...(extras.requestCount === undefined ? {} : { requestCount: extras.requestCount }),
     ...(extras.httpAttempts === undefined ? {} : { httpAttempts: extras.httpAttempts }),
     ...(extras.executionSummary === undefined ? {} : { executionSummary: extras.executionSummary }),
     ...(extras.termination === undefined ? {} : { termination: extras.termination }),
     ...(extras.truncate === undefined ? {} : { truncate: extras.truncate }),
     ...(extras.secrets === undefined ? {} : { secrets: extras.secrets }),
-  });
+  } as const;
+  const input = {
+    ...counts,
+    ok: result.ok,
+    ...(result.ok && result.value !== undefined ? { value: result.value } : {}),
+    logs: collectLogs(result.output),
+    ...(result.ok ? {} : { error: scriptErrorPayload(result) }),
+    ...(extras.resources === undefined
+      ? {}
+      : { resources: { ...extras.resources, allowOffload: !extras.readOccurred } }),
+  };
+  const formatted = formatAndTruncateOutput(input);
+  if (
+    result.ok &&
+    extras.readOccurred === true &&
+    formatted.structuredContent["truncated"] === true
+  ) {
+    return formatAndTruncateOutput({
+      ...counts,
+      ok: false,
+      logs: collectLogs(result.output),
+      error: {
+        kind: "resource_read_output_limit",
+        message:
+          "Resource read output cannot be returned intact; return a smaller projection without media",
+      },
+    });
+  }
+  return formatted;
 }
 
 function formatUnexpectedError(

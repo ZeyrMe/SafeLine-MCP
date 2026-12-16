@@ -23,6 +23,17 @@ const MODERN_ENVELOPE = {
   },
 };
 const UNKNOWN_TOOL = "safeline_private_canary_0123456789abcdef";
+const SESSION_REQUESTS = {
+  probe: ["none"],
+  legacy: ["none", "tools/call"],
+  modern: [
+    "tools/list",
+    "tools/call",
+    "resources/list",
+    "resources/templates/list",
+    "resources/read",
+  ],
+} as const;
 
 const SWAGGER = {
   swagger: "2.0",
@@ -67,6 +78,7 @@ async function readEvents(logDir: string): Promise<Record<string, unknown>[]> {
     if (!file.endsWith(".jsonl")) continue;
     const content = await readFile(path.join(logDir, file), "utf8");
     expect(content).not.toContain(UNKNOWN_TOOL);
+    expect(content).not.toContain("safeline-resource://");
     events.push(
       ...content
         .split("\n")
@@ -81,8 +93,8 @@ describe("local diagnostics JSONL", () => {
   for (const conventional of [false, true]) {
     const mode = conventional ? "conventional" : "Code Mode";
     for (const opening of ["probe", "legacy", "modern"] as const) {
-      for (const call of opening === "probe" ? [false] : [false, true]) {
-        it(`records only negotiated sessions (${mode}, ${opening}, call=${call})`, async () => {
+      for (const method of SESSION_REQUESTS[opening]) {
+        it(`records only negotiated sessions (${mode}, ${opening}, ${method})`, async () => {
           const logRoot = await mkdtemp(path.join(homedir(), ".safeline-session-"));
           const logDir = path.join(logRoot, "logs");
           let upstream: SyntheticSafeLineServer | undefined;
@@ -101,7 +113,8 @@ describe("local diagnostics JSONL", () => {
                 ...(conventional ? ["--codemode=false"] : []),
               ],
             });
-            for (let probe = 0; probe < 2; probe += 1) {
+            const probes = method.startsWith("resources/") ? 0 : 2;
+            for (let probe = 0; probe < probes; probe += 1) {
               const discovery = await child.request("server/discover", MODERN_ENVELOPE);
               expect(discovery.result).toMatchObject({ resultType: "complete" });
             }
@@ -113,19 +126,29 @@ describe("local diagnostics JSONL", () => {
               });
               expect(initialized.result).toMatchObject({ protocolVersion: "2025-11-25" });
               await child.notify("notifications/initialized");
-            } else if (opening === "modern" && !call) {
-              const listed = await child.request("tools/list", MODERN_ENVELOPE);
-              expect(listed.result).toMatchObject({ resultType: "complete" });
             }
-            if (call) {
-              const response = await child.request("tools/call", {
+            if (method === "tools/call") {
+              const response = await child.request(method, {
                 ...(opening === "modern" ? MODERN_ENVELOPE : {}),
                 name: conventional ? UNKNOWN_TOOL : "instances",
                 arguments: {},
               });
               expect(response.error).toBeUndefined();
               if (conventional) expect(response.result).toMatchObject({ isError: true });
+            } else if (method === "resources/read") {
+              const response = await child.request(method, {
+                ...MODERN_ENVELOPE,
+                uri: `safeline-resource://${"a".repeat(48)}`,
+              });
+              expect(response.error).toMatchObject({
+                code: -32602,
+                data: { code: "resource_unavailable" },
+              });
+            } else if (method !== "none") {
+              const listed = await child.request(method, MODERN_ENVELOPE);
+              expect(listed.result).toMatchObject({ resultType: "complete" });
             }
+            expect(upstream.apiRequests).toHaveLength(0);
             child.closeStdin();
             expect(await child.waitForExit()).toEqual({ code: 0, signal: null });
             child.assertProtocolClean();
@@ -144,6 +167,7 @@ describe("local diagnostics JSONL", () => {
             }
             const starts = events.filter((event) => event["eventName"] === "call.start");
             const ends = events.filter((event) => event["eventName"] === "call.end");
+            const call = method === "tools/call" || method === "resources/read";
             expect(starts).toHaveLength(call ? 1 : 0);
             expect(ends).toHaveLength(call ? 1 : 0);
             if (call) {
@@ -151,7 +175,12 @@ describe("local diagnostics JSONL", () => {
               const callId = starts[0]?.["callId"];
               expect(sessionId).toBeTypeOf("string");
               expect(callId).toBeTypeOf("string");
-              const tool = conventional ? "unknown" : "instances";
+              const tool =
+                method === "resources/read"
+                  ? "resources_read"
+                  : conventional
+                    ? "unknown"
+                    : "instances";
               expect(starts[0]).toMatchObject({
                 sessionId,
                 tool,
@@ -163,6 +192,20 @@ describe("local diagnostics JSONL", () => {
                 tool,
                 parentId: starts[0]?.["eventId"],
               });
+              if (method === "resources/read") {
+                expect(events.filter((event) => event["callId"] === callId)).toMatchObject([
+                  { eventName: "call.start" },
+                  {
+                    eventName: "resource.activity",
+                    sessionId,
+                    parentId: starts[0]?.["eventId"],
+                    action: "read",
+                    outcome: "unavailable",
+                  },
+                  { eventName: "output.end", dropped: false },
+                  { eventName: "call.end", outcome: "failure" },
+                ]);
+              }
             }
           } finally {
             try {

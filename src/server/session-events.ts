@@ -17,7 +17,14 @@ export function observeSession(
     if (revision !== undefined) session.negotiate(revision);
   };
   server.oninitialized = observe;
-  for (const method of ["ping", "tools/list", "tools/call"]) {
+  for (const method of [
+    "ping",
+    "tools/list",
+    "tools/call",
+    "resources/list",
+    "resources/templates/list",
+    "resources/read",
+  ]) {
     server.use(method, (request, context, next) => {
       observe();
       return next(request, context);

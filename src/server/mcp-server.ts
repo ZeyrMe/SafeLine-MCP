@@ -12,16 +12,23 @@ import {
 import { executionFailurePayload } from "../execution/results.js";
 import type { InstanceManager } from "../instances/manager.js";
 import {
+  type CallScope,
   endCall,
   recordHostDiagnostic,
   recordOutput,
+  recordResource,
+  type SessionScope,
   startCall,
   toEventTermination,
-  type CallScope,
-  type SessionScope,
 } from "../observability/context.js";
 import { PACKAGE_VERSION } from "../version.js";
 import { createConventionalMcpServer } from "./conventional-server.js";
+import {
+  attachResourceLifecycle,
+  createResourceSession,
+  installResourceHandlers,
+  resourceLinkBlocks,
+} from "./resources.js";
 import { observeSession } from "./session-events.js";
 import { ToolCallTracker } from "./tool-call-tracker.js";
 
@@ -32,6 +39,8 @@ export interface CreateSafeLineMcpServerOptions {
   readonly maxConcurrentCalls?: number;
   readonly maxQueuedCalls?: number;
   readonly queueWaitTimeoutMs?: number;
+  /** When false, final execute results are not offloaded into resources. Reads remain available. */
+  readonly outputResources?: boolean;
   readonly callTracker?: ToolCallTracker;
   /** Event id of this process's `process.start`, used as the session's causal parent. */
   readonly processStartEventId?: string;
@@ -52,7 +61,8 @@ function buildServerInstructions(manager: InstanceManager): string {
     "1. Call instances() to inspect instance health, permission level (readonly or full), and available operation counts.",
     "2. Call search({ instance?, code, truncate? }) with an async JS function body (no network access): start with `await safeline.catalog(filter?)` to locate endpoints, then `await safeline.operation(method, path)` to inspect exact parameter/request/response schemas (or `await safeline.schema()` for full schema).",
     "3. Call execute({ instance?, code, truncate? }) with an async JS function body calling `await safeline.request({ method, path, query?, body?, headers? })`. Prefer native API query filters/pagination declared in the schema, project/aggregate in JS, and return only needed fields. Use `await runtime.sleep(ms)` for bounded in-execution sampling and `await runtime.budget()` for a read-only budget snapshot; neither is a background task or cross-call scheduler.",
-    "4. Empty arrays/null are successful data; `truncated: true` means local output was cut. Failures include source/stage/dispatch/outcome and retry guidance. `executionSummary` retains observed sibling success, local non-dispatch, unknown results, and unsettled requests; use text() before risky work if partial results matter. Never replay a write when outcome is unknown. A caught request Error exposes sanitized `error.detail`; inspect `safeline.operation()` before correcting parameters.",
+    "4. Large permitted execute results can include a host-generated `resources` table. Recover retained bytes with `await artifact.read({ uri, offset?, length? })`; each Base64 chunk decodes independently and reads never repeat the upstream request.",
+    "5. Empty arrays/null are successful data; `truncated: true` means local output was cut. Failures include source/stage/dispatch/outcome and retry guidance. `executionSummary` retains observed sibling success, local non-dispatch, unknown results, and unsettled requests; use text() before risky work if partial results matter. Never replay a write when outcome is unknown. A caught request Error exposes sanitized `error.detail`; inspect `safeline.operation()` before correcting parameters.",
     "Readonly instances allow only audited non-mutating operations; auth/token/user/TOTP/license/private-key endpoints are denied in all modes.",
   ].join("\n");
 }
@@ -141,6 +151,9 @@ export function createSafeLineMcpServer(
       ...(options.queueWaitTimeoutMs === undefined
         ? {}
         : { queueWaitTimeoutMs: options.queueWaitTimeoutMs }),
+      ...(options.outputResources === undefined
+        ? {}
+        : { outputResources: options.outputResources }),
       ...(options.processStartEventId === undefined
         ? {}
         : { processStartEventId: options.processStartEventId }),
@@ -172,6 +185,9 @@ export function createSafeLineMcpServer(
     "codemode",
     options.processStartEventId,
   );
+  const resourceSession = createResourceSession(manager);
+  attachResourceLifecycle(server.server, resourceSession);
+  installResourceHandlers(server.server, resourceSession, session, manager.secretRefs);
 
   const allReadonly = manager.instanceNames.every(
     (name) => manager.getPermission(name) === "readonly",
@@ -343,6 +359,14 @@ export function createSafeLineMcpServer(
         }
 
         try {
+          const resources = {
+            session: resourceSession,
+            instance: resolvedInstance,
+            signal: ctx.mcpReq.signal,
+            observe: (fact: Parameters<typeof recordResource>[1]) =>
+              recordResource(call.scope, fact),
+            secrets: manager.secrets,
+          };
           const result = await runExecuteSandbox({
             instanceName: resolvedInstance,
             code: args.code,
@@ -359,6 +383,8 @@ export function createSafeLineMcpServer(
             signal: ctx.mcpReq.signal,
             ...(options.workerPool === undefined ? {} : { workerPool: options.workerPool }),
             secrets: manager.secrets,
+            resourceRead: resources,
+            ...(options.outputResources === false ? {} : { outputResources: resources }),
           });
           recordOutput(call.scope, {
             truncated: result.structuredContent["truncated"] === true,
@@ -378,7 +404,10 @@ export function createSafeLineMcpServer(
           );
           return {
             isError: result.isError,
-            content: [{ type: "text", text: result.text }],
+            content: [
+              { type: "text", text: result.text },
+              ...resourceLinkBlocks(server.server, result.structuredContent),
+            ],
             structuredContent: result.structuredContent,
           };
         } catch (error) {

@@ -26,6 +26,7 @@ import {
   toEventTermination,
 } from "../observability/context.js";
 import { disabledRecorder, type EventRecorder } from "../observability/record.js";
+import { ResourceStore } from "../resources/store.js";
 import { serializeConventionalPath } from "../security/parameter-serialization.js";
 import { redactValue, safeErrorText, type SecretRef } from "../security/redaction-policy.js";
 import { RequestGuardError, validateAndPrepareRequest } from "../security/request-guard.js";
@@ -92,6 +93,8 @@ interface ManagedInstance {
 }
 
 export class InstanceManager {
+  /** Shared process quota; every SDK factory invocation creates a separate session. */
+  public readonly resourceStore = new ResourceStore();
   readonly #instances = new Map<string, ManagedInstance>();
   readonly #orderedNames: string[] = [];
   readonly #secrets: string[] = [];
@@ -173,6 +176,12 @@ export class InstanceManager {
       throw new Error(`Unknown instance "${resolved}"`);
     }
     return instance.config.permission;
+  }
+
+  /** Rechecked on resource admission/read; instance configuration is immutable for this manager. */
+  public isResourceAuthorized(name: string): boolean {
+    const instance = this.#instances.get(name);
+    return !this.#closed && instance?.status === "ready" && instance.docsStatus === "loaded";
   }
 
   public async initializeAll(signal?: AbortSignal): Promise<void> {
@@ -649,6 +658,7 @@ export class InstanceManager {
       return;
     }
     this.#closed = true;
+    this.resourceStore.close();
     this.#shutdownController.abort(new Error("InstanceManager closed"));
     await Promise.allSettled(
       this.#orderedNames.map(async (name) => {
