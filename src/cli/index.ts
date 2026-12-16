@@ -22,6 +22,7 @@ import {
 import { setupObservability } from "../observability/setup.js";
 import { safeErrorText, redactValue } from "../security/redaction-policy.js";
 import { createSafeLineMcpServer } from "../server/mcp-server.js";
+import { ToolCallTracker } from "../server/tool-call-tracker.js";
 import type { CliConfig } from "../types/contracts.js";
 import { PACKAGE_VERSION } from "../version.js";
 import { CliExitError, parseCliArgs } from "./config.js";
@@ -63,6 +64,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 
   const manager = new InstanceManager(config.instances, { recorder: observability.recorder });
   const shutdownController = new AbortController();
+  const calls = new ToolCallTracker();
   let handle: StdioServerHandle | undefined;
   let initialization: Promise<void> | undefined;
   let cleanup: Promise<void> | undefined;
@@ -79,6 +81,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       shutdownController.abort(new Error("Shutting down"));
       process.stdin.pause();
       startupChunks.length = 0;
+      const results = await Promise.allSettled([handle?.close(), manager.close(), initialization]);
+      await calls.close();
+      if (results.some((result) => result.status === "rejected")) {
+        process.stderr.write("[safeline-mcp] Shutdown failed\n");
+        process.exitCode = 1;
+      }
       // This is the last event, so it is recorded before the final drain and can
       // only state what was already true. Whether the drain succeeded is reported
       // on stderr below, never claimed here.
@@ -103,12 +111,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       }
       if (flushTimedOut) {
         process.stderr.write("[safeline-mcp] Diagnostic log flush timed out\n");
-      }
-      // The manager also aborts sockets while discovery or handlers are unwinding.
-      const results = await Promise.allSettled([handle?.close(), manager.close(), initialization]);
-      if (results.some((result) => result.status === "rejected")) {
-        process.stderr.write("[safeline-mcp] Shutdown failed\n");
-        process.exitCode = 1;
       }
       resolveDone?.();
     })();
@@ -192,6 +194,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         return createSafeLineMcpServer(manager, {
           version: PACKAGE_VERSION,
           codemode: config.codemode,
+          callTracker: calls,
           ...(processStartEventId === undefined ? {} : { processStartEventId }),
         });
       },

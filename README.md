@@ -321,6 +321,9 @@ error result, records exactly one `output.end`; the attempts of a retried GET ar
 numbered `1`, `2`, and so on. The final `process.end` event reports the persistence
 state observed at shutdown (`off`, `memory`, `file`, or `degraded`); whether the last
 flush succeeded is printed to `stderr`, because the event is written before that flush.
+On stdin EOF or a shutdown signal, discovery and in-flight tool calls are cancelled and awaited
+before `process.end` and the final flush. Returned sandbox errors are not counted as dropped
+output; call events retain host-observed termination classifications, not script-supplied values.
 
 Redaction is applied before model-visible data crosses a trust boundary (QuickJS host bridge,
 tool results, protocol errors) and again defensively at each output boundary. It masks known

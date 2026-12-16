@@ -57,6 +57,7 @@ export interface FormattedOutput {
   readonly isError: boolean;
   readonly text: string;
   readonly structuredContent: Record<string, unknown>;
+  readonly termination?: Pick<ExecutionTermination, "kind" | "source" | "stage">;
 }
 
 interface Size {
@@ -121,7 +122,20 @@ export function formatAndTruncateOutput(input: FormatAndTruncateOutputInput): Fo
   const output = fits(root, maxChars, maxBytes)
     ? root.value
     : truncateEnvelope(root, maxChars, maxBytes);
-  return { isError: !input.ok, text: JSON.stringify(output), structuredContent: output };
+  return {
+    isError: !input.ok,
+    text: JSON.stringify(output),
+    structuredContent: output,
+    ...(input.termination === undefined
+      ? {}
+      : {
+          termination: {
+            kind: input.termination.kind,
+            source: input.termination.source,
+            stage: input.termination.stage,
+          },
+        }),
+  };
 }
 
 function prepareLogs(

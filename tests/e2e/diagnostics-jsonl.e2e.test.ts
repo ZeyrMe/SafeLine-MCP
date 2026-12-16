@@ -7,7 +7,11 @@ import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { describe, expect, it } from "vitest";
-import { createIsolatedChildEnv } from "./helpers/raw-stdio.js";
+import {
+  createIsolatedChildEnv,
+  RawStdioServer,
+  SyntheticSafeLineServer,
+} from "./helpers/raw-stdio.js";
 
 const execFileAsync = promisify(execFile);
 const CLI_ENTRY = path.resolve(process.cwd(), "dist/cli/index.js");
@@ -50,6 +54,95 @@ function startMockSafeLine(): Promise<number> {
 }
 
 describe("local diagnostics JSONL", () => {
+  for (const conventional of [false, true]) {
+    for (const duringDiscovery of [false, true]) {
+      for (const shutdown of ["eof", "SIGTERM"] as const) {
+        it.skipIf(shutdown === "SIGTERM" && process.platform === "win32")(
+          `drains ${duringDiscovery ? "discovery" : "active calls"} before process.end (${conventional ? "conventional" : "Code Mode"}, ${shutdown})`,
+          async () => {
+            const upstream = await SyntheticSafeLineServer.start();
+            const logRoot = await mkdtemp(path.join(homedir(), ".safeline-shutdown-"));
+            const logDir = path.join(logRoot, "logs");
+            let child: RawStdioServer | undefined;
+            try {
+              if (duringDiscovery) upstream.holdSwaggerRequests();
+              child = await RawStdioServer.start({
+                label: "diagnostic-shutdown",
+                args: [
+                  CLI_ENTRY,
+                  "--url",
+                  upstream.url,
+                  "--log=file",
+                  "--log-dir",
+                  logDir,
+                  ...(conventional ? ["--codemode=false"] : []),
+                ],
+              });
+              if (duringDiscovery) {
+                await upstream.waitForSwaggerRequest(() => true);
+              } else {
+                await child.request("initialize", {
+                  protocolVersion: "2025-11-25",
+                  capabilities: {},
+                  clientInfo: { name: "diagnostic-shutdown", version: "1" },
+                });
+                await child.notify("notifications/initialized");
+                const listed = await child.request("tools/list");
+                const tools = (listed.result as { tools: { name: string; description: string }[] })
+                  .tools;
+                const tool = tools.find((entry) =>
+                  entry.description.includes("GET /api/open/events"),
+                );
+                const pending = child.startRequest("tools/call", {
+                  name: conventional ? tool?.name : "execute",
+                  arguments: conventional
+                    ? { query: { page: 999 } }
+                    : {
+                        code: 'return await safeline.request({ method: "GET", path: "/api/open/events", query: { page: 999 } });',
+                      },
+                });
+                void pending.response.catch(() => undefined);
+                await upstream.waitForApiRequest((request) => request.query["page"] === "999");
+              }
+              if (shutdown === "eof") child.closeStdin();
+              else expect(child.kill(shutdown)).toBe(true);
+              expect(await child.waitForExit()).toEqual({ code: 0, signal: null });
+              child.assertProtocolClean();
+              const events: Record<string, unknown>[] = [];
+              for (const file of await readdir(logDir)) {
+                if (!file.endsWith(".jsonl")) continue;
+                const content = await readFile(path.join(logDir, file), "utf8");
+                events.push(
+                  ...content
+                    .split("\n")
+                    .filter(Boolean)
+                    .map((line) => JSON.parse(line) as Record<string, unknown>),
+                );
+              }
+              const names = events.map((event) => event["eventName"]);
+              expect(names.at(-1)).toBe("process.end");
+              expect(names.filter((name) => name === "process.end")).toHaveLength(1);
+              if (duringDiscovery) {
+                expect(names).toContain("discovery.end");
+              } else {
+                expect(names).toContain("http.attempt.end");
+                expect(names).toContain("operation.end");
+                expect(names).toContain("call.end");
+              }
+            } finally {
+              try {
+                await child?.stop();
+              } finally {
+                await upstream.close();
+                await rm(logRoot, { recursive: true, force: true });
+              }
+            }
+          },
+        );
+      }
+    }
+  }
+
   it("writes correlated safe events and never writes secrets", async () => {
     const token = "sk-synthetic-e2e-observability-token";
     process.env["OBS_E2E_TOKEN"] = token;

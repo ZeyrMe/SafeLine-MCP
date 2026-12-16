@@ -149,6 +149,63 @@ Verified non-destructively (`--permission readonly` and read-only `GET` queries 
 
 ## Measured Benchmarks (Local Baseline)
 
+### Observability Overhead (#9 / #12)
+
+Measured on 2026-12-16 with Node.js `24.22.3`, macOS `darwin/arm64`, without coverage or
+concurrent test workers. Baseline: `main` at `c8af7e592275`; candidate: PR #32 `aef6458` plus
+the shutdown/termination fixes. `scripts/benchmark-observability.mjs` alternates baseline and
+candidate formatter order, uses 10 warmups and 40 samples, and checks serialized output and
+credential suppression. It measures the existing public formatter including redaction and
+truncation, rather than claiming an isolated regex cost.
+
+| Formatter fixture       | Baseline median / P95 | Candidate median / P95 |
+| ----------------------- | --------------------: | ---------------------: |
+| Small WAF result        |    0.0075 / 0.0110 ms |     0.0232 / 0.0514 ms |
+| 1,000 WAF rules         |    1.5193 / 1.6802 ms |     6.5855 / 7.0145 ms |
+| Credential-shaped error |    0.0027 / 0.0030 ms |     0.0099 / 0.0118 ms |
+
+This is a real CPU regression in exchange for broader bounded redaction, not a performance win.
+The large fixture remains below the existing 20 ms P95 output gate on this machine. Different
+machines and payloads need their own measurement; these samples do not establish production
+latency or leakage coverage beyond the asserted canary.
+
+The same script records seven core lifecycle events per simulated call, with real host ID
+generation, validation and default retention limits. Memory is exercised at steady capacity.
+`off` runs the same scope-building path with recording disabled. File mode uses ten calls per
+batch to stay within the default 256-event queue, writes real files under a unique user-home
+scratch directory, checks zero sink loss, drains and removes them. Fifty such batches include
+the ten warmups. No HTTP or QuickJS work is included in these event-only timings.
+
+| Mode                             | Host time per call: median / P95 | File drain per ten-call batch: median / P95 |
+| -------------------------------- | -------------------------------: | ------------------------------------------: |
+| off                              |               0.0039 / 0.0049 ms |                                           — |
+| memory                           |               0.0500 / 0.0587 ms |                                           — |
+| file (includes memory retention) |               0.0590 / 0.0648 ms |                         9.3857 / 13.4065 ms |
+
+The host columns are batch-normalized costs, not individual-call tail latency. The file drain
+includes queued writes, first-segment setup, sync and close; it is not a sustained throughput or
+rotation benchmark. Retention limits are tested separately. No Pino/Winston/OTel runtime was
+installed for comparison; [ADR 0001](adr/0001-local-diagnostics.md) distinguishes dependency
+evaluation from measured project overhead. `package.json` and `pnpm-lock.yaml` are unchanged
+against the baseline, so the implementation adds zero resolved runtime dependencies.
+
+To reproduce with already-installed project dependencies and Node 24 (no baseline checkout or
+dependency installation is needed):
+
+```sh
+corepack pnpm run build
+baseline_dir=$(mktemp -d)
+trap 'rm -rf "$baseline_dir"' EXIT
+git archive c8af7e592275 src tsconfig.json tsconfig.build.json package.json | tar -x -C "$baseline_dir"
+ln -s "$PWD/node_modules" "$baseline_dir/node_modules"
+corepack pnpm exec tsc -p "$baseline_dir/tsconfig.build.json"
+node scripts/benchmark-observability.mjs "$baseline_dir/dist"
+```
+
+Omit the argument to measure the current build's formatter and event modes alone. This is an
+opt-in diagnostic benchmark, not a new timing gate. Record the baseline commit and candidate
+revision beside results when repeating it.
+
 Measured on **macOS `darwin/arm64`**, **Node.js `v24.13.0`**, using the complete SafeLine `v9.4.7` Swagger 2.0 specification (`156` paths, `236` operations, `270` definitions -> `83 readonly` / `79 full` / `74 denied`, `162` exposed in `full` mode). Token counts are estimated via `UTF-8 JSON bytes / 4` (`approx_chars_div_4`).
 
 The static whitelist now audits `256` operations across versions (`236` from `v9.4.7` plus `20` historical entries, see [API Audit](api-audit.md)). These baselines stay unchanged because they measure one `v9.4.7` document: an instance exposes only the intersection of its own live Swagger document and the whitelist, so the 20 historical operations are absent from this fixture and `162` remains the exposed count.

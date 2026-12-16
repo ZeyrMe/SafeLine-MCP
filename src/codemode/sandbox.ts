@@ -431,13 +431,30 @@ export async function runSearchSandbox(options: RunSearchSandboxOptions): Promis
       ),
     );
     executionController.abort();
+    const termination = resultTermination(result);
     return formatResult("search", options.instanceName, result, {
+      ...(termination === undefined ? {} : { termination }),
       ...(options.truncate === undefined ? {} : { truncate: options.truncate }),
       ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
     });
   } catch (error) {
     executionController.abort();
-    return formatUnexpectedError("search", options.instanceName, error, options);
+    return formatUnexpectedError(
+      "search",
+      options.instanceName,
+      error,
+      options,
+      options.signal?.aborted
+        ? {
+            termination: {
+              kind: "aborted",
+              source: "cancellation",
+              stage: "request",
+              message: "Search cancelled",
+            },
+          }
+        : undefined,
+    );
   } finally {
     executionController.abort();
     if (sandbox !== undefined) {
@@ -1124,9 +1141,9 @@ function formatUnexpectedError(
     readonly secrets?: readonly string[];
   },
   counts?: {
-    readonly requestCount: number;
-    readonly httpAttempts: number;
-    readonly executionSummary: ExecutionSummary;
+    readonly requestCount?: number;
+    readonly httpAttempts?: number;
+    readonly executionSummary?: ExecutionSummary;
     readonly termination?: ExecutionTermination;
     readonly failure?: ApiExecutionFailure;
   },

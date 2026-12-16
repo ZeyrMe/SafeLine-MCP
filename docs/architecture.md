@@ -74,6 +74,10 @@ There are no extensions, approval callbacks, resources, exporters or event stora
 
 ### Shared Redaction and Local Diagnostics (#9 / #12)
 
+Dependency selection, native SDK coverage and tradeoffs are recorded in
+[ADR 0001](adr/0001-local-diagnostics.md); reproducible costs are in
+[observability overhead](testing-and-performance.md#observability-overhead-9--12).
+
 `src/security/redaction-policy.ts` is the single redaction implementation. `redact.ts` keeps the
 existing export names as thin adapters, and `src/security/redact.ts`, `results.ts`, the OpenAPI
 converter, conventional metadata, the Code Mode output formatter, and the CLI wire-error path all
@@ -118,7 +122,13 @@ Discovery traffic is counted only as `discovery.*`, never as an operation or att
 `session.negotiated` is parented to the `process.start` event of the same process.
 
 `process.end` is the last event of a process, so it is recorded before the final drain and cannot
-report whether that drain succeeded. Its `sinkState` field therefore only states what was already
+report whether that drain succeeded. Shutdown first closes serving and clients to cancel work,
+awaits discovery and tracked tool handlers in both modes, and only then records `process.end`
+and closes diagnostics. The tracker is process-owned, so discarding a negotiation probe does not
+stop shared work. Sandbox termination classifications travel separately from formatted business
+output; a returned error is not a dropped output, and script-created values cannot supply the
+host termination metadata used by `call.end`.
+Its `sinkState` field therefore only states what was already
 true when it was recorded: `off` (optional retention disabled), `memory` (no persistence
 configured), `file` (the JSONL sink had lost nothing), or `degraded` (the sink had already dropped
 or failed to write events). "Lost" covers every way the sink can lose an event, including a full

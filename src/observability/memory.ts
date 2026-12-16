@@ -1,10 +1,7 @@
 import { Buffer } from "node:buffer";
 import type { RuntimeEvent } from "./events.js";
 
-/**
- * Minimal structural sink contract. Agent B's recorder exports the same shape;
- * this local copy keeps the storage modules independent of the recorder module.
- */
+/** Minimal sink contract independent of the recorder implementation. */
 export interface EventSink {
   push(event: RuntimeEvent): void;
 }

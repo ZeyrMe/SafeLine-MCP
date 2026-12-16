@@ -1,6 +1,6 @@
 import { Client } from "@modelcontextprotocol/client";
-import { InMemoryTransport } from "@modelcontextprotocol/server";
-import { describe, expect, it } from "vitest";
+import { InMemoryTransport, McpServer } from "@modelcontextprotocol/server";
+import { describe, expect, it, vi } from "vitest";
 import { WorkerPool } from "../../src/codemode/sandbox.js";
 import { InstanceManager } from "../../src/instances/manager.js";
 import { recordProcessStart } from "../../src/observability/context.js";
@@ -157,6 +157,34 @@ function expectOneOutputPerCall(events: readonly RuntimeEvent[]): void {
 }
 
 describe("server call events", () => {
+  it("records native SDK warnings without retaining SDK arguments", async () => {
+    const collected = collector();
+    const manager = new InstanceManager([makeConfig()], {
+      clientFactory: () => fakeClient(),
+      recorder: new EventRecorder({ sinks: [collected.sink] }),
+    });
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const server = createSafeLineMcpServer(manager);
+    try {
+      if (!(server instanceof McpServer)) throw new Error("Expected Code Mode server");
+      server.registerTool(`invalid name ${TOKEN}`, {}, async () => ({ content: [] }));
+      const warnings = collected.events().filter((event) => event.eventName === "host.diagnostic");
+      expect(warnings.length).toBeGreaterThan(0);
+      expect(warnings).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ diagnostic: "sdk.warning", level: "warn" }),
+        ]),
+      );
+      expect(JSON.stringify(warnings)).not.toContain(TOKEN);
+      expect(stderr).toHaveBeenCalledWith("[safeline-mcp] SDK warning\n");
+      expect(JSON.stringify(stderr.mock.calls)).not.toContain(TOKEN);
+    } finally {
+      stderr.mockRestore();
+      await server.close();
+      await manager.close();
+    }
+  });
+
   it("links session.negotiated to process.start in both modes", async () => {
     for (const codemode of [true, false]) {
       const harness = await connect(codemode);
@@ -215,6 +243,56 @@ describe("server call events", () => {
       });
       expect(result.isError).toBe(true);
       expectOneOutputPerCall(harness.events());
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it("preserves budget termination without marking a returned error as dropped", async () => {
+    const harness = await connect(true);
+    try {
+      const result = await harness.client.callTool({
+        name: "execute",
+        arguments: { code: "await runtime.sleep(15001); return 1;" },
+      });
+      expect(result.isError).toBe(true);
+      const structured = result.structuredContent as Record<string, unknown> | undefined;
+      expect(structured?.["termination"]).toMatchObject({
+        kind: "wait_budget_exceeded",
+        source: "budget",
+        stage: "budget",
+      });
+      const events = harness.events();
+      expectOneOutputPerCall(events);
+      expect(events.find((event) => event.eventName === "call.end")).toMatchObject({
+        outcome: "failure",
+        termination: {
+          kind: "wait_budget_exceeded",
+          source: "budget",
+          stage: "budget",
+        },
+      });
+      const output = events.find((event) => event.eventName === "output.end");
+      expect(output?.outputBytes).toBe(Buffer.byteLength(textOf(result), "utf8"));
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it("does not accept script-supplied termination as host metadata", async () => {
+    const harness = await connect(true);
+    try {
+      const result = await harness.client.callTool({
+        name: "execute",
+        arguments: {
+          code: 'return { termination: { kind: "timeout", source: "sandbox", stage: "script" } };',
+        },
+      });
+      expect(result.isError).toBe(false);
+      expectOneOutputPerCall(harness.events());
+      const callEnd = harness.events().find((event) => event.eventName === "call.end");
+      expect(callEnd).toMatchObject({ outcome: "success" });
+      expect(callEnd).not.toHaveProperty("termination");
     } finally {
       await harness.cleanup();
     }
