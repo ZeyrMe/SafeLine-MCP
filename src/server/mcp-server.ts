@@ -16,13 +16,13 @@ import {
   recordHostDiagnostic,
   recordOutput,
   startCall,
-  startSession,
   toEventTermination,
   type CallScope,
   type SessionScope,
 } from "../observability/context.js";
 import { PACKAGE_VERSION } from "../version.js";
 import { createConventionalMcpServer } from "./conventional-server.js";
+import { observeSession } from "./session-events.js";
 import { ToolCallTracker } from "./tool-call-tracker.js";
 
 export interface CreateSafeLineMcpServerOptions {
@@ -85,7 +85,7 @@ function beginCall(session: SessionScope, toolName: string): ObservedCall {
   const started = startCall(session, toolName);
   return {
     scope: started.scope,
-    tool: started.tool ?? "instances",
+    tool: started.tool,
     startedAtMs: performance.now(),
   };
 }
@@ -166,12 +166,12 @@ export function createSafeLineMcpServer(
       },
     },
   );
-  const session = startSession(manager.recorder, {
-    toolMode: "codemode",
-    ...(options.processStartEventId === undefined
-      ? {}
-      : { processStartEventId: options.processStartEventId }),
-  });
+  const session = observeSession(
+    server.server,
+    manager.recorder,
+    "codemode",
+    options.processStartEventId,
+  );
 
   const allReadonly = manager.instanceNames.every(
     (name) => manager.getPermission(name) === "readonly",

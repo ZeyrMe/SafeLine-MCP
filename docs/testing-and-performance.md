@@ -78,13 +78,17 @@ covers the strict event validator, recorder correlation/sequence behavior, the b
 buffer, JSONL rotation/retention/fault isolation, and platform log-path safety with an injectable
 file-system port. `tests/observability/integration.test.ts` runs the real manager and both server
 adapters to prove one correlated `call` -> `operation` -> `http.attempt` chain, zero attempts for
-rejected operations, and monotonic sequence numbers.
+rejected operations, and monotonic sequence numbers. `tests/observability/server-events.test.ts`
+checks both tool modes against two instances, linking each operation and HTTP attempt to its
+discovery ID without logging the instance name.
 
 `tests/e2e/diagnostics-jsonl.e2e.test.ts` spawns the built CLI with `--log=file` against a loopback
 mock, drives a real Code Mode tool call, then parses the actual JSONL output. It asserts the
 expected event family is present and scans the raw bytes for the configured synthetic token and
-credential shapes; the request path must not appear. The default `memory` and `off` modes are
-asserted to create no log directory.
+credential shapes; the request path must not appear. Both modes also exercise repeated probes,
+legacy fallback, and modern listing or direct calls. The JSONL must contain zero sessions for
+probes alone, one for the selected revision, and no unregistered conventional tool name.
+The default `memory` and `off` modes are asserted to create no log directory.
 
 File-logging fixtures create unique scratch directories beneath the host user's home and remove
 them after each test. The log-path safety checks reject temporary directories and symlink

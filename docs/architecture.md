@@ -69,7 +69,9 @@ and emits a fixed warning on stderr; serving `onerror` also emits fixed diagnost
 arguments are not written. The public wire transport sanitizes JSON-RPC error messages/data using
 the existing redaction core while preserving their RPC codes. This covers errors produced by
 both the serving entry and SDK Server; it leaves negotiation, validation and normal results to
-the SDK and the existing business pipeline. No protocol middleware is installed.
+the SDK and the existing business pipeline. The session observer uses pass-through SDK middleware
+for `ping`, `tools/list`, and `tools/call`. It forwards the request and context unchanged and
+does not inspect arguments, results, or caller metadata.
 There are no extensions, approval callbacks, resources, exporters or event storage registered here.
 
 ### Shared Redaction and Local Diagnostics (#9 / #12)
@@ -123,7 +125,13 @@ per-attempt records always agree with `operation.end.httpAttempts`. Every call t
 result, including error results, records exactly one `output.end` whose byte count is the text
 actually delivered.
 Discovery traffic is counted only as `discovery.*`, never as an operation or attempt.
-`session.negotiated` is parented to the `process.start` event of the same process.
+`session.negotiated` is parented to `process.start`. Each SDK instance reserves an opaque ID, but
+only records the session once the SDK reports a negotiated revision at legacy `oninitialized` or
+the first observed non-probe request. Repeated `server/discover` probes alone produce no session;
+fallback to legacy therefore records only the selected revision. When adding an SDK request handler
+that can open a modern session, include its method in `src/server/session-events.ts`.
+Conventional call events use the registered tool definition or the fixed label `unknown`, never
+an unregistered name supplied by the client, even if it matches the generated naming pattern.
 
 `process.end` is the last event of a process, so it is recorded before the final drain and cannot
 report whether that drain succeeded. Shutdown first closes serving and clients to cancel work,
