@@ -1,4 +1,6 @@
+import { performance } from "node:perf_hooks";
 import {
+  type ApiExecutionFailure,
   asApiExecutionError,
   isApiExecutionError,
   localExecutionError,
@@ -11,8 +13,21 @@ import {
   toSanitizedSchemaDocument,
 } from "../openapi/converter.js";
 import { discoverSwaggerDocument } from "../openapi/discovery.js";
+import {
+  type AttemptScope,
+  type CallScope,
+  endAttempt,
+  endDiscovery,
+  endOperation,
+  type OperationScope,
+  startAttempt,
+  startDiscovery,
+  startOperation,
+  toEventTermination,
+} from "../observability/context.js";
+import { disabledRecorder, type EventRecorder } from "../observability/record.js";
 import { serializeConventionalPath } from "../security/parameter-serialization.js";
-import { formatSafeError, redactObjectFields, redactSecretsInValue } from "../security/redact.js";
+import { redactValue, safeErrorText, type SecretRef } from "../security/redaction-policy.js";
 import { RequestGuardError, validateAndPrepareRequest } from "../security/request-guard.js";
 import { resolveWhitelistTier } from "../security/whitelist.js";
 import { createSafeLineClient } from "../transport/http-client.js";
@@ -33,8 +48,14 @@ import type {
 
 type ClientFactory = (config: InstanceConfig) => SafeLineClient;
 
+// Matches the transport response cap (4 MiB): legitimate large responses are
+// narrowed by the caller's output budget, not collapsed by the redactor.
+const RESPONSE_TEXT_BUDGET_CHARS = 4 * 1024 * 1024;
+
 export interface InstanceManagerOptions {
   readonly clientFactory?: ClientFactory;
+  /** Process-owned recorder. Omitted in unit tests and library embedding. */
+  readonly recorder?: EventRecorder;
 }
 
 export interface ExecutedApiResult {
@@ -61,13 +82,17 @@ interface ManagedInstance {
   availableOperations: number;
   error: string | undefined;
   inFlightInit: Promise<void> | undefined;
+  /** Host-generated opaque id used by diagnostic events; never the configured name. */
+  readonly observabilityId: string;
 }
 
 export class InstanceManager {
   readonly #instances = new Map<string, ManagedInstance>();
   readonly #orderedNames: string[] = [];
   readonly #secrets: string[] = [];
+  readonly #secretRefs: readonly SecretRef[];
   readonly #shutdownController = new AbortController();
+  readonly #recorder: EventRecorder;
   #closed = false;
 
   public constructor(configs: readonly InstanceConfig[], options: InstanceManagerOptions = {}) {
@@ -75,6 +100,7 @@ export class InstanceManager {
       throw new Error("At least one instance configuration is required");
     }
     const clientFactory = options.clientFactory ?? ((config) => createSafeLineClient(config));
+    this.#recorder = options.recorder ?? disabledRecorder();
 
     for (const config of configs) {
       if (this.#instances.has(config.name)) {
@@ -96,8 +122,22 @@ export class InstanceManager {
         availableOperations: 0,
         error: undefined,
         inFlightInit: undefined,
+        observabilityId: this.#recorder.newId(),
       });
     }
+    this.#secretRefs = [...new Set(this.#secrets.filter((secret) => secret.length > 0))].map(
+      (value, index) => ({ value, id: `instance-${String(index)}` }),
+    );
+  }
+
+  /** The recorder shared by this process, for call scopes created by the servers. */
+  public get recorder(): EventRecorder {
+    return this.#recorder;
+  }
+
+  /** Opaque host-generated id for an instance, or `undefined` when unknown. */
+  public getObservabilityInstanceId(name: string): string | undefined {
+    return this.#instances.get(name)?.observabilityId;
   }
 
   public get instanceNames(): readonly string[] {
@@ -106,6 +146,11 @@ export class InstanceManager {
 
   public get secrets(): readonly string[] {
     return this.#secrets;
+  }
+
+  /** Registered secrets as policy references, for shared redaction call sites. */
+  public get secretRefs(): readonly SecretRef[] {
+    return this.#secretRefs;
   }
 
   public getSecretsForInstance(name: string): readonly string[] {
@@ -239,20 +284,38 @@ export class InstanceManager {
     signal?: AbortSignal,
     onResponseBytes?: (deltaBytes: number) => void,
     onHttpAttempt?: (attempt: number) => void,
+    callScope?: CallScope,
   ): Promise<ExecutedApiResult> {
+    const method = readRequestMethod(rawRequest);
+    const rawOperationKey = readRequestOperationKey(rawRequest);
+    const requestedInstanceId =
+      requestedInstance === undefined
+        ? undefined
+        : this.getObservabilityInstanceId(this.#safeResolve(requestedInstance));
+    const operation =
+      callScope === undefined
+        ? undefined
+        : startOperation(callScope, {
+            method,
+            ...(rawOperationKey === undefined ? {} : { operationKey: rawOperationKey }),
+            ...(requestedInstanceId === undefined ? {} : { instanceId: requestedInstanceId }),
+          });
     let instance: ManagedInstance;
     try {
       instance = await this.#getReadyInstance(requestedInstance, signal);
     } catch (error) {
-      throw asApiExecutionError(error, {
+      const failure = asApiExecutionError(error, {
         secrets: this.#secrets,
         ...(requestedInstance === undefined ? {} : { instance: requestedInstance }),
         source: "instance",
         stage: "selection",
       });
+      this.#recordRejected(operation, failure.detail);
+      throw failure;
     }
     return this.#executeReadyRequest(instance, rawRequest, signal, onResponseBytes, {
       ...(onHttpAttempt === undefined ? {} : { onAttempt: onHttpAttempt }),
+      ...(operation === undefined ? {} : { operation }),
     });
   }
 
@@ -268,49 +331,74 @@ export class InstanceManager {
     },
     signal?: AbortSignal,
     onResponseBytes?: (deltaBytes: number) => void,
+    callScope?: CallScope,
   ): Promise<ExecutedApiResult> {
+    const requestedInstanceId =
+      requestedInstance === undefined
+        ? undefined
+        : this.getObservabilityInstanceId(this.#safeResolve(requestedInstance));
+    const operation =
+      callScope === undefined
+        ? undefined
+        : startOperation(callScope, {
+            method: operationKey.split(" ", 1)[0] as HttpMethod,
+            operationKey,
+            ...(requestedInstanceId === undefined ? {} : { instanceId: requestedInstanceId }),
+          });
+    const rejectWith: (error: unknown) => never = (error): never => {
+      const failure = asApiExecutionError(error, { secrets: this.#secrets });
+      this.#recordRejected(operation, failure.detail);
+      throw failure;
+    };
     let instance: ManagedInstance;
     try {
       instance = await this.#getReadyInstance(requestedInstance, signal);
     } catch (error) {
-      throw asApiExecutionError(error, {
+      const failure = asApiExecutionError(error, {
         secrets: this.#secrets,
         ...(requestedInstance === undefined ? {} : { instance: requestedInstance }),
         source: "instance",
         stage: "selection",
       });
+      rejectWith(failure);
     }
     if (instance.index === undefined) {
-      throw localExecutionError(
-        "instance_unavailable",
-        `Instance "${instance.config.name}" OpenAPI index is unavailable`,
-        { source: "instance", stage: "selection", instance: instance.config.name },
+      rejectWith(
+        localExecutionError(
+          "instance_unavailable",
+          `Instance "${instance.config.name}" OpenAPI index is unavailable`,
+          { source: "instance", stage: "selection", instance: instance.config.name },
+        ),
       );
     }
 
-    const operation = instance.index.byKey.get(operationKey);
-    if (operation === undefined) {
-      throw localExecutionError(
-        "operation_not_allowed",
-        `Operation ${operationKey} is not available on instance "${instance.config.name}"`,
-        {
-          stage: "authorization",
-          instance: instance.config.name,
-          method: operationKey.split(" ", 1)[0] as HttpMethod,
-          path: operationKey.slice(operationKey.indexOf(" ") + 1),
-        },
+    const resolved = instance.index.byKey.get(operationKey);
+    if (resolved === undefined) {
+      rejectWith(
+        localExecutionError(
+          "operation_not_allowed",
+          `Operation ${operationKey} is not available on instance "${instance.config.name}"`,
+          {
+            stage: "authorization",
+            instance: instance.config.name,
+            method: operationKey.split(" ", 1)[0] as HttpMethod,
+            path: operationKey.slice(operationKey.indexOf(" ") + 1),
+          },
+        ),
       );
     }
-    if (instance.config.permission !== "full" && operation.tier !== "readonly") {
-      throw localExecutionError(
-        "permission_denied",
-        `Operation ${operationKey} requires full permission on instance "${instance.config.name}" (readonly instance)`,
-        {
-          stage: "authorization",
-          instance: instance.config.name,
-          method: operation.method,
-          path: operation.path,
-        },
+    if (instance.config.permission !== "full" && resolved.tier !== "readonly") {
+      rejectWith(
+        localExecutionError(
+          "permission_denied",
+          `Operation ${operationKey} requires full permission on instance "${instance.config.name}" (readonly instance)`,
+          {
+            stage: "authorization",
+            instance: instance.config.name,
+            method: resolved.method,
+            path: resolved.path,
+          },
+        ),
       );
     }
 
@@ -322,18 +410,31 @@ export class InstanceManager {
       query = requireObject(input.query, "query", operationKey);
       headers = requireObject(input.headers, "headers", operationKey);
     } catch (error) {
-      throw asApiExecutionError(error, {
-        secrets: this.#secrets,
-        instance: instance.config.name,
-        method: operation.method,
-        path: operation.path,
-      });
+      rejectWith(
+        asApiExecutionError(error, {
+          secrets: this.#secrets,
+          instance: instance.config.name,
+          method: resolved.method,
+          path: resolved.path,
+        }),
+      );
     }
 
-    validateOperationHeaders(headers, operation, operationKey, instance.config.name);
+    try {
+      validateOperationHeaders(headers, resolved, operationKey, instance.config.name);
+    } catch (error) {
+      rejectWith(
+        asApiExecutionError(error, {
+          secrets: this.#secrets,
+          instance: instance.config.name,
+          method: resolved.method,
+          path: resolved.path,
+        }),
+      );
+    }
     let concretePath: string;
     try {
-      const pathNames = new Set(pathTemplateNames(operation.path));
+      const pathNames = new Set(pathTemplateNames(resolved.path));
       for (const name of Object.keys(pathValues)) {
         if (!pathNames.has(name)) {
           throw new Error(
@@ -346,21 +447,23 @@ export class InstanceManager {
           throw new Error(`Required path parameter "${name}" is missing for ${operationKey}`);
         }
       }
-      concretePath = serializeConventionalPath(operation, pathValues);
+      concretePath = serializeConventionalPath(resolved, pathValues);
     } catch (error) {
-      throw asApiExecutionError(error, {
-        secrets: this.#secrets,
-        instance: instance.config.name,
-        method: operation.method,
-        path: operation.path,
-      });
+      rejectWith(
+        asApiExecutionError(error, {
+          secrets: this.#secrets,
+          instance: instance.config.name,
+          method: resolved.method,
+          path: resolved.path,
+        }),
+      );
     }
 
     try {
       return await this.#executeReadyRequest(
         instance,
         {
-          method: operation.method,
+          method: resolved.method,
           path: concretePath,
           ...(Object.keys(query).length === 0 ? {} : { query }),
           ...(Object.keys(headers).length === 0 ? {} : { headers }),
@@ -368,15 +471,20 @@ export class InstanceManager {
         },
         signal,
         onResponseBytes,
-        { expectedOperationKey: operationKey },
+        {
+          expectedOperationKey: operationKey,
+          ...(operation === undefined ? {} : { operation }),
+        },
       );
     } catch (error) {
-      throw asApiExecutionError(error, {
+      const failure = asApiExecutionError(error, {
         secrets: this.#secrets,
         instance: instance.config.name,
-        method: operation.method,
-        path: operation.path,
+        method: resolved.method,
+        path: resolved.path,
       });
+      this.#recordRejected(operation, failure.detail);
+      throw failure;
     }
   }
 
@@ -388,6 +496,7 @@ export class InstanceManager {
     options: {
       readonly expectedOperationKey?: string;
       readonly onAttempt?: (attempt: number) => void;
+      readonly operation?: OperationScope;
     } = {},
   ): Promise<ExecutedApiResult> {
     if (instance.index === undefined) {
@@ -407,7 +516,7 @@ export class InstanceManager {
         allowedTierCheck: resolveWhitelistTier,
       });
     } catch (error) {
-      throw asApiExecutionError(error, {
+      const failure = asApiExecutionError(error, {
         secrets: this.#secrets,
         instance: instance.config.name,
         ...(error instanceof RequestGuardError && error.method !== undefined
@@ -417,12 +526,14 @@ export class InstanceManager {
           ? { path: error.path }
           : {}),
       });
+      this.#recordRejected(options.operation, failure.detail);
+      throw failure;
     }
     if (
       options.expectedOperationKey !== undefined &&
       prepared.operation.operationKey !== options.expectedOperationKey
     ) {
-      throw localExecutionError(
+      const failure = localExecutionError(
         "operation_binding_mismatch",
         `Operation binding mismatch on instance "${instance.config.name}": registered ${options.expectedOperationKey}, resolved ${prepared.operation.operationKey}`,
         {
@@ -431,11 +542,13 @@ export class InstanceManager {
           path: prepared.operation.path,
         },
       );
+      this.#recordRejected(options.operation, failure.detail);
+      throw failure;
     }
 
     const combinedSignal = combineAbortSignals(this.#shutdownController.signal, signal);
     if (combinedSignal.aborted) {
-      throw localExecutionError(
+      const failure = localExecutionError(
         "cancelled",
         `Request aborted for instance "${instance.config.name}" before dispatch`,
         {
@@ -446,9 +559,13 @@ export class InstanceManager {
           path: prepared.operation.path,
         },
       );
+      this.#recordRejected(options.operation, failure.detail);
+      throw failure;
     }
 
     let httpAttempts = 0;
+    let currentAttempt: AttemptScope | undefined;
+    const operationScope = options.operation;
     try {
       const response = await instance.client.request({
         method: prepared.method,
@@ -463,14 +580,41 @@ export class InstanceManager {
           httpAttempts += 1;
           options.onAttempt?.(httpAttempts);
         },
+        ...(operationScope === undefined
+          ? {}
+          : {
+              observation: {
+                onAttemptStart: (attemptNo: number): void => {
+                  if (operationScope !== undefined) {
+                    currentAttempt = startAttempt(operationScope, attemptNo);
+                  }
+                },
+                onAttemptEnd: (facts): void => {
+                  if (currentAttempt === undefined) return;
+                  endAttempt(currentAttempt, facts);
+                },
+              },
+            }),
       });
 
-      const fieldRedacted =
-        prepared.redactResponseFields !== undefined && prepared.redactResponseFields.length > 0
-          ? redactObjectFields(response.data, prepared.redactResponseFields)
-          : response.data;
-      const data = redactSecretsInValue(fieldRedacted, this.#secrets);
+      const data = redactValue(response.data, "business", {
+        secrets: this.#secretRefs,
+        ...(prepared.redactResponseFields === undefined ||
+        prepared.redactResponseFields.length === 0
+          ? {}
+          : { sensitiveFields: prepared.redactResponseFields }),
+        budget: { maxTextChars: RESPONSE_TEXT_BUDGET_CHARS },
+      });
 
+      if (operationScope !== undefined) {
+        endOperation(operationScope, {
+          dispatch: "dispatched",
+          outcome: "success",
+          status: response.status,
+          httpAttempts,
+          responseBytes: response.rawBytes,
+        });
+      }
       return {
         data,
         rawBytes: response.rawBytes,
@@ -478,17 +622,20 @@ export class InstanceManager {
         httpAttempts,
       };
     } catch (error) {
-      if (isApiExecutionError(error)) throw error;
-      throw asApiExecutionError(error, {
-        secrets: this.#secrets,
-        instance: instance.config.name,
-        method: prepared.method,
-        path: prepared.operation.path,
-        source: "transport",
-        stage: "request",
-        dispatch: "unknown",
-        outcome: "unknown",
-      });
+      const failure = isApiExecutionError(error)
+        ? error
+        : asApiExecutionError(error, {
+            secrets: this.#secrets,
+            instance: instance.config.name,
+            method: prepared.method,
+            path: prepared.operation.path,
+            source: "transport",
+            stage: "request",
+            dispatch: "unknown",
+            outcome: "unknown",
+          });
+      this.#recordRejected(operationScope, failure.detail, httpAttempts);
+      throw failure;
     }
   }
 
@@ -506,6 +653,43 @@ export class InstanceManager {
         }
       }),
     );
+  }
+
+  /** Resolves a configured instance name without throwing; used only for opaque event ids. */
+  #safeResolve(name: string): string {
+    try {
+      return this.resolveInstanceName(name);
+    } catch {
+      return name;
+    }
+  }
+
+  /**
+   * Emits the single terminal `operation.end` for a rejected operation using only
+   * #22 failure facts. `httpAttempts` is 0 unless a real transport attempt was counted.
+   */
+  #recordRejected(
+    operation: OperationScope | undefined,
+    detail: ApiExecutionFailure,
+    httpAttempts = 0,
+  ): void {
+    if (operation === undefined) return;
+    endOperation(operation, {
+      dispatch: detail.dispatch,
+      outcome: detail.outcome,
+      ...(detail.status === undefined ? {} : { status: detail.status }),
+      errorKind: detail.kind,
+      httpAttempts,
+      ...(detail.source === "cancellation" || detail.source === "budget"
+        ? {
+            termination: toEventTermination({
+              kind: detail.kind,
+              source: detail.source,
+              stage: detail.stage,
+            }),
+          }
+        : {}),
+    });
   }
 
   async #getReadyInstance(
@@ -548,6 +732,8 @@ export class InstanceManager {
 
     instance.status = "initializing";
     const combinedSignal = combineAbortSignals(this.#shutdownController.signal, signal);
+    const discovery = startDiscovery(this.#recorder, instance.observabilityId);
+    const discoveryStartedAt = performance.now();
 
     const run = (async () => {
       try {
@@ -564,7 +750,10 @@ export class InstanceManager {
           const maxWarnings = 20;
           const emitted = index.warnings.slice(0, maxWarnings);
           for (const warning of emitted) {
-            const safeWarning = formatSafeError(warning, this.#secrets);
+            const safeWarning = safeErrorText(warning, {
+              context: "diagnostic",
+              secrets: this.#secretRefs,
+            });
             const clipped =
               safeWarning.length > 300 ? `${safeWarning.slice(0, 299)}…` : safeWarning;
             process.stderr.write(
@@ -593,13 +782,23 @@ export class InstanceManager {
         instance.status = "ready";
         instance.docsStatus = "loaded";
         instance.error = undefined;
+        endDiscovery(this.#recorder, discovery, {
+          outcome: "success",
+          operationCount: instance.availableOperations,
+          warningCount: index.warnings?.length ?? 0,
+          durationUs: durationUsSince(discoveryStartedAt),
+        });
       } catch (error) {
         instance.index = undefined;
         instance.schemaDocument = undefined;
         instance.availableOperations = 0;
         instance.status = "error";
         instance.docsStatus = "error";
-        instance.error = formatSafeError(error, this.#secrets);
+        instance.error = safeErrorText(error, { context: "diagnostic", secrets: this.#secretRefs });
+        endDiscovery(this.#recorder, discovery, {
+          outcome: combinedSignal.aborted ? "cancelled" : "failure",
+          durationUs: durationUsSince(discoveryStartedAt),
+        });
       } finally {
         instance.inFlightInit = undefined;
       }
@@ -615,6 +814,41 @@ function combineAbortSignals(first: AbortSignal, second?: AbortSignal): AbortSig
     return first;
   }
   return AbortSignal.any([first, second]);
+}
+
+function durationUsSince(startedAtMs: number): number {
+  const elapsed = Math.max(0, performance.now() - startedAtMs);
+  return Number.isFinite(elapsed) ? Math.round(elapsed * 1_000) : 0;
+}
+
+/** Best-effort HTTP method for events; the guard remains the authority. */
+function readRequestMethod(rawRequest: unknown): HttpMethod {
+  if (typeof rawRequest !== "object" || rawRequest === null || Array.isArray(rawRequest)) {
+    return "GET";
+  }
+  const method = (rawRequest as { readonly method?: unknown }).method;
+  return typeof method === "string" &&
+    (method === "GET" ||
+      method === "POST" ||
+      method === "PUT" ||
+      method === "DELETE" ||
+      method === "PATCH")
+    ? method
+    : "GET";
+}
+
+/** Opaque operation key template for hashing; raw user paths never reach events. */
+function readRequestOperationKey(rawRequest: unknown): string | undefined {
+  if (typeof rawRequest !== "object" || rawRequest === null || Array.isArray(rawRequest)) {
+    return undefined;
+  }
+  const record = rawRequest as { readonly method?: unknown; readonly path?: unknown };
+  const method = readRequestMethod(rawRequest);
+  const path = record.path;
+  if (method === "GET" && record.method !== "GET") {
+    return undefined;
+  }
+  return typeof path === "string" && path.length <= 512 ? `${method} ${path}` : undefined;
 }
 
 function requireObject(

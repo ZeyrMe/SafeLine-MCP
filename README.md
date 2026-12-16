@@ -18,7 +18,10 @@ Both tool modes use the official MCP SDK STDIO serving entry to automatically se
 `2026-07-28` clients using discovery and per-request envelopes. Existing command and CLI
 configuration stays the same. Protocol tests cover raw clients and the SDK client; they do not
 establish compatibility with every assistant application. OpenTelemetry is disabled, and SDK
-diagnostics use controlled stderr output. No telemetry exporter or local log storage is enabled.
+diagnostics use controlled stderr output. No telemetry exporter is enabled. Local diagnostics
+are off by default except for a bounded in-memory event buffer (see
+[Local Diagnostics](#local-diagnostics-9--12)); nothing is written to disk unless `--log=file`
+is passed explicitly.
 
 ## Why Code Mode?
 
@@ -279,10 +282,57 @@ Compatibility note: callers that previously relied on arbitrary unknown query ke
 | `--ssh-fingerprint <fp>`   | -                | OpenSSH `SHA256:...` host key fingerprint. When omitted, verifies against system `known_hosts` and rejects unknown hosts.                                               |
 | `--insecure`               | `false`          | Skip TLS verification **only for this instance's HTTPS requests** (logs a `stderr` warning; does not affect SSH host verification).                                     |
 | `--swagger-url <url>`      | Auto-discover    | Same-origin Swagger/OpenAPI JSON path or URL override.                                                                                                                  |
+| `--log <mode>`             | `memory`         | Local diagnostics: `memory` (default), `file` (memory + local JSONL), or `off`. Does not change security redaction.                                                     |
+| `--log-level <level>`      | `info`           | Diagnostic verbosity: `debug`, `info`, `warn`, or `error`. Affects optional host diagnostics only; core lifecycle facts are always retained.                            |
+| `--log-dir <path>`         | Platform default | Log directory for `--log=file`. Requires `--log=file`; unsafe locations are rejected without a cwd or temp-dir fallback.                                                |
 
 ### Multi-Instance Mode (`--instance`)
 
 Pass `--instance <json>` repeatedly (mutually exclusive with single-instance flags). Supports keys: `name`, `url`, `tokenEnv`, `permission`, `ssh`, `sshKey`, `sshFingerprint`, `insecure`, `swaggerUrl`. Unknown properties, duplicate names, and missing env tokens fail fast at startup.
+
+### Local Diagnostics (#9 / #12)
+
+SafeLine MCP keeps a bounded, minimized set of runtime events for local troubleshooting. It is
+best-effort diagnostics, not an audit ledger, and it never changes tool results, permissions,
+request validation, or redaction.
+
+- **Default (`--log=memory`)**: the last `2,048` events (up to `2 MiB`) stay in process memory.
+  Nothing is written to disk, no directory is created, and no network endpoint exists.
+- **`--log=file`**: the same events are also appended as JSONL to
+  `~/.local/state/safeline-mcp` (Linux), `~/Library/Logs/SafeLine-MCP` (macOS), or
+  `%LOCALAPPDATA%/SafeLine-MCP/Logs` (Windows), or to `--log-dir`. Files are private to the
+  user (`0600`, directory `0700` on POSIX), rotated at `4 MiB` with up to `2` segments per
+  process, pruned after `7` days, and capped by a best-effort `64 MiB` directory target (the
+  per-process cap is hard; concurrent processes can transiently exceed the directory target).
+  If the directory is missing, unsafe, or unwritable, the server continues with memory-only
+  diagnostics and one bounded `stderr` warning.
+- **`--log=off`**: no optional event retention. Security redaction, permission checks, and
+  critical `stderr` diagnostics are unaffected.
+
+Events contain only host-controlled metadata: process/session/call/operation/attempt IDs,
+HTTP status, byte counts, durations, bounded error categories, dispatch/resolution facts, and
+truncation flags. Request paths, query strings, headers, bodies, scripts, sandbox console
+output, stack traces, instance addresses, and credentials are never recorded. Events are
+correlated with explicit host-generated IDs and per-process sequence numbers; sequence gaps
+show dropped events. `dispatch: "dispatched"` means response bytes or a request `finish` event
+were observed and never proves upstream receipt or execution. Local `write` success never means
+the client or model read a result. Each tool call that returns a result, including an
+error result, records exactly one `output.end`; the attempts of a retried GET are
+numbered `1`, `2`, and so on. The final `process.end` event reports the persistence
+state observed at shutdown (`off`, `memory`, `file`, or `degraded`); whether the last
+flush succeeded is printed to `stderr`, because the event is written before that flush.
+On stdin EOF or a shutdown signal, discovery and in-flight tool calls are cancelled and awaited
+before `process.end` and the final flush. Returned sandbox errors are not counted as dropped
+output; call events retain host-observed termination classifications, not script-supplied values.
+
+Redaction is applied before model-visible data crosses a trust boundary (QuickJS host bridge,
+tool results, protocol errors) and again defensively at each output boundary. It masks known
+instance tokens (including common Base64, hex, JSON-escaped, and URL-encoded variants) and
+credential-shaped content such as `Authorization`, `Cookie`, `Bearer`, JWT, PEM private keys,
+and password/token key-value pairs. Legitimate WAF data — attack source IPs, domains, rules,
+statistics, and placeholder text such as `token=rule-037` — is preserved. Unknown
+opaque secrets, values split across fields, arbitrary multi-layer encodings, and encrypted
+values are not detected; diagnostics avoid recording raw values in the first place.
 
 ---
 

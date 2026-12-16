@@ -72,6 +72,80 @@ both the serving entry and SDK Server; it leaves negotiation, validation and nor
 the SDK and the existing business pipeline. No protocol middleware is installed.
 There are no extensions, approval callbacks, resources, exporters or event storage registered here.
 
+### Shared Redaction and Local Diagnostics (#9 / #12)
+
+Dependency selection, native SDK coverage and tradeoffs are recorded in
+[ADR 0001](adr/0001-local-diagnostics.md); reproducible costs are in
+[observability overhead](testing-and-performance.md#observability-overhead-9--12).
+
+`src/security/redaction-policy.ts` is the single redaction implementation. `redact.ts` keeps the
+existing export names as thin adapters, and `src/security/redact.ts`, `results.ts`, the OpenAPI
+converter, conventional metadata, the Code Mode output formatter, and the CLI wire-error path all
+route through it. The policy distinguishes two contexts that never convert into each other:
+
+- `business` for model-visible results, schemas and errors. It masks registered instance secrets
+  and credential-shaped content while preserving legitimate WAF data (attack IPs, domains, rules,
+  statistics, and placeholder text such as `token=rule-037`).
+- `diagnostic` for anything entering the event recorder. Diagnostic events are built from
+  host-controlled facts and validated by a strict per-kind allow-list before they reach any buffer
+  or sink; raw values are excluded upstream by construction, and the policy is only a defensive
+  second layer.
+
+Known-secret matching covers exact values plus bounded standard variants (Base64, base64url with
+and without padding, hex, JSON escaping, single/double URL encoding, and full percent encoding).
+Short values are only matched in keyed contexts. Structure traversal is descriptor-based (getters
+and `toJSON` are never executed), clone-only, cycle-safe, and bounded by node, depth, text, and
+variant budgets. Exceeding a budget fails closed to a fixed marker; no path returns the raw object
+on failure. Exhausting a node or text budget stops sibling traversal across the shared walk, and
+redacted key collisions use per-object suffix counters. Metadata callers explicitly preserve schema
+definition maps, including credential-named properties and boolean schemas, while examples, defaults,
+and other value annotations retain ordinary credential-field masking. The authoritative index is
+never mutated. Business paths use a text budget aligned with the 4 MiB transport response cap so large
+legitimate responses are narrowed by the caller's output truncation instead of collapsing. A
+`Proxy` cannot be detected without running its traps; sandbox results are JSON round-tripped before
+they reach the host and upstream bodies are `JSON.parse`d, so no proxy can legitimately reach these
+paths.
+
+`src/observability/` owns the SDK-independent event contract, recorder, bounded memory buffer, JSONL
+sink, and platform log-directory resolution. The recorder and buffers are process-owned; call,
+operation and attempt scopes are passed explicitly through host code, and no correlation id is
+accepted from a model, script, or client `_meta`. Events are validated against fixed shapes with
+closed enums and bounded tokens, then frozen before any sink sees them. Sequence numbers are
+assigned before filtering so drops are observable gaps.
+
+`dispatch`, `outcome`, and `termination` reuse the #22/#23 execution facts. `http.attempt.start`
+means the host began an attempt (socket allocation is not proven); a `dispatched` attempt end means
+response bytes or a request `finish` event were observed and never proves upstream receipt or
+execution. One logical operation emits at most one terminal event, and one HTTP attempt emits at
+most one end event, including across GET retries, output failures, and protocol cancellation.
+`attemptNo` is assigned by the retry loop, so a retried GET records attempts `1` and `2` and the
+per-attempt records always agree with `operation.end.httpAttempts`. Every call that returns a
+result, including error results, records exactly one `output.end` whose byte count is the text
+actually delivered.
+Discovery traffic is counted only as `discovery.*`, never as an operation or attempt.
+`session.negotiated` is parented to the `process.start` event of the same process.
+
+`process.end` is the last event of a process, so it is recorded before the final drain and cannot
+report whether that drain succeeded. Shutdown first closes serving and clients to cancel work,
+awaits discovery and tracked tool handlers in both modes, and only then records `process.end`
+and closes diagnostics. The tracker is process-owned, so discarding a negotiation probe does not
+stop shared work. Sandbox termination classifications travel separately from formatted business
+output; a returned error is not a dropped output, and script-created values cannot supply the
+host termination metadata used by `call.end`.
+Its `sinkState` field therefore only states what was already
+true when it was recorded: `off` (optional retention disabled), `memory` (no persistence
+configured), `file` (the JSONL sink had lost nothing), or `degraded` (the sink had already dropped
+or failed to write events). "Lost" covers every way the sink can lose an event, including a full
+write queue, and is decided by the sink itself (`hasLostEvents`) so callers never enumerate its
+counters. The outcome of the final flush is reported on stderr, never claimed in the event.
+
+The default `--log=memory` keeps a bounded in-process buffer. `--log=file` adds a per-process JSONL
+sink with exclusive segment creation, private file modes, rotation, retention, and a best-effort
+directory target; `--log=off` disables optional retention. File writing is asynchronous and
+best-effort: sink failures degrade to memory with bounded stderr warnings and never block or replay
+business work. No exporter, collector, remote endpoint, or diagnostic MCP tool exists, and
+OpenTelemetry remains disabled.
+
 1. **CLI & Environment Boundary (`src/cli/config.ts`)**
    - Tokens are resolved exclusively from `process.env[tokenEnv]` (default `SAFELINE_TOKEN`).
    - Direct `http://` is permitted only for loopback hosts (`127.0.0.0/8`, `localhost`, `::1`); remote HTTP requires an SSH tunnel.

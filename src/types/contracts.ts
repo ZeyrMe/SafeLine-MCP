@@ -2,6 +2,17 @@ export type PermissionLevel = "readonly" | "full";
 
 export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE" | "PATCH";
 
+export type LogMode = "memory" | "file" | "off";
+
+export type LogLevel = "debug" | "info" | "warn" | "error";
+
+export interface LogConfig {
+  readonly mode: LogMode;
+  readonly level: LogLevel;
+  /** Absolute directory for `--log=file`; undefined in memory/off modes. */
+  readonly directory?: string;
+}
+
 type WhitelistTier = "readonly" | "full" | "denied";
 
 export type JsonSchema = Record<string, unknown> | boolean;
@@ -30,6 +41,7 @@ export interface CliConfig {
   readonly instances: readonly InstanceConfig[];
   readonly codemode: boolean;
   readonly warnings: readonly string[];
+  readonly log: LogConfig;
 }
 
 export interface WhitelistEntry {
@@ -211,6 +223,25 @@ export interface SafeLineHttpResponse {
   readonly contentType: string;
 }
 
+/**
+ * Per-attempt transport facts. `onAttemptStart` fires exactly once per real HTTP
+ * attempt, immediately before the request object is created. `onAttemptEnd` fires
+ * at most once per started attempt with only what the transport observed:
+ * `dispatched` means response bytes or the request `finish` event were seen; it
+ * never proves upstream receipt or execution.
+ */
+interface AttemptObservation {
+  readonly onAttemptStart?: (attemptNo: number) => void;
+  readonly onAttemptEnd?: (facts: {
+    readonly attemptNo: number;
+    readonly dispatch: "not-dispatched" | "dispatched" | "unknown";
+    readonly status?: number;
+    readonly responseBytes?: number;
+    readonly wireBytes?: number;
+    readonly errorKind?: string;
+  }) => void;
+}
+
 export interface SafeLineClient {
   request(input: {
     readonly method: HttpMethod;
@@ -222,6 +253,7 @@ export interface SafeLineClient {
     readonly allowRetry?: boolean;
     readonly onResponseBytes?: (deltaBytes: number) => void;
     readonly onAttempt?: (attempt: number) => void;
+    readonly observation?: AttemptObservation;
   }): Promise<SafeLineHttpResponse>;
   fetchText(
     path: string,

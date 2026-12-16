@@ -303,6 +303,7 @@ class SafeLineClientImplementation implements SafeLineClient {
       if (this.#closed) {
         throw closedClientError(this.#config, input.method, input.path);
       }
+      const attemptNo = attempts + 1;
       try {
         return await this.#requestOnce(
           requestPath,
@@ -314,6 +315,7 @@ class SafeLineClientImplementation implements SafeLineClient {
             },
           },
           combinedSignal,
+          attemptNo,
         );
       } catch (error: unknown) {
         const shouldRetry =
@@ -343,6 +345,7 @@ class SafeLineClientImplementation implements SafeLineClient {
     requestPath: string,
     input: Parameters<SafeLineClient["request"]>[0],
     requestSignal: AbortSignal,
+    attemptNo: number,
   ): Promise<InternalResponse> {
     const controller = new AbortController();
     let timedOut = false;
@@ -369,6 +372,7 @@ class SafeLineClientImplementation implements SafeLineClient {
         controller.signal,
         () => timedOut,
         () => this.#closed,
+        attemptNo,
       );
     } finally {
       clearTimeout(timeout);
@@ -382,6 +386,7 @@ class SafeLineClientImplementation implements SafeLineClient {
     signal: AbortSignal,
     didTimeout: () => boolean,
     isClosed: () => boolean,
+    attemptNo: number,
   ): Promise<InternalResponse> {
     let serialized: ReturnType<typeof serializeBody>;
     try {
@@ -432,11 +437,31 @@ class SafeLineClientImplementation implements SafeLineClient {
       let request: ClientRequest | undefined;
       const chunks: Buffer[] = [];
       let attemptCounted = false;
+      let observedWireBytes = 0;
+      let observedRawBytes = 0;
+      let observedStatus: number | undefined;
+      let observedEnd = false;
 
       const countAttempt = (): void => {
         if (attemptCounted) return;
         attemptCounted = true;
-        input.onAttempt?.(1);
+        input.observation?.onAttemptStart?.(attemptNo);
+        input.onAttempt?.(attemptNo);
+      };
+
+      const observeEnd = (dispatch: DispatchState, errorKind?: string): void => {
+        if (observedEnd) return;
+        observedEnd = true;
+        input.observation?.onAttemptEnd?.({
+          attemptNo,
+          dispatch,
+          ...(observedStatus === undefined ? {} : { status: observedStatus }),
+          ...(dispatch === "not-dispatched" ? {} : { responseBytes: observedRawBytes }),
+          ...(dispatch === "not-dispatched" || observedWireBytes === 0
+            ? {}
+            : { wireBytes: observedWireBytes }),
+          ...(errorKind === undefined ? {} : { errorKind }),
+        });
       };
 
       const rejectOnce = (error: unknown, status?: number, contentType?: string): void => {
@@ -444,6 +469,9 @@ class SafeLineClientImplementation implements SafeLineClient {
           return;
         }
         settled = true;
+        if (status !== undefined) {
+          observedStatus = status;
+        }
         const normalized = toError(error);
         const dispatch = resolveDispatchState(
           {
@@ -453,19 +481,19 @@ class SafeLineClientImplementation implements SafeLineClient {
           },
           normalized,
         );
-        rejectPromise(
-          toClientError({
-            config: this.#config,
-            method: input.method,
-            path: input.path,
-            dispatch,
-            ...(status === undefined ? {} : { status }),
-            ...(contentType === undefined ? {} : { contentType }),
-            timedOut: didTimeout(),
-            closed: isClosed(),
-            error: normalized,
-          }),
-        );
+        const failure = toClientError({
+          config: this.#config,
+          method: input.method,
+          path: input.path,
+          dispatch,
+          ...(status === undefined ? {} : { status }),
+          ...(contentType === undefined ? {} : { contentType }),
+          timedOut: didTimeout(),
+          closed: isClosed(),
+          error: normalized,
+        });
+        observeEnd(dispatch, failure.detail?.kind);
+        rejectPromise(failure);
       };
 
       try {
@@ -546,7 +574,9 @@ class SafeLineClientImplementation implements SafeLineClient {
           }
 
           response.on("data", (chunk: Buffer | string) => {
-            wireBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+            const delta = Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+            wireBytes += delta;
+            observedWireBytes = wireBytes;
             if (wireBytes > this.#maxResponseBytes) {
               const limitError = new ResponseTooLargeError(this.#maxResponseBytes);
               abortStreams();
@@ -560,6 +590,7 @@ class SafeLineClientImplementation implements SafeLineClient {
             }
             const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
             rawBytes += buffer.length;
+            observedRawBytes = rawBytes;
             if (input.onResponseBytes !== undefined) {
               try {
                 input.onResponseBytes(buffer.length);
@@ -583,6 +614,7 @@ class SafeLineClientImplementation implements SafeLineClient {
             if (settled) {
               return;
             }
+            observedStatus = status;
             try {
               const rawBody = Buffer.concat(chunks);
               const responseBody = readResponse(
@@ -595,8 +627,10 @@ class SafeLineClientImplementation implements SafeLineClient {
                 input.path,
               );
               settled = true;
+              observeEnd("dispatched");
               resolvePromise({ response: responseBody, rawBody });
             } catch (error: unknown) {
+              observedStatus = status;
               rejectOnce(error, status, responseContentType);
             }
           });

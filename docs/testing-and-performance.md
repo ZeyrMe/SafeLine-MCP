@@ -68,6 +68,30 @@ are transitive dependencies. Their presence does not enable telemetry. Strict co
 declaration emission no longer require the v1 HeadersInit ambient shim. Production installs must
 still pass the unchanged release-age and other workspace policies, including frozen lockfile checks.
 
+Redaction (#9) and runtime diagnostics (#12) are covered by focused suites plus real-path
+integration. `tests/security/redact*.test.ts` exercises known-secret variants, mixed-case
+credential headers, cookies, bearer tokens, JWTs, PEM blocks, URL userinfo, JSON escaping, encoded
+variants, dangerous keys, cycles, getters/`toJSON`/proxies, depth, node/text/variant budgets, and
+fail-closed behavior, alongside positive WAF fixtures (attack IPs, domains, rules, statistics, and
+`token=rule-037` placeholder text) that must survive unchanged. `tests/observability/`
+covers the strict event validator, recorder correlation/sequence behavior, the bounded memory
+buffer, JSONL rotation/retention/fault isolation, and platform log-path safety with an injectable
+file-system port. `tests/observability/integration.test.ts` runs the real manager and both server
+adapters to prove one correlated `call` -> `operation` -> `http.attempt` chain, zero attempts for
+rejected operations, and monotonic sequence numbers.
+
+`tests/e2e/diagnostics-jsonl.e2e.test.ts` spawns the built CLI with `--log=file` against a loopback
+mock, drives a real Code Mode tool call, then parses the actual JSONL output. It asserts the
+expected event family is present and scans the raw bytes for the configured synthetic token and
+credential shapes; the request path must not appear. The default `memory` and `off` modes are
+asserted to create no log directory.
+
+File-logging fixtures create unique scratch directories beneath the host user's home and remove
+them after each test. The log-path safety checks reject temporary directories and symlink
+components. Pure path-resolution tests inject each platform and use its path semantics
+independently of the host; actual POSIX permission-bit tests run only on POSIX hosts, since Windows
+relies on profile ACLs instead.
+
 `corepack pnpm run check` also runs `test:performance` after the coverage suite exits. This builds the CLI and runs `scripts/benchmark-output.mjs` and `scripts/benchmark-conventional-tools.mjs` in separate Node processes against compiled output, without coverage instrumentation or concurrent Vitest workers. The three truncation fixtures retain the P95 `< 20 ms` gate and the linear-scaling check (four times the input must take less than six times the median plus 1 ms), using 40 samples after 10 warmups. The conventional benchmark checks union deduplication, unique stable names, lower union payload than duplicated per-instance registration, and a generation median below 250 ms. Run `corepack pnpm run test:performance` to repeat these gates independently.
 
 | Command                           | Scope                                                                 | Pass Criteria                                                                                                                                                                                           |
@@ -124,6 +148,73 @@ Verified non-destructively (`--permission readonly` and read-only `GET` queries 
 - `GET /api/open/site` returned `5` live protected applications (`data.data.data` pagination), while mutations (`POST`/`PUT`/`DELETE`), `denied` routes, traversal segments, and forbidden headers were blocked locally in `readonly` mode.
 
 ## Measured Benchmarks (Local Baseline)
+
+### Observability Overhead (#9 / #12)
+
+Measured on 2026-12-16 with Node.js `24.22.3`, macOS `darwin/arm64`, without coverage or
+concurrent test workers. Baseline: `main` at `c8af7e592275`; candidate: PR #32 `aef6458` plus
+the shutdown/termination fixes (before the subsequent text-scan optimization).
+`scripts/benchmark-observability.mjs` alternates baseline and
+candidate formatter order, uses 10 warmups and 40 samples, and checks serialized output and
+credential suppression. It measures the existing public formatter including redaction and
+truncation, rather than claiming an isolated regex cost.
+
+| Formatter fixture       | Baseline median / P95 | Candidate median / P95 |
+| ----------------------- | --------------------: | ---------------------: |
+| Small WAF result        |    0.0075 / 0.0110 ms |     0.0232 / 0.0514 ms |
+| 1,000 WAF rules         |    1.5193 / 1.6802 ms |     6.5855 / 7.0145 ms |
+| Credential-shaped error |    0.0027 / 0.0030 ms |     0.0099 / 0.0118 ms |
+
+This is a real CPU regression in exchange for broader bounded redaction, not a performance win.
+The large fixture remains below the existing 20 ms P95 output gate on this machine. Different
+machines and payloads need their own measurement; these samples do not establish production
+latency or leakage coverage beyond the asserted canary.
+
+The later `a2a2a11` CI run exposed this cost on hosted runners: the IP-group fixture reached
+21.397 ms P95 on Linux and 27.999 ms on macOS, failing the unchanged 20 ms gate despite passing all
+674 tests. Profiling identified repeated fullwidth folding and credential scans on strings lacking
+the required separators. The follow-up keeps fullwidth matching, known-secret replacement and all
+budgets, skips scans only when their delimiters are absent, and folds fullwidth characters without
+rebuilding every ASCII string. On the same local Node 24.22.3/macOS arm64 setup, the isolated output
+gate then measured P95 3.519 ms (IP groups), 1.420 ms (resources), and 1.992 ms (rules). These are local
+post-fix samples, not evidence that the hosted CI rerun has passed.
+
+The same script records seven core lifecycle events per simulated call, with real host ID
+generation, validation and default retention limits. Memory is exercised at steady capacity.
+`off` runs the same scope-building path with recording disabled. File mode uses ten calls per
+batch to stay within the default 256-event queue, writes real files under a unique user-home
+scratch directory, checks zero sink loss, drains and removes them. Fifty such batches include
+the ten warmups. No HTTP or QuickJS work is included in these event-only timings.
+
+| Mode                             | Host time per call: median / P95 | File drain per ten-call batch: median / P95 |
+| -------------------------------- | -------------------------------: | ------------------------------------------: |
+| off                              |               0.0039 / 0.0049 ms |                                           — |
+| memory                           |               0.0500 / 0.0587 ms |                                           — |
+| file (includes memory retention) |               0.0590 / 0.0648 ms |                         9.3857 / 13.4065 ms |
+
+The host columns are batch-normalized costs, not individual-call tail latency. The file drain
+includes queued writes, first-segment setup, sync and close; it is not a sustained throughput or
+rotation benchmark. Retention limits are tested separately. No Pino/Winston/OTel runtime was
+installed for comparison; [ADR 0001](adr/0001-local-diagnostics.md) distinguishes dependency
+evaluation from measured project overhead. `package.json` and `pnpm-lock.yaml` are unchanged
+against the baseline, so the implementation adds zero resolved runtime dependencies.
+
+To reproduce with already-installed project dependencies and Node 24 (no baseline checkout or
+dependency installation is needed):
+
+```sh
+corepack pnpm run build
+baseline_dir=$(mktemp -d)
+trap 'rm -rf "$baseline_dir"' EXIT
+git archive c8af7e592275 src tsconfig.json tsconfig.build.json package.json | tar -x -C "$baseline_dir"
+ln -s "$PWD/node_modules" "$baseline_dir/node_modules"
+corepack pnpm exec tsc -p "$baseline_dir/tsconfig.build.json"
+node scripts/benchmark-observability.mjs "$baseline_dir/dist"
+```
+
+Omit the argument to measure the current build's formatter and event modes alone. This is an
+opt-in diagnostic benchmark, not a new timing gate. Record the baseline commit and candidate
+revision beside results when repeating it.
 
 Measured on **macOS `darwin/arm64`**, **Node.js `v24.13.0`**, using the complete SafeLine `v9.4.7` Swagger 2.0 specification (`156` paths, `236` operations, `270` definitions -> `83 readonly` / `79 full` / `74 denied`, `162` exposed in `full` mode). Token counts are estimated via `UTF-8 JSON bytes / 4` (`approx_chars_div_4`).
 

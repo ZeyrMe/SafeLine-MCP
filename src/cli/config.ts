@@ -5,16 +5,28 @@ import process from "node:process";
 import { Command, CommanderError } from "commander";
 import { z } from "zod";
 
-import type { CliConfig, InstanceConfig, PermissionLevel, SshConfig } from "../types/contracts.js";
+import type {
+  CliConfig,
+  InstanceConfig,
+  LogLevel,
+  LogMode,
+  PermissionLevel,
+  SshConfig,
+} from "../types/contracts.js";
 import { PACKAGE_VERSION } from "../version.js";
 
 const DEFAULT_TOKEN_ENV = "SAFELINE_TOKEN";
 const DEFAULT_PERMISSION: PermissionLevel = "readonly";
+const DEFAULT_LOG_MODE: LogMode = "memory";
+const DEFAULT_LOG_LEVEL: LogLevel = "info";
+const LOG_MODES: readonly LogMode[] = ["memory", "file", "off"];
+const LOG_LEVELS: readonly LogLevel[] = ["debug", "info", "warn", "error"];
 const NAME_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/;
 const ENV_VAR_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const FINGERPRINT_PATTERN = /^SHA256:(?=[A-Za-z0-9+/]*$)[A-Za-z0-9+/]{43}=?$/;
 const SSH_SPEC_PATTERN =
   /^(?<username>[^@\s]+)@(?<host>\[[^\]\s]+\]|[^:@\s]+)(?::(?<port>[0-9]+))?$/;
+const NUL_PATTERN = /\0/;
 
 const nameSchema = z.string().regex(NAME_PATTERN);
 const permissionSchema = z.enum(["readonly", "full"]);
@@ -239,7 +251,18 @@ export function createCliProgram(): Command {
     .option("--ssh-fingerprint <fp>", "OpenSSH SHA256 fingerprint")
     .option("--insecure", "allow an insecure HTTPS connection")
     .option("--swagger-url <url>", "Swagger document URL")
-    .option("--instance <json>", "instance JSON (repeatable)", collectInstance);
+    .option("--instance <json>", "instance JSON (repeatable)", collectInstance)
+    .option(
+      "--log <mode>",
+      'local diagnostics: "memory" (default), "file" (memory + JSONL), or "off"',
+      DEFAULT_LOG_MODE,
+    )
+    .option(
+      "--log-level <level>",
+      "diagnostic verbosity: debug, info, warn, or error",
+      DEFAULT_LOG_LEVEL,
+    )
+    .option("--log-dir <path>", "log directory for --log=file (default: platform user directory)");
 }
 
 function providedSingleOptions(program: Command): string[] {
@@ -345,8 +368,12 @@ export function parseCliArgs(
   const rawOptions: Record<string, unknown> = program.opts();
   const rawInstances: unknown = rawOptions["instance"];
   const codemode = parseCodemode(rawOptions["codemode"]);
+  const log = parseLogOptions(program, rawOptions);
   const singleInstanceOptions = { ...rawOptions };
   delete singleInstanceOptions["codemode"];
+  delete singleInstanceOptions["log"];
+  delete singleInstanceOptions["logLevel"];
+  delete singleInstanceOptions["logDir"];
   const warnings: string[] = [];
   const instances: InstanceConfig[] = [];
 
@@ -378,7 +405,7 @@ export function parseCliArgs(
     );
   }
 
-  return { instances, codemode, warnings };
+  return { instances, codemode, warnings, log };
 }
 
 function parseCodemode(value: unknown): boolean {
@@ -389,4 +416,57 @@ function parseCodemode(value: unknown): boolean {
     return false;
   }
   throw new CliConfigError(`codemode: expected "true" or "false", got "${String(value)}"`);
+}
+
+function parseLogOptions(program: Command, rawOptions: Record<string, unknown>): CliConfig["log"] {
+  const rawMode = rawOptions["log"];
+  const mode = parseLogEnum("log", rawMode, LOG_MODES, DEFAULT_LOG_MODE);
+  const rawLevel = rawOptions["logLevel"];
+  const level = parseLogEnum("log-level", rawLevel, LOG_LEVELS, DEFAULT_LOG_LEVEL);
+
+  const rawDirectory = rawOptions["logDir"];
+  if (rawDirectory !== undefined && typeof rawDirectory !== "string") {
+    throw new CliConfigError("log-dir: expected a directory path");
+  }
+  const dirProvided =
+    rawDirectory !== undefined && program.getOptionValueSource("logDir") !== "default";
+  if (dirProvided && mode !== "file") {
+    throw new CliConfigError("log-dir: requires --log=file");
+  }
+  if (!dirProvided) {
+    return { mode, level };
+  }
+
+  const raw = rawDirectory as string;
+  if (raw.trim().length === 0 || NUL_PATTERN.test(raw)) {
+    throw new CliConfigError("log-dir: expected a non-empty directory path");
+  }
+  return { mode, level, directory: path.resolve(expandHomePath(raw)) };
+}
+
+function parseLogEnum<T extends string>(
+  field: string,
+  value: unknown,
+  allowed: readonly T[],
+  fallback: T,
+): T {
+  if (value === undefined) return fallback;
+  if (typeof value !== "string") {
+    throw new CliConfigError(
+      `${field}: expected ${formatAllowed(allowed)}, got "${String(value)}"`,
+    );
+  }
+  const candidate = value.trim().toLowerCase();
+  const match = allowed.find((entry) => entry === candidate);
+  if (match === undefined) {
+    throw new CliConfigError(`${field}: expected ${formatAllowed(allowed)}, got "${value}"`);
+  }
+  return match;
+}
+
+function formatAllowed(allowed: readonly string[]): string {
+  return allowed
+    .map((entry) => `"${entry}"`)
+    .join(", ")
+    .replace(/, ([^,]*)$/, " or $1");
 }
