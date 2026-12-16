@@ -217,7 +217,21 @@ describe("raw STDIO fixture isolation", () => {
           "PATH",
           SYNTHETIC_TOKEN_ENV,
           "TMPDIR",
-          ...(process.platform === "win32" ? ["USERPROFILE", "SystemRoot"] : []),
+          ...(process.platform === "win32"
+            ? [
+                "USERPROFILE",
+                "HOMEDRIVE",
+                "HOMEPATH",
+                "TEMP",
+                "TMP",
+                "SystemRoot",
+                "WINDIR",
+                "SYSTEMDRIVE",
+                "USERDOMAIN",
+                "USERNAME",
+                "LOGONSERVER",
+              ]
+            : []),
         ].sort(),
       );
       expect(
