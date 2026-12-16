@@ -1,6 +1,7 @@
 import { type BigIntStats, constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 
 import { type EventFileSource, fileIdentity, privateMode, sameFile } from "./event-source.js";
 import { type RuntimeEvent, type SinkState, validateRuntimeEvent } from "./events.js";
@@ -19,6 +20,7 @@ export const LOCAL_EVENT_LIMITS = Object.freeze({
 export interface EventReadScope {
   readonly processId: string;
   readonly sessionId: string;
+  readonly diagnosticInstanceId?: string;
 }
 export interface EventSelector {
   readonly callId?: string;
@@ -118,6 +120,22 @@ interface ReaderOptions {
     readonly open: typeof open;
   };
 }
+function inReadScope(event: RuntimeEvent, scope: EventReadScope): boolean {
+  if (event.processId !== scope.processId) return false;
+  if (event.sessionId !== undefined) return event.sessionId === scope.sessionId;
+  if (!scope.diagnosticInstanceId || event.callId !== undefined) return false;
+  switch (event.eventName) {
+    case "process.start":
+    case "process.end":
+    case "host.diagnostic":
+      return event.instanceId === undefined;
+    case "discovery.start":
+    case "discovery.end":
+      return event.instanceId === scope.diagnosticInstanceId;
+    default:
+      return false;
+  }
+}
 interface Waiter {
   readonly grant: (release: () => void) => void;
   readonly reject: () => void;
@@ -129,12 +147,15 @@ export class LocalEventReader {
   #closed = false;
   readonly #waiters: Waiter[] = [];
   readonly #controllers = new Set<AbortController>();
+  readonly #timers = new Map<AbortController, ReturnType<typeof setTimeout>>();
   constructor(options: ReaderOptions) {
     this.#options = options;
   }
   close(): void {
     this.#closed = true;
     for (const controller of this.#controllers) controller.abort();
+    for (const timer of this.#timers.values()) clearTimeout(timer);
+    this.#timers.clear();
     for (const waiter of this.#waiters.splice(0)) {
       waiter.reject();
     }
@@ -148,7 +169,7 @@ export class LocalEventReader {
       selector.cutoff ?? Number.MAX_SAFE_INTEGER,
       this.#options.historicalCutoff ?? this.#options.recorder.nextSequence - 1,
     );
-    const empty = (): LocalEventSnapshot => ({
+    const empty = (interrupted = false): LocalEventSnapshot => ({
       version: 1,
       events: [],
       conflictedCalls: [],
@@ -156,13 +177,13 @@ export class LocalEventReader {
       source: this.#options.sinkState() === "off" ? "off" : "memory",
       status: "unavailable",
       cutoff,
-      issues: [],
+      issues: this.#options.sinkState() === "off" ? [] : [{ code: "read_unavailable" }],
       coverage: {
         memoryDropped: 0,
         sinkState: this.#options.sinkState(),
         sequenceIntervals: 0,
         selected: false,
-        truncated: false,
+        truncated: interrupted,
       },
       work: { bytes: 0, files: 0, events: 0 },
     });
@@ -177,32 +198,38 @@ export class LocalEventReader {
     this.#controllers.add(controller);
     const combined =
       signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal]);
+    const deadline = performance.now() + LOCAL_EVENT_LIMITS.wallMs;
     const timer = setTimeout(() => {
       controller.abort();
     }, LOCAL_EVENT_LIMITS.wallMs);
     timer.unref?.();
+    this.#timers.set(controller, timer);
+    const expired = (): boolean =>
+      combined.aborted || this.#closed || performance.now() >= deadline;
     const release = await this.#reserve(combined);
     if (release === undefined) {
       clearTimeout(timer);
+      this.#timers.delete(controller);
       this.#controllers.delete(controller);
       return empty();
     }
     let abortListener: (() => void) | undefined;
-    const abandoned = new Promise<LocalEventSnapshot>((resolve) => {
-      abortListener = () => resolve(empty());
+    const abandoned = new Promise<void>((resolve) => {
+      abortListener = () => resolve();
       combined.addEventListener("abort", abortListener, { once: true });
-      if (combined.aborted) resolve(empty());
     });
     // A timed-out syscall keeps its reservation until actual cleanup completes.
-    const work = this.#read(scope, selector, cutoff, combined)
-      .catch(empty)
+    const work = this.#read(scope, selector, cutoff, expired)
+      .catch(() => empty(true))
       .finally(() => {
         clearTimeout(timer);
+        this.#timers.delete(controller);
         if (abortListener !== undefined) combined.removeEventListener("abort", abortListener);
         this.#controllers.delete(controller);
         release();
       });
-    return Promise.race([work, abandoned]);
+    const result = await Promise.race([work, abandoned]);
+    return result === undefined || expired() ? empty(true) : result;
   }
   #reserve(signal: AbortSignal): Promise<(() => void) | undefined> {
     if (this.#closed || signal.aborted) return Promise.resolve(undefined);
@@ -248,7 +275,7 @@ export class LocalEventReader {
     scope: EventReadScope,
     selector: EventSelector,
     cutoff: number,
-    signal: AbortSignal,
+    expired: () => boolean,
   ): Promise<LocalEventSnapshot> {
     const started = process.cpuUsage();
     const overWorkBudget = (): boolean => {
@@ -264,7 +291,7 @@ export class LocalEventReader {
       if (issues.length < LOCAL_EVENT_LIMITS.issues) issues.push({ code });
     };
     const checkpoint = (): void => {
-      if (signal.aborted || this.#closed || overWorkBudget()) throw new Error("read_budget");
+      if (expired() || overWorkBudget()) throw new Error("read_budget");
     };
     const memoryDropped = this.#options.memory.stats.dropped;
     if (this.#options.sinkState() === "degraded") note("sink_degraded");
@@ -415,8 +442,8 @@ export class LocalEventReader {
           }
           if (header || line.length > 0) note("incomplete_line");
         } catch {
-          note(signal.aborted ? "read_cancelled" : "source_unavailable");
-          truncated ||= signal.aborted || overWorkBudget();
+          note(expired() ? "read_cancelled" : "source_unavailable");
+          truncated ||= expired() || overWorkBudget();
         } finally {
           await handle?.close();
         }
@@ -431,9 +458,7 @@ export class LocalEventReader {
         if (previous !== undefined && event.seq > previous + 1) intervals++;
         previous = event.seq;
       }
-    const eligible = normalized.events.filter(
-      (event) => event.processId === scope.processId && event.sessionId === scope.sessionId,
-    );
+    const eligible = normalized.events.filter((event) => inReadScope(event, scope));
     const events = eligible.filter(
       (event) =>
         (selector.callId === undefined || event.callId === selector.callId) &&

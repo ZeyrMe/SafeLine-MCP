@@ -2,9 +2,15 @@ import { getEventListeners } from "node:events";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import { InstanceManager } from "../../src/instances/manager.js";
+import * as context from "../../src/observability/context.js";
+import * as converter from "../../src/openapi/converter.js";
 import type { CallOutcome, RuntimeEvent } from "../../src/observability/events.js";
 import { EventRecorder } from "../../src/observability/record.js";
-import type { InstanceConfig, SafeLineClient } from "../../src/types/contracts.js";
+import type {
+  InstanceConfig,
+  NormalizedOperation,
+  SafeLineClient,
+} from "../../src/types/contracts.js";
 
 function makeConfig(overrides: Partial<InstanceConfig> = {}): InstanceConfig {
   return {
@@ -247,6 +253,129 @@ describe("InstanceManager initialization cancellation", () => {
     expect(manager.getStatuses()[0]?.status).toBe("ready");
     expect(fetchText).toHaveBeenCalledTimes(3);
     await manager.close();
+  });
+});
+
+function diagnosticManager(configs: InstanceConfig[]) {
+  const fetchText = vi.fn<SafeLineClient["fetchText"]>(async () => ({
+    status: 200,
+    contentType: "application/json",
+    text: SAMPLE_SWAGGER,
+  }));
+  const request = vi.fn<SafeLineClient["request"]>();
+  const manager = new InstanceManager(configs, {
+    clientFactory: () => ({ fetchText, request, async close() {} }),
+  });
+  return { manager, fetchText, request };
+}
+
+describe("passive diagnostic authority", () => {
+  it("keeps failed discovery inspectable without starting or retrying it", async () => {
+    const { manager, fetchText, request } = diagnosticManager([
+      makeConfig({
+        swaggerUrl: "/swagger/doc.json",
+        ssh: { username: "user", host: "ssh.example.com", port: 22 },
+      }),
+    ]);
+    const initial = manager.getDiagnosticAuthority("default");
+    expect(initial).toEqual({
+      instanceId: manager.getObservabilityInstanceId("default"),
+      status: "initializing",
+      transport: "ssh",
+      operations: new Map(),
+    });
+    expect(manager.getDiagnosticAuthority("unknown")).toBeUndefined();
+    expect(fetchText).not.toHaveBeenCalled();
+    fetchText.mockRejectedValueOnce(new Error("discovery unavailable"));
+    await manager.initializeAll();
+    expect(manager.getDiagnosticAuthority("default")).toEqual({ ...initial, status: "error" });
+    expect(manager.getChainAuthorities()).toEqual([]);
+    await manager.close();
+    expect(manager.getDiagnosticAuthority("default")).toBeUndefined();
+    expect(fetchText).toHaveBeenCalledTimes(1);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("shares current permission and collision filtering with chain reads for the selected instance", async () => {
+    const { manager, fetchText, request } = diagnosticManager([
+      makeConfig({ name: "reader" }),
+      makeConfig({ name: "writer", permission: "full" }),
+    ]);
+    await manager.initializeAll();
+    const chains = manager.getChainAuthorities();
+    const hash = vi.spyOn(context, "operationKeyHash");
+    try {
+      const reader = manager.getDiagnosticAuthority("reader");
+      expect(manager.getCallInstanceId({ instance: " reader " })).toBe(reader?.instanceId);
+      expect(hash).toHaveBeenCalledTimes(2);
+      expect(reader).toEqual({
+        instanceId: chains[0]?.instanceId,
+        status: "ready",
+        transport: "direct",
+        operations: chains[0]?.operations,
+      });
+      const writer = manager.getDiagnosticAuthority("writer");
+      expect(writer?.operations).toEqual(chains[1]?.operations);
+      const writeKey = context.operationKeyHash("POST /api/open/site");
+      expect(reader?.operations.has(writeKey)).toBe(false);
+      expect(writer?.operations.get(writeKey)).toEqual({ method: "POST", path: "/api/open/site" });
+      expect(writer?.operations.has(context.operationKeyHash("GET /api/open/auth/token"))).toBe(
+        false,
+      );
+      hash.mockReturnValue("0000000000000000");
+      expect(manager.getDiagnosticAuthority("reader")?.operations.size).toBe(0);
+      expect(manager.getChainAuthorities()[0]?.operations.size).toBe(0);
+      expect(fetchText).toHaveBeenCalledTimes(2);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      hash.mockRestore();
+      await manager.close();
+    }
+  });
+
+  it("admits 64 configured instances and fails closed above that bound", async () => {
+    const configs = Array.from({ length: 65 }, (_, index) => makeConfig({ name: `waf-${index}` }));
+    const atLimit = diagnosticManager(configs.slice(0, 64));
+    const beyond = diagnosticManager(configs);
+    expect(atLimit.manager.getDiagnosticAuthority("waf-0")?.status).toBe("initializing");
+    expect(beyond.manager.getDiagnosticAuthority("waf-0")).toBeUndefined();
+    for (const { manager, fetchText, request } of [atLimit, beyond]) {
+      expect(fetchText).not.toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+      await manager.close();
+    }
+  });
+
+  it("counts all index entries against 16,384 without walking another instance's descriptors", async () => {
+    const { manager, fetchText, request } = diagnosticManager([
+      makeConfig({ name: "other" }),
+      makeConfig({ name: "selected" }),
+    ]);
+    const byKey = new Map<string, NormalizedOperation>();
+    const size = vi.spyOn(byKey, "size", "get").mockReturnValue(16381);
+    const walk = vi.spyOn(byKey, "values");
+    const build = vi.spyOn(converter, "buildOpenApiIndex").mockResolvedValueOnce({
+      basePath: "/api",
+      totalDiscovered: byKey.size,
+      operations: [],
+      byKey,
+    });
+    try {
+      await manager.getSchemaDocument("other");
+      await manager.getSchemaDocument("selected");
+      expect(manager.getDiagnosticAuthority("selected")?.operations.size).toBe(2);
+      size.mockReturnValue(16382);
+      expect(manager.getDiagnosticAuthority("selected")).toBeUndefined();
+      expect(manager.getChainAuthorities()).toEqual([]);
+      expect(walk).not.toHaveBeenCalled();
+      expect(fetchText).toHaveBeenCalledTimes(2);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      build.mockRestore();
+      walk.mockRestore();
+      size.mockRestore();
+      await manager.close();
+    }
   });
 });
 

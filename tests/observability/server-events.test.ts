@@ -236,6 +236,29 @@ describe("server call events", () => {
     }
   });
 
+  it("associates search script failures with their sandbox and selected instance", async () => {
+    const harness = await connect(true);
+    try {
+      const result = await harness.client.callTool({
+        name: "search",
+        arguments: { code: "throw new Error('private script detail');" },
+      });
+      expect(result.isError).toBe(true);
+      const events = harness.events();
+      const discovery = events.find((event) => event.eventName === "discovery.start");
+      expect(discovery?.instanceId).toBeTruthy();
+      expect(events.find((event) => event.eventName === "call.end")).toMatchObject({
+        instanceId: discovery?.instanceId,
+        outcome: "failure",
+        termination: { source: "sandbox", stage: "script" },
+      });
+      expect(JSON.stringify(events)).not.toContain("private script detail");
+      expectOneOutputPerCall(events);
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
   it("records output.end when the sandbox returns a script error", async () => {
     const harness = await connect(true);
     try {
@@ -411,6 +434,11 @@ describe("server call events", () => {
       expectOneOutputPerCall(events);
       const callEnd = events.find((event) => event.eventName === "call.end");
       if (callEnd?.callId === undefined) throw new Error("missing call.end");
+      expect(callEnd.termination).toEqual({
+        kind: "invalid_tool_arguments",
+        source: "local",
+        stage: "validation",
+      });
       expect(eventsForCall(events, callEnd.callId)).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ eventName: "call.start" }),

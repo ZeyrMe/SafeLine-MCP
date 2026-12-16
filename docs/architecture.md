@@ -287,11 +287,11 @@ The default `--log=memory` keeps a bounded in-process buffer. `--log=file` adds 
 sink with exclusive segment creation, private file modes, rotation, retention, and a best-effort
 directory target; `--log=off` disables optional retention. File writing is asynchronous and
 best-effort: sink failures degrade to memory with bounded stderr warnings and never block or replay
-business work. No exporter, collector or remote endpoint exists. The local operation-chain inspector below is distinct from future diagnostic extraction; OpenTelemetry remains disabled.
+business work. No exporter, collector or remote endpoint exists. OpenTelemetry remains disabled.
 
 ### Local Event Reader and Operation Chains (#15)
 
-`src/observability/event-reader.ts` is the shared internal read boundary for #15 and future #16.
+`src/observability/event-reader.ts` is the shared internal read boundary for #15 and #16.
 `LocalEventReader.readLocalEvents(EventReadScope, EventSelector, signal?)` returns version 1
 `LocalEventSnapshot`: validated events, source (`off`, `memory`, `file`, `mixed`), status,
 cutoff, conflicts, bounded issues, coverage and work counters. Scope is host-created process/session;
@@ -317,9 +317,10 @@ unknown fields/prototype keys, malformed/oversized records, numeric overflow and
 produce bounded diagnostics. No raw line/path/context is exposed to model output.
 
 Reader limits are 2 files, 8 MiB total bytes, 16,384 source events, 4,096 bytes per line and 64 issues.
-It streams 16 KiB chunks. Two active I/O reservations and four waiters bound concurrent reads;
-a 500 ms caller deadline does not release the reservation until outstanding I/O settles and handles
-close. Closed/aborted queries return unavailable. Processing uses a cooperative 100 ms process-CPU budget (including concurrent process work) and
+It streams 16 KiB chunks. Two active I/O reservations and four waiters bound concurrent reads.
+A single 500 ms deadline covers queueing and reading. Cancellation removes a waiter immediately.
+Active I/O retains its reservation until it settles and handles close. Closed or aborted queries return
+unavailable. Processing uses a cooperative 100 ms process-CPU budget (including concurrent process work) and
 bounded phases (file processing yields every 32 records); inspection also has a 500 ms wall cutoff. This is not preemption of synchronous
 JavaScript or a process RSS ceiling. Coverage reports evictions, sink state, observed sequence
 intervals, source truncation and selection independently. EOF never establishes complete history.
@@ -380,11 +381,28 @@ responses within existing host-call/time/response budgets. Querying reads no cre
 business HTTP, asks no approval and creates no business operation; query calls without operations
 are excluded from lists. Repeated reads do not append to the chain being inspected.
 
-For #16, reuse reader scope/source/coverage/issues/work and validator contracts first; reconstruct
-and inspector are optional enrichment. Approval/operation/attempt association and dispatch uncertainty
-must survive any later diagnostic selection. Public feedback would require a separate stricter
-minimization boundary; no diagnostic selector, feedback tool, telemetry, durable index, replay,
-rollback, cross-session CLI or arbitrary-file interface is implemented here.
+### Local diagnostics (#16)
+
+`LocalDiagnostics.extract(instance, selector?, signal?)` returns a version 1 report with source,
+current runtime and capability metadata, up to 20 observed facts, missing-evidence markers and
+separate troubleshooting hints. Reports have a 12 KiB limit after diagnostic redaction. The selector
+accepts `area` (startup, discovery, transport, validation, permissions or execution), an opaque
+`callId`, and inclusive `since` and `until` UTC timestamps with milliseconds. Uncertain results take
+priority, with newest facts first within each group.
+No operation-chain reconstruction, approvals, output resources or persistent logs are required.
+
+Only this reader view admits process startup and host notices, and discovery for one selected
+instance. A host STDIO warning does not identify an HTTP or SSH failure. The transport field describes
+the configured route. Calls must belong to this connection and instance. The extractor checks parent
+IDs, mixed ownership and current operation authority across the retained call before applying time
+and area filters. A local pre-dispatch refusal can contribute a generic category. An authorized start
+without a terminal observation preserves unknown dispatch and outcome. Check the outcome before retrying.
+The report omits operation identifiers, payloads, names, addresses and raw error text.
+
+Discovery failures can be inspected without reconnecting. The reader cannot recover errors before
+logging starts, including early CLI validation failures. Logging off, retention loss, incomplete
+records and selection limits can leave evidence unavailable or partial. The selected process and
+session come from the host. There is no caller-selected file, replay or cross-session lookup.
 
 1. **CLI & Environment Boundary (`src/cli/config.ts`)**
    - Tokens are resolved exclusively from `process.env[tokenEnv]` (default `SAFELINE_TOKEN`).

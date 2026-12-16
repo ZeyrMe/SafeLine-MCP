@@ -24,14 +24,12 @@ import { safeErrorText, redactValue } from "../security/redaction-policy.js";
 import { createSafeLineMcpServer } from "../server/mcp-server.js";
 import { ToolCallTracker } from "../server/tool-call-tracker.js";
 import type { CliConfig } from "../types/contracts.js";
-import { PACKAGE_VERSION } from "../version.js";
+import { PACKAGE_VERSION, SDK_VERSION } from "../version.js";
 import { CliExitError, parseCliArgs } from "./config.js";
 
 export function getPackageVersion(): string {
   return PACKAGE_VERSION;
 }
-
-const SDK_VERSION = "2.5.0";
 
 export async function runCli(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
   let config: CliConfig;
@@ -61,6 +59,8 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     instanceCount: config.instances.length,
     sdkVersion: SDK_VERSION,
   });
+  if (config.warnings.length > 0)
+    recordHostDiagnostic(observability.recorder, "startup.warning", "warn");
 
   const manager = new InstanceManager(config.instances, {
     recorder: observability.recorder,

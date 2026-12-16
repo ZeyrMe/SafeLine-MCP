@@ -82,3 +82,4 @@ export type {
   ChainOperation,
 } from "../chains/reconstruct.js";
 export type { OperationDeliveryEvent } from "./events.js";
+export { LocalDiagnostics, type DiagnosticReport, type DiagnosticSelector } from "./diagnostics.js";

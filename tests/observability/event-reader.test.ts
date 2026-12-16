@@ -11,14 +11,58 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import {
+  LOCAL_EVENT_LIMITS,
+  LocalEventReader,
+  normalizeLocalEvents,
+} from "../../src/observability/event-reader.js";
 import { startCall, startSession } from "../../src/observability/context.js";
-import { LocalEventReader, normalizeLocalEvents } from "../../src/observability/event-reader.js";
 import { captureEventDirectory, fileIdentity } from "../../src/observability/event-source.js";
 import { JsonlSink } from "../../src/observability/jsonl-sink.js";
 import { MemoryEventBuffer } from "../../src/observability/memory.js";
 import { EventRecorder } from "../../src/observability/record.js";
 import { setupObservability } from "../../src/observability/setup.js";
+
+function blockedReader() {
+  const memory = new MemoryEventBuffer({ maxEvents: 1 });
+  const recorder = new EventRecorder({ sinks: [(event) => memory.push(event)] });
+  const session = startSession(recorder, { toolMode: "codemode" });
+  startCall(session, "execute");
+  const scope = { processId: recorder.processId, sessionId: session.sessionId };
+  const identity = { dev: "1", ino: "2", uid: "3", mode: 0o700, nlink: "1" };
+  const pending: Array<() => void> = [];
+  const reader = new LocalEventReader({
+    memory,
+    recorder,
+    sinkState: () => "file",
+    files: () => ({
+      directory: "unused",
+      directoryIdentity: identity,
+      namespace: "test",
+      segments: [{ index: 0, identity }],
+    }),
+    fs: {
+      open,
+      lstat: async () => {
+        const gate = Promise.withResolvers<void>();
+        pending.push(gate.resolve);
+        await gate.promise;
+        throw new Error("source unavailable");
+      },
+    },
+  });
+  return {
+    reader,
+    pending,
+    read: (signal?: AbortSignal) => reader.readLocalEvents(scope, {}, signal),
+    cleanup: () => {
+      reader.close();
+      for (const release of pending) release();
+      vi.useRealTimers();
+    },
+  };
+}
 
 async function diskFixture() {
   const directory = await mkdtemp(join(tmpdir(), "chain-reader-"));
@@ -108,6 +152,169 @@ describe("shared bounded local event reader", () => {
     expect((await reader.readLocalEvents(scope, {}, aborted.signal)).status).toBe("unavailable");
     reader.close();
     expect((await reader.readLocalEvents(scope)).status).toBe("unavailable");
+  });
+  it("adds only host-selected process and discovery facts to the current session", async () => {
+    const memory = new MemoryEventBuffer();
+    const recorder = new EventRecorder({ sinks: [(event) => memory.push(event)] });
+    const processStart = recorder.record({
+      eventName: "process.start",
+      appVersion: "1.0.0",
+      sdkVersion: "2.5.0",
+      nodeMajor: 24,
+      platform: "linux",
+      arch: "x64",
+      toolMode: "codemode",
+      instanceCount: 2,
+    });
+    const diagnostic = recorder.record({
+      eventName: "host.diagnostic",
+      diagnostic: "startup.warning",
+    });
+    const start = recorder.record({ eventName: "discovery.start", instanceId: "selected" });
+    const end = recorder.record({
+      eventName: "discovery.end",
+      instanceId: "selected",
+      durationUs: 20,
+      outcome: "failure",
+    });
+    const session = startSession(recorder, { toolMode: "codemode" });
+    const call = startCall(session, "execute", "selected");
+    const other = startSession(recorder, { toolMode: "conventional" });
+    startCall(other, "instances");
+    recorder.record({ eventName: "discovery.start", instanceId: "other" });
+    recorder.record({
+      eventName: "discovery.end",
+      instanceId: "other",
+      durationUs: 2,
+      outcome: "success",
+    });
+    recorder.record({
+      eventName: "discovery.start",
+      instanceId: "selected",
+      sessionId: other.sessionId,
+    });
+    recorder.record({
+      eventName: "discovery.start",
+      instanceId: "selected",
+      callId: call.scope.callId,
+    });
+    recorder.record({
+      eventName: "host.diagnostic",
+      diagnostic: "sdk.error",
+      instanceId: "selected",
+    });
+    recorder.record({
+      eventName: "host.diagnostic",
+      diagnostic: "sdk.error",
+      callId: call.scope.callId,
+    });
+    recorder.record({ eventName: "sink.gap", gap: "memory", dropped: 1 });
+    recorder.record({
+      eventName: "process.end",
+      reason: "signal",
+      sinkState: "memory",
+      instanceId: "selected",
+    });
+    const processEnd = recorder.record({
+      eventName: "process.end",
+      reason: "signal",
+      sinkState: "memory",
+    });
+    new EventRecorder({ sinks: [(event) => memory.push(event)] }).record({
+      eventName: "discovery.start",
+      instanceId: "selected",
+    });
+    expect(recorder.stats.dropped).toBe(0);
+    const reader = new LocalEventReader({ memory, recorder, sinkState: () => "memory" });
+    const scope = { processId: recorder.processId, sessionId: session.sessionId };
+    const diagnosticScope = { ...scope, diagnosticInstanceId: "selected" };
+    const sessionIds = [session.sessionEventId, call.scope.callStartEventId];
+    const ordinary = await reader.readLocalEvents(scope);
+    expect(ordinary.events.map((event) => event.eventId)).toEqual(sessionIds);
+    const expanded = await reader.readLocalEvents(diagnosticScope);
+    expect(expanded.events.map((event) => event.eventId)).toEqual([
+      processStart,
+      diagnostic,
+      start,
+      end,
+      ...sessionIds,
+      processEnd,
+    ]);
+    const selected = await reader.readLocalEvents(diagnosticScope, { callId: call.scope.callId });
+    expect(selected.events.map((event) => event.eventId)).toEqual([call.scope.callStartEventId]);
+    const prefix = await reader.readLocalEvents(diagnosticScope, { cutoff: 1 });
+    expect(prefix.events.map((event) => event.eventId)).toEqual([processStart, diagnostic]);
+    expect(
+      (await reader.readLocalEvents(diagnosticScope, { since: "2999-01-01T00:00:00.000Z" })).events,
+    ).toEqual([]);
+    reader.close();
+  });
+  it("charges queueing and active IO to one caller deadline without releasing stalled IO", async () => {
+    const { read, pending, cleanup } = blockedReader();
+    vi.useFakeTimers();
+    try {
+      const first = read();
+      const second = read();
+      const settled = vi.fn();
+      const queued = read().then(settled);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(pending).toHaveLength(2);
+      pending[0]?.();
+      await vi.advanceTimersByTimeAsync(LOCAL_EVENT_LIMITS.wallMs - 401);
+      expect((await first).status).toBe("partial");
+      expect(pending).toHaveLength(3);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledWith(expect.objectContaining({ status: "unavailable" }));
+      await queued;
+      expect((await second).status).toBe("unavailable");
+      const retry = read();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pending).toHaveLength(3);
+      pending[2]?.();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pending).toHaveLength(4);
+      pending[3]?.();
+      expect((await retry).status).toBe("partial");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      cleanup();
+    }
+  });
+  it("removes cancelled waiters immediately and closes active and queued reads without timers", async () => {
+    const { reader, read, pending, cleanup } = blockedReader();
+    vi.useFakeTimers();
+    try {
+      const active = [read(), read()];
+      const controller = new AbortController();
+      const settled = vi.fn();
+      const cancelled = Promise.all(Array.from({ length: 4 }, () => read(controller.signal))).then(
+        settled,
+      );
+      expect((await read()).status).toBe("unavailable");
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toHaveBeenCalledWith(
+        Array.from({ length: 4 }, () => expect.objectContaining({ status: "unavailable" })),
+      );
+      await cancelled;
+      const replacement = read();
+      pending[0]?.();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pending).toHaveLength(3);
+      const queued = read();
+      reader.close();
+      expect(
+        (await Promise.all([...active, replacement, queued])).map((result) => result.status),
+      ).toEqual(["partial", "unavailable", "unavailable", "unavailable"]);
+      expect(vi.getTimerCount()).toBe(0);
+      for (const release of pending) release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pending).toHaveLength(3);
+      expect((await read()).status).toBe("unavailable");
+    } finally {
+      cleanup();
+    }
   });
   it("deduplicates key-order changes and quarantines conflicting identities", () => {
     const events: unknown[] = [];
@@ -319,7 +526,10 @@ describe("shared bounded local event reader", () => {
         },
       });
       try {
-        expect((await reader.readLocalEvents(f.scope)).status).toBe("unavailable");
+        const interrupted = await reader.readLocalEvents(f.scope);
+        expect(interrupted.status).toBe("unavailable");
+        expect(interrupted.coverage.truncated).toBe(true);
+        expect(interrupted.issues).toEqual([{ code: "read_unavailable" }]);
         expect(calls).toBe(1);
         release?.();
         await new Promise((resolve) => setTimeout(resolve, 20));
