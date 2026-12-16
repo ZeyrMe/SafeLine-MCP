@@ -1,4 +1,6 @@
 import {
+  chmod,
+  lstat,
   mkdir,
   mkdtemp,
   open,
@@ -6,15 +8,13 @@ import {
   rm,
   symlink,
   writeFile,
-  chmod,
-  lstat,
 } from "node:fs/promises";
-import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { captureEventDirectory, fileIdentity } from "../../src/observability/event-source.js";
-import { LocalEventReader, normalizeLocalEvents } from "../../src/observability/event-reader.js";
 import { startCall, startSession } from "../../src/observability/context.js";
+import { LocalEventReader, normalizeLocalEvents } from "../../src/observability/event-reader.js";
+import { captureEventDirectory, fileIdentity } from "../../src/observability/event-source.js";
 import { JsonlSink } from "../../src/observability/jsonl-sink.js";
 import { MemoryEventBuffer } from "../../src/observability/memory.js";
 import { EventRecorder } from "../../src/observability/record.js";
@@ -163,6 +163,32 @@ describe("shared bounded local event reader", () => {
         ).toBe("unavailable");
       } finally {
         await fixture.cleanup();
+      }
+    },
+  );
+  it.skipIf(process.platform === "win32")(
+    "marks explicitly supplied segments beyond the reader bound as truncated",
+    async () => {
+      const f = await diskFixture();
+      const first = f.source.segments[0];
+      if (first === undefined) throw new Error("Missing segment authority");
+      const reader = new LocalEventReader({
+        memory: f.memory,
+        recorder: f.recorder,
+        sinkState: () => "file",
+        files: () => ({
+          ...f.source,
+          segments: [...f.source.segments, first, first],
+        }),
+      });
+      try {
+        const result = await reader.readLocalEvents(f.scope);
+        expect(result.coverage.truncated).toBe(true);
+        expect(result.issues.some((issue) => issue.code === "read_limit")).toBe(true);
+        expect(result.status).toBe("partial");
+      } finally {
+        reader.close();
+        await f.cleanup();
       }
     },
   );
@@ -338,6 +364,49 @@ describe("shared bounded local event reader", () => {
         expect(opens).toBe(2);
       } finally {
         reader.close();
+        await f.cleanup();
+      }
+    },
+  );
+  it.skipIf(process.platform === "win32")(
+    "removes a cancelled queued read without starting another file operation",
+    async () => {
+      const f = await diskFixture();
+      const pending: Array<() => void> = [];
+      let lstatCalls = 0;
+      const reader = new LocalEventReader({
+        memory: f.memory,
+        recorder: f.recorder,
+        sinkState: () => "file",
+        files: () => f.source,
+        fs: {
+          open,
+          lstat: async (...args) => {
+            lstatCalls += 1;
+            const gate = Promise.withResolvers<void>();
+            pending.push(gate.resolve);
+            await gate.promise;
+            return await lstat(...args);
+          },
+        },
+      });
+      try {
+        const active = [reader.readLocalEvents(f.scope), reader.readLocalEvents(f.scope)];
+        for (let index = 0; index < 20 && pending.length < 2; index += 1) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        expect(pending).toHaveLength(2);
+        const controller = new AbortController();
+        const queued = reader.readLocalEvents(f.scope, {}, controller.signal);
+        controller.abort();
+        expect((await queued).status).toBe("unavailable");
+        expect(lstatCalls).toBe(2);
+        reader.close();
+        for (const release of pending) release();
+        await Promise.all(active);
+      } finally {
+        reader.close();
+        for (const release of pending) release();
         await f.cleanup();
       }
     },

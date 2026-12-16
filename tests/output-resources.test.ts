@@ -12,24 +12,27 @@ import type {
   ResourceObserver,
   ResourceReference,
 } from "../src/resources/contracts.js";
+import * as detection from "../src/resources/detect.js";
 import { type ResourceSession, ResourceStore } from "../src/resources/store.js";
 import type { TruncationInfo } from "../src/types/contracts.js";
 
-type DetectorFn = (text: string) => ResourceDetection;
+type DetectorFn = (text: string, chargeInflate: (bytes: number) => boolean) => ResourceDetection;
 
 const detector = vi.hoisted(() => ({
   fn: ((_text: string) => ({ decision: "keep" })) as DetectorFn,
   calls: 0,
 }));
 
-vi.mock("../src/resources/detect.js", () => ({
-  isDataUrl: (text: string): boolean => /^data:/iu.test(text),
-  detectResourceString: (text: string): ResourceDetection => {
+vi.mock(import("../src/resources/detect.js"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  detectResourceString: (
+    text: string,
+    _secrets: unknown,
+    chargeInflate = () => true,
+  ): ResourceDetection => {
     detector.calls += 1;
-    return detector.fn(text);
+    return detector.fn(text, chargeInflate);
   },
-  isResourceStringCandidate: (text: string): boolean =>
-    text.startsWith("data:") || text.startsWith("iVBORw0KGgo"),
 }));
 
 function abortError(): Error {
@@ -521,6 +524,39 @@ describe("resource offload", () => {
     expectFinalSize(result);
   });
 
+  it("does not consume media inspections on ordinary long text", () => {
+    detector.fn = (text) =>
+      text.startsWith("data:")
+        ? { decision: "offload", kind: "text", mimeType: "text/plain", bytes: Buffer.from("ok") }
+        : { decision: "keep" };
+    const session = resourceSession();
+    const result = formatValue(
+      { notes: Array(256).fill("plain text ".repeat(210)), attachment: media("last") },
+      { resources: { session, instance: "prod" } },
+    );
+    const content = parseContent(result);
+    expect(content["resources"]).toMatchObject([{ path: "/value/attachment" }]);
+    expectReferencesResolve(content);
+    expect(detector.calls).toBe(1);
+    expectFinalSize(result);
+  });
+
+  it("charges inflation across all images even if every decoded image is rejected", () => {
+    let inflations = 0;
+    detector.fn = (_text, chargeInflate) => {
+      if (!chargeInflate(1024 * 1024)) return { decision: "omit", reason: "media_budget" };
+      inflations += 1;
+      return { decision: "omit", reason: "unsafe_media" };
+    };
+    const session = resourceSession();
+    const result = formatValue(Array(12).fill(media("compressed")), {
+      resources: { session, instance: "prod" },
+    });
+    expect(inflations).toBe(7);
+    expect(lossesOf(parseContent(result))).toContain("media-budget");
+    expect(session.calls).toHaveLength(0);
+  });
+
   it("omits raw recognized media after the quota without decoding the remainder", () => {
     detector.fn = () => ({
       decision: "offload",
@@ -769,6 +805,33 @@ describe("snapshots", () => {
 });
 
 describe("atomicity and cancellation", () => {
+  it("does not expose unchecked media or a raw instance name if planning fails", () => {
+    const session = resourceSession();
+    const estimate = vi
+      .spyOn(detection, "estimateResourceDecodeBytes")
+      .mockImplementationOnce(() => {
+        throw new Error("unexpected planner failure");
+      });
+    try {
+      const result = formatValue(media("private"), {
+        secrets: ["private-instance"],
+        instance: "private-instance",
+        resources: { session, instance: "private-instance" },
+      });
+      expect(result.text).not.toContain("private-instance");
+      expect(result.text).not.toContain("data:text/plain");
+      expect(parseContent(result)).toMatchObject({
+        value: "[Resource omitted]",
+        truncated: true,
+        recovery: "unavailable",
+      });
+      expect(session.calls).toHaveLength(0);
+      expectFinalSize(result);
+    } finally {
+      estimate.mockRestore();
+    }
+  });
+
   it("respects hard caps with resource metadata included", () => {
     detector.fn = () => ({
       decision: "offload",
@@ -812,6 +875,20 @@ describe("atomicity and cancellation", () => {
     expect(lossesOf(content)).toContain("media-omitted");
     expect(session.transactions[0]?.rolledBack).toBe(true);
     expect(session.committedUris).toEqual([]);
+  });
+
+  it("reports a refused JSON snapshot rather than a media loss on commit failure", () => {
+    const session = resourceSession({ commitError: new Error("store closed") });
+    const result = formatValue(
+      { notes: "ordinary text ".repeat(3_000) },
+      { resources: { session, instance: "prod" } },
+    );
+    const content = parseContent(result);
+    expect(content["resources"]).toBeUndefined();
+    expect(content["recovery"]).toBe("unavailable");
+    expect(lossesOf(content)).toEqual(["snapshot-unavailable"]);
+    expect(session.transactions[0]?.rolledBack).toBe(true);
+    expectFinalSize(result);
   });
 
   it("rejects an already-aborted signal before reserving", async () => {

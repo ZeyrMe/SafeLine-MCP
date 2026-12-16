@@ -419,6 +419,7 @@ export class ApprovalService {
       record.controller.signal.addEventListener("abort", onInternalAbort, { once: true });
       Promise.resolve()
         .then(() => {
+          if (settled) return;
           if (record.controller.signal.aborted) {
             finish(() =>
               reject(
@@ -455,11 +456,13 @@ export class ApprovalService {
         ),
       };
     }
-    if (record.abortError !== undefined) {
+    const failure =
+      record.abortError ?? this.#poisoned.get(record.channel) ?? record.channel.failure;
+    if (failure !== undefined) {
       return {
         ok: false,
-        decision: decisionForError(record.abortError),
-        error: record.abortError,
+        decision: decisionForError(failure),
+        error: failure,
       };
     }
     if (record.controller.signal.aborted) {
@@ -652,8 +655,8 @@ function classifyDecision(value: unknown): ClassifiedDecision {
 }
 
 function readPlainRecord(value: unknown): PlainRecord | undefined {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
-  if (types.isProxy(value)) return undefined;
+  if (value === null || typeof value !== "object") return undefined;
+  if (types.isProxy(value) || Array.isArray(value)) return undefined;
   const prototype: unknown = Object.getPrototypeOf(value);
   if (prototype !== Object.prototype && prototype !== null) return undefined;
   const descriptors = Object.getOwnPropertyDescriptors(value);

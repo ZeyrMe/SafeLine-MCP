@@ -1,6 +1,6 @@
 import { Client } from "@modelcontextprotocol/client";
-import { InMemoryTransport } from "@modelcontextprotocol/server";
-import { describe, expect, it } from "vitest";
+import { InMemoryTransport, McpServer } from "@modelcontextprotocol/server";
+import { describe, expect, it, vi } from "vitest";
 import { WorkerPool } from "../../src/codemode/sandbox.js";
 import { InstanceManager } from "../../src/instances/manager.js";
 import { recordProcessStart } from "../../src/observability/context.js";
@@ -74,6 +74,7 @@ function collector(): { readonly sink: Sink; readonly events: () => RuntimeEvent
 
 interface Harness {
   readonly client: Client;
+  readonly instanceId: (name: string) => string | undefined;
   readonly events: () => RuntimeEvent[];
   readonly cleanup: () => Promise<void>;
 }
@@ -110,6 +111,7 @@ async function connect(
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
   return {
     client,
+    instanceId: (name) => manager.getObservabilityInstanceId(name),
     events: collected.events,
     cleanup: async () => {
       await client.close();
@@ -157,6 +159,34 @@ function expectOneOutputPerCall(events: readonly RuntimeEvent[]): void {
 }
 
 describe("server call events", () => {
+  it("records native SDK warnings without retaining SDK arguments", async () => {
+    const collected = collector();
+    const manager = new InstanceManager([makeConfig()], {
+      clientFactory: () => fakeClient(),
+      recorder: new EventRecorder({ sinks: [collected.sink] }),
+    });
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const server = createSafeLineMcpServer(manager);
+    try {
+      if (!(server instanceof McpServer)) throw new Error("Expected Code Mode server");
+      server.registerTool(`invalid name ${TOKEN}`, {}, async () => ({ content: [] }));
+      const warnings = collected.events().filter((event) => event.eventName === "host.diagnostic");
+      expect(warnings.length).toBeGreaterThan(0);
+      expect(warnings).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ diagnostic: "sdk.warning", level: "warn" }),
+        ]),
+      );
+      expect(JSON.stringify(warnings)).not.toContain(TOKEN);
+      expect(stderr).toHaveBeenCalledWith("[safeline-mcp] SDK warning\n");
+      expect(JSON.stringify(stderr.mock.calls)).not.toContain(TOKEN);
+    } finally {
+      stderr.mockRestore();
+      await server.close();
+      await manager.close();
+    }
+  });
+
   it("links session.negotiated to process.start in both modes", async () => {
     for (const codemode of [true, false]) {
       const harness = await connect(codemode);
@@ -220,18 +250,120 @@ describe("server call events", () => {
     }
   });
 
-  it("records output.end for an unknown conventional tool", async () => {
-    const harness = await connect(false);
+  it("preserves budget termination without marking a returned error as dropped", async () => {
+    const harness = await connect(true);
     try {
       const result = await harness.client.callTool({
-        name: "safeline_missing_tool_0123456789abcdef",
-        arguments: {},
+        name: "execute",
+        arguments: { code: "await runtime.sleep(15001); return 1;" },
       });
       expect(result.isError).toBe(true);
+      const structured = result.structuredContent as Record<string, unknown> | undefined;
+      expect(structured?.["termination"]).toMatchObject({
+        kind: "wait_budget_exceeded",
+        source: "budget",
+        stage: "budget",
+      });
       const events = harness.events();
       expectOneOutputPerCall(events);
+      expect(events.find((event) => event.eventName === "call.end")).toMatchObject({
+        outcome: "failure",
+        termination: {
+          kind: "wait_budget_exceeded",
+          source: "budget",
+          stage: "budget",
+        },
+      });
       const output = events.find((event) => event.eventName === "output.end");
       expect(output?.outputBytes).toBe(Buffer.byteLength(textOf(result), "utf8"));
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it("does not accept script-supplied termination as host metadata", async () => {
+    const harness = await connect(true);
+    try {
+      const result = await harness.client.callTool({
+        name: "execute",
+        arguments: {
+          code: 'return { termination: { kind: "timeout", source: "sandbox", stage: "script" } };',
+        },
+      });
+      expect(result.isError).toBe(false);
+      expectOneOutputPerCall(harness.events());
+      const callEnd = harness.events().find((event) => event.eventName === "call.end");
+      expect(callEnd).toMatchObject({ outcome: "success" });
+      expect(callEnd).not.toHaveProperty("termination");
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it.each(["safeline_missing_tool_0123456789abcdef", "execute", "unregistered"])(
+    "records output but not the unregistered conventional name %s",
+    async (name) => {
+      const harness = await connect(false);
+      try {
+        const result = await harness.client.callTool({ name, arguments: {} });
+        expect(result.isError).toBe(true);
+        const events = harness.events();
+        expectOneOutputPerCall(events);
+        expect(events.find((event) => event.eventName === "call.start")?.tool).toBe("unknown");
+        expect(events.find((event) => event.eventName === "call.end")?.tool).toBe("unknown");
+        expect(JSON.stringify(events)).not.toContain(name);
+        const output = events.find((event) => event.eventName === "output.end");
+        expect(output?.outputBytes).toBe(Buffer.byteLength(textOf(result), "utf8"));
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  );
+
+  it.each([true, false])("correlates opaque instance IDs (codemode=%s)", async (codemode) => {
+    const instances = ["private-east", "private-west"];
+    const harness = await connect(codemode, instances.map(makeConfig));
+    try {
+      const tools = await harness.client.listTools();
+      const operation = tools.tools.find((tool) => tool.name.startsWith("safeline_"));
+      const name = codemode ? "execute" : operation?.name;
+      if (name === undefined) throw new Error("missing conventional tool");
+      const ids = instances.map(harness.instanceId);
+      expect(new Set(ids).size).toBe(2);
+      for (const instance of instances) {
+        const instanceId = harness.instanceId(instance);
+        expect(instanceId).toBeDefined();
+        const before = harness.events().length;
+        const result = await harness.client.callTool({
+          name,
+          arguments: codemode
+            ? {
+                instance,
+                code: 'return await safeline.request({ method: "GET", path: "/api/open/events" });',
+              }
+            : { instance },
+        });
+        expect(result.isError).not.toBe(true);
+        const events = harness.events();
+        expect(events).toContainEqual(
+          expect.objectContaining({ eventName: "discovery.end", instanceId }),
+        );
+        expect(JSON.stringify(events)).not.toContain(instance);
+        const call = events.slice(before);
+        const start = call.find((event) => event.eventName === "call.start");
+        expect(start?.tool).toBe(name);
+        const operations = call.filter((event) => "operationId" in event);
+        expect(operations.map((event) => event.eventName)).toEqual([
+          "operation.start",
+          "http.attempt.start",
+          "http.attempt.end",
+          "operation.end",
+          "operation.delivery",
+        ]);
+        for (const event of operations) {
+          expect(event).toMatchObject({ instanceId, callId: start?.callId });
+        }
+      }
     } finally {
       await harness.cleanup();
     }

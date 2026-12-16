@@ -8,14 +8,15 @@ import type {
   DiscoveryEndEvent,
   EventLevel,
   EventTermination,
-  HttpAttemptEndEvent,
   HostDiagnosticEvent,
+  HttpAttemptEndEvent,
+  OperationDelivery,
   OperationEndEvent,
   OperationOutcome,
-  OperationDelivery,
   OutputEndEvent,
   RuntimeEventInput,
 } from "./events.js";
+import { isTool } from "./events.js";
 import type { EventRecorder } from "./record.js";
 
 /**
@@ -58,9 +59,6 @@ export interface SessionScope {
   readonly toolMode: "codemode" | "conventional";
 }
 
-const MAX_TOOL_NAME_CHARS = 120;
-const TOOL_NAME_PATTERN =
-  /^(?:instances|operation_chain|search|execute|artifacts_read|resources_read|safeline_[a-z0-9_]{1,54}_[a-f0-9]{12,64})$/;
 const ERROR_KIND_PATTERN = /^[a-z0-9][a-z0-9_]{0,63}$/;
 const FALLBACK_ERROR_KIND = "unclassified";
 const TERMINATION_FALLBACK_KIND = "unclassified";
@@ -131,7 +129,7 @@ function durationUsSince(startedAtMs: number): number {
 
 /** Returns a tool name the event validator accepts, or `null` for anything else. */
 export function safeToolName(name: string): string | null {
-  return name.length <= MAX_TOOL_NAME_CHARS && TOOL_NAME_PATTERN.test(name) ? name : null;
+  return isTool(name) ? name : null;
 }
 
 /** Normalizes a #22 `kind` into the bounded token the event contract accepts. */
@@ -163,40 +161,65 @@ export function operationKeyHash(operationKey: string): string {
   return createHash("sha256").update(operationKey).digest("hex").slice(0, 16);
 }
 
+interface SessionFields {
+  readonly toolMode: SessionScope["toolMode"];
+  readonly processStartEventId?: string;
+}
+
+export function prepareSession(
+  recorder: EventRecorder,
+  fields: SessionFields,
+): { readonly scope: SessionScope; readonly negotiate: (protocolRevision?: string) => void } {
+  const sessionId = recorder.newId();
+  let sessionEventId: string | undefined;
+  let negotiated = false;
+  return {
+    scope: {
+      recorder,
+      sessionId,
+      toolMode: fields.toolMode,
+      get sessionEventId() {
+        return sessionEventId;
+      },
+    },
+    negotiate(protocolRevision) {
+      if (negotiated) return;
+      negotiated = true;
+      sessionEventId = recorder.record({
+        eventName: "session.negotiated",
+        sessionId,
+        toolMode: fields.toolMode,
+        ...(fields.processStartEventId === undefined
+          ? {}
+          : { parentId: fields.processStartEventId }),
+        ...(protocolRevision === undefined ? {} : { protocolRevision }),
+      });
+    },
+  };
+}
+
 export function startSession(
   recorder: EventRecorder,
-  fields: {
-    readonly toolMode: "codemode" | "conventional";
-    readonly protocolRevision?: string;
-    readonly processStartEventId?: string;
-  },
+  fields: SessionFields & { readonly protocolRevision?: string },
 ): SessionScope {
-  const sessionId = recorder.newId();
-  const sessionEventId = recorder.record({
-    eventName: "session.negotiated",
-    sessionId,
-    toolMode: fields.toolMode,
-    ...(fields.processStartEventId === undefined ? {} : { parentId: fields.processStartEventId }),
-    ...(fields.protocolRevision === undefined ? {} : { protocolRevision: fields.protocolRevision }),
-  });
-  return { recorder, sessionId, sessionEventId, toolMode: fields.toolMode };
+  const session = prepareSession(recorder, fields);
+  session.negotiate(fields.protocolRevision);
+  return session.scope;
 }
 
 export function startCall(
   session: SessionScope,
   toolName: string,
   instanceId?: string,
-): { readonly scope: CallScope; readonly tool: string | null } {
-  const tool = safeToolName(toolName);
+): { readonly scope: CallScope; readonly tool: string } {
+  const tool = safeToolName(toolName) ?? "unknown";
   const callId = session.recorder.newId();
-  // An unrecognized tool name is still a real call; record it under a fixed safe label.
-  const recordedTool = tool ?? "instances";
   const callStartEventId = session.recorder.record({
     eventName: "call.start",
     callId,
     sessionId: session.sessionId,
     ...(session.sessionEventId === undefined ? {} : { parentId: session.sessionEventId }),
-    tool: recordedTool,
+    tool,
     ...(instanceId === undefined ? {} : { instanceId }),
   });
   return {
@@ -228,7 +251,7 @@ export function endCall(
     ...(scope.instanceId === undefined ? {} : { instanceId: scope.instanceId }),
     ...(scope.sessionId === undefined ? {} : { sessionId: scope.sessionId }),
     ...(scope.callStartEventId === undefined ? {} : { parentId: scope.callStartEventId }),
-    tool: safeToolName(fields.tool) ?? "instances",
+    tool: safeToolName(fields.tool) ?? "unknown",
     outcome: fields.outcome,
     isError: fields.isError,
     durationUs: durationUsSince(fields.startedAtMs),
@@ -444,7 +467,8 @@ export function recordHostDiagnostic(
 }
 
 const DELIVERED_OPERATIONS = new WeakSet<OperationScope>();
-/** Observes a host handoff only, never projection/consumption by the model. */
+
+/** Observes a host handoff only, never projection or consumption by the model. */
 export function recordOperationDelivery(scope: OperationScope, delivery: OperationDelivery): void {
   if (DELIVERED_OPERATIONS.has(scope)) return;
   DELIVERED_OPERATIONS.add(scope);

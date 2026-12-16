@@ -1,5 +1,5 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { describe, expect, it } from "vitest";
@@ -14,19 +14,15 @@ import type { RuntimeEvent } from "../../src/observability/events.js";
 import { EventRecorder, type Sink } from "../../src/observability/record.js";
 import { setupObservability } from "../../src/observability/setup.js";
 
-const SCRATCH_ROOT = join(tmpdir(), "..", "safeline-mcp-obs-scratch");
-
 /**
  * The log directory resolver refuses system temp, cwd and npm-cache locations,
- * so these tests need a private 0700 directory outside of `os.tmpdir()`.
+ * so these tests need a private 0700 directory under the current user's home.
  */
 async function scratchHome(label: string): Promise<{
   readonly home: string;
   readonly cleanup: () => Promise<void>;
 }> {
-  await mkdir(SCRATCH_ROOT, { recursive: true, mode: 0o700 });
-  const home = await mkdtemp(join(SCRATCH_ROOT, `${label}-`));
-  await mkdir(home, { recursive: true, mode: 0o700 });
+  const home = await mkdtemp(join(homedir(), `.safeline-mcp-obs-${label}-`));
   return {
     home,
     // A sink may still be draining when a test ends. Give it a moment to

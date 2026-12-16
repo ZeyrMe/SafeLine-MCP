@@ -1,16 +1,39 @@
 import { execFile } from "node:child_process";
-import http from "node:http";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import http from "node:http";
+import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { describe, expect, it } from "vitest";
-import { createIsolatedChildEnv } from "./helpers/raw-stdio.js";
+import {
+  createIsolatedChildEnv,
+  RawStdioServer,
+  SyntheticSafeLineServer,
+} from "./helpers/raw-stdio.js";
 
 const execFileAsync = promisify(execFile);
 const CLI_ENTRY = path.resolve(process.cwd(), "dist/cli/index.js");
+const MODERN_ENVELOPE = {
+  _meta: {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+    "io.modelcontextprotocol/clientInfo": { name: "diagnostic-session", version: "1" },
+  },
+};
+const UNKNOWN_TOOL = "safeline_private_canary_0123456789abcdef";
+const SESSION_REQUESTS = {
+  probe: ["none"],
+  legacy: ["none", "tools/call"],
+  modern: [
+    "tools/list",
+    "tools/call",
+    "resources/list",
+    "resources/templates/list",
+    "resources/read",
+  ],
+} as const;
 
 const SWAGGER = {
   swagger: "2.0",
@@ -49,13 +72,239 @@ function startMockSafeLine(): Promise<number> {
   });
 }
 
+async function readEvents(logDir: string): Promise<Record<string, unknown>[]> {
+  const events: Record<string, unknown>[] = [];
+  for (const file of await readdir(logDir)) {
+    if (!file.endsWith(".jsonl")) continue;
+    const content = await readFile(path.join(logDir, file), "utf8");
+    expect(content).not.toContain(UNKNOWN_TOOL);
+    expect(content).not.toContain("safeline-resource://");
+    events.push(
+      ...content
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>),
+    );
+  }
+  return events;
+}
+
 describe("local diagnostics JSONL", () => {
+  for (const conventional of [false, true]) {
+    const mode = conventional ? "conventional" : "Code Mode";
+    for (const opening of ["probe", "legacy", "modern"] as const) {
+      for (const method of SESSION_REQUESTS[opening]) {
+        it(`records only negotiated sessions (${mode}, ${opening}, ${method})`, async () => {
+          const logRoot = await mkdtemp(path.join(homedir(), ".safeline-session-"));
+          const logDir = path.join(logRoot, "logs");
+          let upstream: SyntheticSafeLineServer | undefined;
+          let child: RawStdioServer | undefined;
+          try {
+            upstream = await SyntheticSafeLineServer.start();
+            child = await RawStdioServer.start({
+              label: "diagnostic-session",
+              args: [
+                CLI_ENTRY,
+                "--url",
+                upstream.url,
+                "--log=file",
+                "--log-dir",
+                logDir,
+                ...(conventional ? ["--codemode=false"] : []),
+              ],
+            });
+            const probes = method.startsWith("resources/") ? 0 : 2;
+            for (let probe = 0; probe < probes; probe += 1) {
+              const discovery = await child.request("server/discover", MODERN_ENVELOPE);
+              expect(discovery.result).toMatchObject({ resultType: "complete" });
+            }
+            if (opening === "legacy") {
+              const initialized = await child.request("initialize", {
+                protocolVersion: "2025-11-25",
+                capabilities: {},
+                clientInfo: { name: "diagnostic-session", version: "1" },
+              });
+              expect(initialized.result).toMatchObject({ protocolVersion: "2025-11-25" });
+              await child.notify("notifications/initialized");
+            }
+            if (method === "tools/call") {
+              const response = await child.request(method, {
+                ...(opening === "modern" ? MODERN_ENVELOPE : {}),
+                name: conventional ? UNKNOWN_TOOL : "instances",
+                arguments: {},
+              });
+              expect(response.error).toBeUndefined();
+              if (conventional) expect(response.result).toMatchObject({ isError: true });
+            } else if (method === "resources/read") {
+              const response = await child.request(method, {
+                ...MODERN_ENVELOPE,
+                uri: `safeline-resource://${"a".repeat(48)}`,
+              });
+              expect(response.error).toMatchObject({
+                code: -32602,
+                data: { code: "resource_unavailable" },
+              });
+            } else if (method !== "none") {
+              const listed = await child.request(method, MODERN_ENVELOPE);
+              expect(listed.result).toMatchObject({ resultType: "complete" });
+            }
+            expect(upstream.apiRequests).toHaveLength(0);
+            child.closeStdin();
+            expect(await child.waitForExit()).toEqual({ code: 0, signal: null });
+            child.assertProtocolClean();
+            const events = await readEvents(logDir);
+            expect(events.at(-1)?.["eventName"]).toBe("process.end");
+            const sessions = events.filter((event) => event["eventName"] === "session.negotiated");
+            expect(sessions).toHaveLength(opening === "probe" ? 0 : 1);
+            if (opening !== "probe") {
+              const started = events.find((event) => event["eventName"] === "process.start");
+              expect(started?.["eventId"]).toBeTypeOf("string");
+              expect(sessions[0]).toMatchObject({
+                protocolRevision: opening === "legacy" ? "2025-11-25" : "2026-07-28",
+                toolMode: conventional ? "conventional" : "codemode",
+                parentId: started?.["eventId"],
+              });
+            }
+            const starts = events.filter((event) => event["eventName"] === "call.start");
+            const ends = events.filter((event) => event["eventName"] === "call.end");
+            const call = method === "tools/call" || method === "resources/read";
+            expect(starts).toHaveLength(call ? 1 : 0);
+            expect(ends).toHaveLength(call ? 1 : 0);
+            if (call) {
+              const sessionId = sessions[0]?.["sessionId"];
+              const callId = starts[0]?.["callId"];
+              expect(sessionId).toBeTypeOf("string");
+              expect(callId).toBeTypeOf("string");
+              const tool =
+                method === "resources/read"
+                  ? "resources_read"
+                  : conventional
+                    ? "unknown"
+                    : "instances";
+              expect(starts[0]).toMatchObject({
+                sessionId,
+                tool,
+                parentId: sessions[0]?.["eventId"],
+              });
+              expect(ends[0]).toMatchObject({
+                sessionId,
+                callId,
+                tool,
+                parentId: starts[0]?.["eventId"],
+              });
+              if (method === "resources/read") {
+                expect(events.filter((event) => event["callId"] === callId)).toMatchObject([
+                  { eventName: "call.start" },
+                  {
+                    eventName: "resource.activity",
+                    sessionId,
+                    parentId: starts[0]?.["eventId"],
+                    action: "read",
+                    outcome: "unavailable",
+                  },
+                  { eventName: "output.end", dropped: false },
+                  { eventName: "call.end", outcome: "failure" },
+                ]);
+              }
+            }
+          } finally {
+            try {
+              await child?.stop();
+            } finally {
+              await upstream?.close();
+              await rm(logRoot, { recursive: true, force: true, maxRetries: 3 });
+            }
+          }
+        });
+      }
+    }
+
+    for (const duringDiscovery of [false, true]) {
+      for (const shutdown of ["eof", "SIGTERM"] as const) {
+        it.skipIf(shutdown === "SIGTERM" && process.platform === "win32")(
+          `drains ${duringDiscovery ? "discovery" : "active calls"} before process.end (${conventional ? "conventional" : "Code Mode"}, ${shutdown})`,
+          async () => {
+            const upstream = await SyntheticSafeLineServer.start();
+            const logRoot = await mkdtemp(path.join(homedir(), ".safeline-shutdown-"));
+            const logDir = path.join(logRoot, "logs");
+            let child: RawStdioServer | undefined;
+            try {
+              if (duringDiscovery) upstream.holdSwaggerRequests();
+              child = await RawStdioServer.start({
+                label: "diagnostic-shutdown",
+                args: [
+                  CLI_ENTRY,
+                  "--url",
+                  upstream.url,
+                  "--log=file",
+                  "--log-dir",
+                  logDir,
+                  ...(conventional ? ["--codemode=false"] : []),
+                ],
+              });
+              if (duringDiscovery) {
+                await upstream.waitForSwaggerRequest(() => true);
+              } else {
+                await child.request("initialize", {
+                  protocolVersion: "2025-11-25",
+                  capabilities: {},
+                  clientInfo: { name: "diagnostic-shutdown", version: "1" },
+                });
+                await child.notify("notifications/initialized");
+                const listed = await child.request("tools/list");
+                const tools = (listed.result as { tools: { name: string; description: string }[] })
+                  .tools;
+                const tool = tools.find((entry) =>
+                  entry.description.includes("GET /api/open/events"),
+                );
+                const pending = child.startRequest("tools/call", {
+                  name: conventional ? tool?.name : "execute",
+                  arguments: conventional
+                    ? { query: { page: 999 } }
+                    : {
+                        code: 'return await safeline.request({ method: "GET", path: "/api/open/events", query: { page: 999 } });',
+                      },
+                });
+                void pending.response.catch(() => undefined);
+                await upstream.waitForApiRequest((request) => request.query["page"] === "999");
+              }
+              if (shutdown === "eof") child.closeStdin();
+              else expect(child.kill(shutdown)).toBe(true);
+              expect(await child.waitForExit()).toEqual({ code: 0, signal: null });
+              child.assertProtocolClean();
+              const events = await readEvents(logDir);
+              const names = events.map((event) => event["eventName"]);
+              expect(names.at(-1)).toBe("process.end");
+              expect(names.filter((name) => name === "process.end")).toHaveLength(1);
+              if (duringDiscovery) {
+                const ends = events.filter((event) => event["eventName"] === "discovery.end");
+                expect(ends).toMatchObject([{ outcome: "cancelled" }]);
+                expect(names.indexOf("discovery.end")).toBeLessThan(names.indexOf("process.end"));
+              } else {
+                expect(names).toContain("http.attempt.end");
+                expect(names).toContain("operation.end");
+                expect(names).toContain("call.end");
+              }
+            } finally {
+              try {
+                await child?.stop();
+              } finally {
+                await upstream.close();
+                await rm(logRoot, { recursive: true, force: true });
+              }
+            }
+          },
+        );
+      }
+    }
+  }
+
   it("writes correlated safe events and never writes secrets", async () => {
     const token = "sk-synthetic-e2e-observability-token";
     process.env["OBS_E2E_TOKEN"] = token;
     const port = await startMockSafeLine();
     const isolated = await createIsolatedChildEnv("observability-jsonl");
-    const logRoot = await mkdtemp(path.join(tmpdir(), "safeline-diag-"));
+    const logRoot = await mkdtemp(path.join(homedir(), ".safeline-diag-"));
     const logDir = path.join(logRoot, "logs");
     const transport = new StdioClientTransport({
       command: process.execPath,

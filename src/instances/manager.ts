@@ -95,6 +95,11 @@ export interface SearchContext {
   readonly operation: (method: string, path: string) => ApiOperation | null;
 }
 
+interface Initialization {
+  readonly controller: AbortController;
+  readonly waiters: Set<() => void>;
+}
+
 interface ManagedInstance {
   readonly config: InstanceConfig;
   readonly client: SafeLineClient;
@@ -104,7 +109,7 @@ interface ManagedInstance {
   schemaDocument: SanitizedSchemaDocument | undefined;
   availableOperations: number;
   error: string | undefined;
-  inFlightInit: Promise<void> | undefined;
+  inFlightInit: Initialization | undefined;
   /** Host-generated opaque id used by diagnostic events; never the configured name. */
   readonly observabilityId: string;
 }
@@ -854,88 +859,131 @@ export class InstanceManager {
     if (instance.docsStatus === "loaded" && instance.index !== undefined) {
       return;
     }
-    if (instance.inFlightInit !== undefined) {
-      await instance.inFlightInit;
-      return;
+    const shutdown = this.#shutdownController.signal;
+    if (signal?.aborted) {
+      throw initializationCancelled(instance.config.name);
     }
 
-    instance.status = "initializing";
-    const combinedSignal = combineAbortSignals(this.#shutdownController.signal, signal);
+    const initialization = instance.inFlightInit ?? {
+      controller: new AbortController(),
+      waiters: new Set<() => void>(),
+    };
+    const waiting = new Promise<void>((resolve, reject) => {
+      const finish = () => {
+        signal?.removeEventListener("abort", finish);
+        shutdown.removeEventListener("abort", finish);
+        initialization.waiters.delete(finish);
+        if (!signal?.aborted && !shutdown.aborted) {
+          resolve();
+          return;
+        }
+        if (initialization.waiters.size === 0 && instance.inFlightInit === initialization) {
+          initialization.controller.abort();
+        }
+        reject(initializationCancelled(instance.config.name));
+      };
+      initialization.waiters.add(finish);
+      signal?.addEventListener("abort", finish, { once: true });
+      shutdown.addEventListener("abort", finish, { once: true });
+    });
+
+    if (instance.inFlightInit === undefined) {
+      instance.inFlightInit = initialization;
+      instance.status = "initializing";
+      void this.#initialize(instance, initialization);
+    }
+    return waiting;
+  }
+
+  async #initialize(instance: ManagedInstance, initialization: Initialization): Promise<void> {
+    const { signal } = initialization.controller;
     const discovery = startDiscovery(this.#recorder, instance.observabilityId);
     const discoveryStartedAt = performance.now();
-
-    const run = (async () => {
-      try {
-        const discovered = await discoverSwaggerDocument(
-          instance.client,
-          instance.config.origin,
-          instance.config.swaggerUrl,
-          combinedSignal,
-        );
-        const index = await buildOpenApiIndex(discovered.document, {
-          resolveTier: resolveWhitelistTier,
-        });
-        if (index.warnings !== undefined && index.warnings.length > 0) {
-          const maxWarnings = 20;
-          const emitted = index.warnings.slice(0, maxWarnings);
-          for (const warning of emitted) {
-            const safeWarning = safeErrorText(warning, {
-              context: "diagnostic",
-              secrets: this.#secretRefs,
-            });
-            const clipped =
-              safeWarning.length > 300 ? `${safeWarning.slice(0, 299)}…` : safeWarning;
-            process.stderr.write(
-              `[safeline-mcp] instance="${instance.config.name}" warning: ${clipped}\n`,
-            );
-          }
-          if (index.warnings.length > maxWarnings) {
-            process.stderr.write(
-              `[safeline-mcp] instance="${instance.config.name}" warning: ${index.warnings.length - maxWarnings} additional warnings omitted\n`,
-            );
-          }
-        }
-        const schemaDocument = toSanitizedSchemaDocument(
-          instance.config.name,
-          instance.config.permission,
-          index,
-          this.#secrets,
-        );
-
-        instance.index = index;
-        instance.schemaDocument = schemaDocument;
-        instance.availableOperations = getVisibleOperations(
-          index,
-          instance.config.permission,
-        ).length;
-        instance.status = "ready";
-        instance.docsStatus = "loaded";
-        instance.error = undefined;
-        endDiscovery(this.#recorder, discovery, {
-          outcome: "success",
-          operationCount: instance.availableOperations,
-          warningCount: index.warnings?.length ?? 0,
-          durationUs: durationUsSince(discoveryStartedAt),
-        });
-      } catch (error) {
-        instance.index = undefined;
-        instance.schemaDocument = undefined;
-        instance.availableOperations = 0;
-        instance.status = "error";
-        instance.docsStatus = "error";
-        instance.error = safeErrorText(error, { context: "diagnostic", secrets: this.#secretRefs });
-        endDiscovery(this.#recorder, discovery, {
-          outcome: combinedSignal.aborted ? "cancelled" : "failure",
-          durationUs: durationUsSince(discoveryStartedAt),
-        });
-      } finally {
-        instance.inFlightInit = undefined;
+    const finishDiscovery = () => {
+      if (instance.inFlightInit !== initialization) return;
+      instance.inFlightInit = undefined;
+      if (signal.aborted) {
+        instance.status = instance.docsStatus === "error" ? "error" : "initializing";
       }
-    })();
+      const loaded = instance.docsStatus === "loaded";
+      endDiscovery(this.#recorder, discovery, {
+        outcome: signal.aborted ? "cancelled" : loaded ? "success" : "failure",
+        durationUs: durationUsSince(discoveryStartedAt),
+        ...(loaded
+          ? {
+              operationCount: instance.availableOperations,
+              warningCount: instance.index?.warnings?.length ?? 0,
+            }
+          : {}),
+      });
+      for (const finish of initialization.waiters) finish();
+    };
+    signal.addEventListener("abort", finishDiscovery, { once: true });
+    try {
+      const discovered = await discoverSwaggerDocument(
+        instance.client,
+        instance.config.origin,
+        instance.config.swaggerUrl,
+        signal,
+      );
+      if (signal.aborted) return;
+      const index = await buildOpenApiIndex(discovered.document, {
+        resolveTier: resolveWhitelistTier,
+      });
+      if (signal.aborted) return;
+      if (index.warnings !== undefined && index.warnings.length > 0) {
+        const maxWarnings = 20;
+        const emitted = index.warnings.slice(0, maxWarnings);
+        for (const warning of emitted) {
+          const safeWarning = safeErrorText(warning, {
+            context: "diagnostic",
+            secrets: this.#secretRefs,
+          });
+          const clipped = safeWarning.length > 300 ? `${safeWarning.slice(0, 299)}…` : safeWarning;
+          process.stderr.write(
+            `[safeline-mcp] instance="${instance.config.name}" warning: ${clipped}\n`,
+          );
+        }
+        if (index.warnings.length > maxWarnings) {
+          process.stderr.write(
+            `[safeline-mcp] instance="${instance.config.name}" warning: ${index.warnings.length - maxWarnings} additional warnings omitted\n`,
+          );
+        }
+      }
+      const schemaDocument = toSanitizedSchemaDocument(
+        instance.config.name,
+        instance.config.permission,
+        index,
+        this.#secrets,
+      );
 
-    instance.inFlightInit = run;
-    await run;
+      instance.index = index;
+      instance.schemaDocument = schemaDocument;
+      instance.availableOperations = getVisibleOperations(index, instance.config.permission).length;
+      instance.status = "ready";
+      instance.docsStatus = "loaded";
+      instance.error = undefined;
+    } catch (error) {
+      if (signal.aborted) return;
+      instance.index = undefined;
+      instance.schemaDocument = undefined;
+      instance.availableOperations = 0;
+      instance.status = "error";
+      instance.docsStatus = "error";
+      instance.error = safeErrorText(error, { context: "diagnostic", secrets: this.#secretRefs });
+    } finally {
+      signal.removeEventListener("abort", finishDiscovery);
+      finishDiscovery();
+    }
   }
+}
+
+function initializationCancelled(name: string): Error {
+  return localExecutionError("cancelled", `Request aborted while initializing instance "${name}"`, {
+    source: "cancellation",
+    stage: "selection",
+    instance: name,
+  });
 }
 
 function combineAbortSignals(first: AbortSignal, second?: AbortSignal): AbortSignal {

@@ -1,9 +1,9 @@
-import { constants, type BigIntStats } from "node:fs";
+import { type BigIntStats, constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { join } from "node:path";
 
-import { fileIdentity, privateMode, sameFile, type EventFileSource } from "./event-source.js";
-import { validateRuntimeEvent, type RuntimeEvent, type SinkState } from "./events.js";
+import { type EventFileSource, fileIdentity, privateMode, sameFile } from "./event-source.js";
+import { type RuntimeEvent, type SinkState, validateRuntimeEvent } from "./events.js";
 import type { MemoryEventBuffer } from "./memory.js";
 import type { EventRecorder } from "./record.js";
 
@@ -121,7 +121,6 @@ interface ReaderOptions {
 interface Waiter {
   readonly grant: (release: () => void) => void;
   readonly reject: () => void;
-  readonly timer: ReturnType<typeof setTimeout>;
 }
 /** Process-owned bounded reader; no model-controlled filesystem or network capabilities. */
 export class LocalEventReader {
@@ -137,7 +136,6 @@ export class LocalEventReader {
     this.#closed = true;
     for (const controller of this.#controllers) controller.abort();
     for (const waiter of this.#waiters.splice(0)) {
-      clearTimeout(waiter.timer);
       waiter.reject();
     }
   }
@@ -175,52 +173,64 @@ export class LocalEventReader {
       scope.processId !== this.#options.recorder.processId
     )
       return empty();
-    const release = await this.#reserve();
-    if (release === undefined) return empty();
     const controller = new AbortController();
     this.#controllers.add(controller);
     const combined =
       signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal]);
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, LOCAL_EVENT_LIMITS.wallMs);
+    timer.unref?.();
+    const release = await this.#reserve(combined);
+    if (release === undefined) {
+      clearTimeout(timer);
+      this.#controllers.delete(controller);
+      return empty();
+    }
     let abortListener: (() => void) | undefined;
     const abandoned = new Promise<LocalEventSnapshot>((resolve) => {
       abortListener = () => resolve(empty());
       combined.addEventListener("abort", abortListener, { once: true });
-      timer = setTimeout(() => {
-        controller.abort();
-        resolve(empty());
-      }, LOCAL_EVENT_LIMITS.wallMs);
       if (combined.aborted) resolve(empty());
     });
     // A timed-out syscall keeps its reservation until actual cleanup completes.
     const work = this.#read(scope, selector, cutoff, combined)
       .catch(empty)
       .finally(() => {
-        if (timer !== undefined) clearTimeout(timer);
+        clearTimeout(timer);
         if (abortListener !== undefined) combined.removeEventListener("abort", abortListener);
         this.#controllers.delete(controller);
         release();
       });
     return Promise.race([work, abandoned]);
   }
-  #reserve(): Promise<(() => void) | undefined> {
-    if (this.#closed) return Promise.resolve(undefined);
+  #reserve(signal: AbortSignal): Promise<(() => void) | undefined> {
+    if (this.#closed || signal.aborted) return Promise.resolve(undefined);
     if (this.#active < 2) {
       this.#active++;
       return Promise.resolve(this.#lease());
     }
     if (this.#waiters.length >= 4) return Promise.resolve(undefined);
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (release: (() => void) | undefined): void => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", cancel);
+        resolve(release);
+      };
+      const cancel = (): void => {
+        const index = this.#waiters.indexOf(waiter);
+        if (index >= 0) this.#waiters.splice(index, 1);
+        finish(undefined);
+      };
       const waiter: Waiter = {
-        grant: resolve,
-        reject: () => resolve(undefined),
-        timer: setTimeout(() => {
-          const index = this.#waiters.indexOf(waiter);
-          if (index >= 0) this.#waiters.splice(index, 1);
-          resolve(undefined);
-        }, LOCAL_EVENT_LIMITS.wallMs),
+        grant: finish,
+        reject: cancel,
       };
       this.#waiters.push(waiter);
+      signal.addEventListener("abort", cancel, { once: true });
+      if (signal.aborted) cancel();
     });
   }
   #lease(): () => void {
@@ -230,7 +240,6 @@ export class LocalEventReader {
       released = true;
       const waiter = this.#waiters.shift();
       if (waiter !== undefined) {
-        clearTimeout(waiter.timer);
         waiter.grant(this.#lease());
       } else this.#active--;
     };
@@ -276,6 +285,10 @@ export class LocalEventReader {
     if (memoryDropped > 0 && files === undefined) note("prefix_unavailable");
     if (files !== undefined) {
       source = raw.length === 0 ? "file" : "mixed";
+      if (files.segments.length > LOCAL_EVENT_LIMITS.files) {
+        truncated = true;
+        note("read_limit");
+      }
       for (const segment of files.segments.slice(0, LOCAL_EVENT_LIMITS.files)) {
         checkpoint();
         if (
@@ -428,6 +441,14 @@ export class LocalEventReader {
         (selector.until === undefined || event.timestamp <= selector.until),
     );
     const combinedIssues = [...issues, ...normalized.issues].slice(0, LOCAL_EVENT_LIMITS.issues);
+    const sinkState = this.#options.sinkState();
+    if (
+      sinkState === "degraded" &&
+      !combinedIssues.some((issue) => issue.code === "sink_degraded")
+    ) {
+      note("sink_degraded");
+    }
+    const finalIssues = [...issues, ...normalized.issues].slice(0, LOCAL_EVENT_LIMITS.issues);
     return {
       version: 1,
       events,
@@ -441,14 +462,14 @@ export class LocalEventReader {
       status:
         events.length === 0
           ? "unavailable"
-          : combinedIssues.length > 0 || truncated || memoryDropped > 0
+          : finalIssues.length > 0 || truncated || memoryDropped > 0 || sinkState === "degraded"
             ? "partial"
             : "available",
       cutoff,
-      issues: combinedIssues,
+      issues: finalIssues,
       coverage: {
         memoryDropped,
-        sinkState: this.#options.sinkState(),
+        sinkState,
         sequenceIntervals: intervals,
         selected: events.length !== eligible.length,
         truncated,

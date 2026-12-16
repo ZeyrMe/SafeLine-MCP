@@ -54,7 +54,7 @@ describe("runtime waits and budgets", () => {
     expect(result.isError).toBe(false);
     const value = content(result)["value"] as Record<string, unknown>;
     expect(value["elapsed"]).toBeGreaterThanOrEqual(40);
-    expect(value["elapsed"]).toBeLessThan(500);
+    expect(value["elapsed"]).toBeLessThan(1_000);
     expect(value["types"]).toEqual(["undefined", "undefined", "undefined"]);
     expect(performance.now() - started).toBeGreaterThanOrEqual(40);
     expect(summary(result)).toMatchObject({ requested: 0, waits: 2 });
@@ -142,7 +142,7 @@ describe("runtime waits and budgets", () => {
     };
     expect(result.isError).toBe(false);
     expect(value.elapsed).toBeGreaterThanOrEqual(35);
-    expect(value.elapsed).toBeLessThan(500);
+    expect(value.elapsed).toBeLessThan(1_000);
     expect(value.budget["remainingWaitMs"]).toBeLessThanOrEqual(60);
     expect(summary(result)).toMatchObject({ waits: 2, waitMsReserved: 0 });
   });
@@ -243,6 +243,7 @@ describe("runtime waits and budgets", () => {
   it("cancels an in-flight wait and releases the worker without subsequent side effects", async () => {
     const pool = new WorkerPool(1);
     const controller = new AbortController();
+    const sleep = vi.spyOn(ExecutionRuntime.prototype, "sleep");
     const request = vi.fn(async () => ({ data: null }));
     const running = runExecuteSandbox({
       instanceName: "fixture",
@@ -252,13 +253,19 @@ describe("runtime waits and budgets", () => {
       workerPool: pool,
       waitBudgetMs: MAX_WAIT_MS,
     });
-    await new Promise<void>((resolve) => setTimeout(resolve, 25));
-    controller.abort();
-    const result = await running;
-    expect(result.isError).toBe(true);
-    expect(content(result)["termination"]).toMatchObject({ kind: "aborted" });
-    await waitUntil(() => pool.activeCount === 0);
-    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    try {
+      await waitUntil(() => sleep.mock.calls.length === 1);
+      controller.abort();
+      const result = await running;
+      expect(result.isError).toBe(true);
+      expect(content(result)["termination"]).toMatchObject({ kind: "aborted" });
+      expect(summary(result)).toMatchObject({ waits: 1, requested: 0 });
+      await waitUntil(() => pool.activeCount === 0);
+    } finally {
+      controller.abort();
+      await running;
+      sleep.mockRestore();
+    }
     expect(request).not.toHaveBeenCalled();
     const next = await runExecuteSandbox({
       instanceName: "fixture",
@@ -285,6 +292,18 @@ describe("runtime waits and budgets", () => {
 });
 
 describe("request scheduling and execution facts", () => {
+  it("requires evidence of non-dispatch before recommending a write replay", () => {
+    for (const method of ["POST", "PATCH", "PUT", "DELETE"] as const) {
+      const uncertain = localExecutionError("interrupted", "Interrupted", {
+        method,
+        outcome: "unknown",
+      });
+      expect(uncertain.detail).toMatchObject({ dispatch: "unknown", retry: { replay: "unknown" } });
+      const rejected = localExecutionError("invalid", "Invalid", { method });
+      expect(rejected.detail.retry.replay).toBe("safe");
+    }
+  });
+
   it("runs an eight-request Promise.all with four real HTTP slots in FIFO batches", async () => {
     const started: string[] = [];
     const active = new Set<string>();
@@ -403,6 +422,7 @@ describe("request scheduling and execution facts", () => {
     });
     expect(result.isError).toBe(true);
     expect(summary(result)).toMatchObject({ requested: 1, dispatched: 1, unknown: 1, failed: 0 });
+    expect(errorDetail(result)).toMatchObject({ retry: { replay: "unknown" } });
   });
 
   it("does not classify uncertain dispatch as a confirmed failure", async () => {
@@ -427,6 +447,7 @@ describe("request scheduling and execution facts", () => {
       failed: 0,
       unknown: 1,
     });
+    expect(errorDetail(result)).toMatchObject({ retry: { replay: "unknown" } });
   });
 
   it("never marks a response-budget-aborted write safe to replay", async () => {

@@ -1,6 +1,8 @@
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { RawStdioServer, SyntheticSafeLineServer, type JsonRpcFrame } from "./helpers/raw-stdio.js";
+import { type JsonRpcFrame, RawStdioServer, SyntheticSafeLineServer } from "./helpers/raw-stdio.js";
 
 type Mode = "codemode" | "conventional";
 const revisions = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"] as const;
@@ -21,6 +23,7 @@ async function open(
   revision: string,
   policy = "required",
   capabilities: unknown = { elicitation: {} },
+  logDir?: string,
 ) {
   const upstream = await SyntheticSafeLineServer.start();
   const child = await RawStdioServer.start({
@@ -32,6 +35,7 @@ async function open(
       "--permission=full",
       `--approval=${policy}`,
       `--codemode=${String(mode === "codemode")}`,
+      ...(logDir === undefined ? [] : ["--log=file", "--log-dir", logDir]),
     ],
   });
   const envelope = revision === "2026-07-28" ? { _meta: meta(capabilities) } : {};
@@ -65,7 +69,7 @@ async function open(
               code: `return (await safeline.request(${JSON.stringify({ method: "POST", path: "/api/open/site", body: { domain }, ...(intent === undefined ? {} : { requestApproval: intent }) })})).data;`,
             },
     });
-    const resume = async (
+    const startResume = (
       initial: JsonRpcFrame,
       original: Record<string, unknown>,
       response: unknown,
@@ -76,7 +80,7 @@ async function open(
       expect(keys).toHaveLength(1);
       const key = keys[0];
       if (key === undefined) throw new Error("Missing form key");
-      return await child.request("tools/call", {
+      return child.startRequest("tools/call", {
         ...original,
         requestState: intermediate["requestState"],
         inputResponses: { [key]: response },
@@ -87,7 +91,8 @@ async function open(
       upstream,
       envelope,
       params,
-      resume,
+      startResume,
+      resume: (...args: Parameters<typeof startResume>) => startResume(...args).response,
       close: async () => {
         try {
           await child.stop();
@@ -106,10 +111,141 @@ async function open(
   }
 }
 
+async function expectAbandonedCall(
+  logDir: string,
+  tool: string,
+  applied: boolean,
+  privateValues: readonly string[],
+) {
+  const files = (await readdir(logDir)).filter((file) => file.endsWith(".jsonl"));
+  expect(files).toHaveLength(1);
+  const file = files[0];
+  if (file === undefined) throw new Error("Missing approval diagnostics");
+  const log = await readFile(path.join(logDir, file), "utf8");
+  for (const value of privateValues) expect(log).not.toContain(value);
+  expect(log).not.toMatch(
+    /requestState|inputResponses|requestedSchema|safeline\.request|\/api\/open/,
+  );
+  const events = log
+    .trim()
+    .split("\n")
+    .map((line) => record(JSON.parse(line)));
+  const named = (name: string) => events.filter((event) => event["eventName"] === name);
+  const single = (name: string) => {
+    const matches = named(name);
+    expect(matches, name).toHaveLength(1);
+    return record(matches[0]);
+  };
+  expect(events.at(-1)).toBe(single("process.end"));
+  expect(named("output.end")).toHaveLength(0);
+  const session = single("session.negotiated");
+  const start = single("call.start");
+  const callId = start["callId"];
+  expect(callId).toBeTypeOf("string");
+  expect(start).toMatchObject({ tool, parentId: session["eventId"] });
+  expect(single("call.end")).toMatchObject({
+    tool,
+    callId,
+    parentId: start["eventId"],
+    outcome: "cancelled",
+    isError: true,
+  });
+  const operation = single("operation.start");
+  expect(operation).toMatchObject({ callId, method: "POST", parentId: start["eventId"] });
+  const operationId = operation["operationId"];
+  const approval = single("approval.start");
+  expect(approval).toMatchObject({ callId, operationId, parentId: operation["eventId"] });
+  expect(single("approval.end")).toMatchObject({
+    callId,
+    operationId,
+    approvalId: approval["approvalId"],
+    parentId: approval["eventId"],
+    consumed: applied,
+    decision: applied ? "accepted" : "cancelled",
+  });
+  expect(named("http.attempt.start")).toHaveLength(applied ? 1 : 0);
+  expect(named("http.attempt.end")).toHaveLength(applied ? 1 : 0);
+  expect(single("operation.end")).toMatchObject({
+    callId,
+    operationId,
+    parentId: operation["eventId"],
+    dispatch: applied ? expect.stringMatching(/^(dispatched|unknown)$/) : "not-dispatched",
+    outcome: applied ? "unknown" : "failure",
+    httpAttempts: applied ? 1 : 0,
+  });
+}
+
 const affirmative = { action: "accept", content: { confirm: true } };
 
 describe("independent real CLI approval boundary", () => {
   for (const mode of ["codemode", "conventional"] as const) {
+    for (const scenario of ["modern EOF", "legacy cancel", "modern continuation cancel"] as const) {
+      it(`${mode} drains one abandoned approval before process.end on ${scenario}`, async () => {
+        const root = await mkdtemp(path.join(homedir(), ".safeline-approval-"));
+        const logDir = path.join(root, "logs");
+        const revision = scenario === "legacy cancel" ? "2025-11-25" : "2026-07-28";
+        const applied = scenario === "modern continuation cancel";
+        const domain = applied ? "pending-write.test" : "private-approval.test";
+        const reason = "private-approval-cancel-reason";
+        let ctx: Awaited<ReturnType<typeof open>> | undefined;
+        try {
+          ctx = await open(mode, revision, "required", undefined, logDir);
+          const original = ctx.params(domain);
+          const privateValues = [ctx.child.token, domain, reason];
+          let cancelledId: number | undefined;
+          if (scenario === "legacy cancel") {
+            const pending = ctx.child.startRequest("tools/call", original);
+            void pending.response.catch(() => undefined);
+            const form = await ctx.child.waitForFrame(
+              (frame) => frame.method === "elicitation/create",
+            );
+            expect(form.id).toBeDefined();
+            expect(JSON.stringify(form.params)).toContain(domain);
+            cancelledId = pending.id;
+            await ctx.child.sendCancellation(pending.id, reason);
+            await ctx.child.waitForFrame(
+              (frame) =>
+                frame.method === "notifications/cancelled" &&
+                record(frame.params)["requestId"] === form.id,
+            );
+          } else {
+            const first = await ctx.child.request("tools/call", original);
+            const round = record(first.result);
+            expect(round["resultType"]).toBe("input_required");
+            const state = round["requestState"];
+            if (typeof state !== "string" || !state) throw new Error("Missing approval state");
+            privateValues.push(state);
+            expect(ctx.upstream.apiRequests).toHaveLength(0);
+            if (applied) {
+              const pending = ctx.startResume(first, original, affirmative);
+              void pending.response.catch(() => undefined);
+              const mutation = await ctx.upstream.waitForMutation();
+              cancelledId = pending.id;
+              await ctx.child.notify("notifications/cancelled", {
+                ...ctx.envelope,
+                requestId: pending.id,
+                reason,
+              });
+              await ctx.upstream.waitForApiAbort(mutation);
+            }
+          }
+          ctx.child.closeStdin();
+          expect(await ctx.child.waitForExit()).toEqual({ code: 0, signal: null });
+          ctx.child.assertProtocolClean();
+          if (cancelledId !== undefined) expect(ctx.child.hasResponseFor(cancelledId)).toBe(false);
+          expect(ctx.upstream.apiRequests).toHaveLength(applied ? 1 : 0);
+          expect(ctx.upstream.mutationCount).toBe(applied ? 1 : 0);
+          await expectAbandonedCall(logDir, original.name, applied, privateValues);
+        } finally {
+          try {
+            await ctx?.close();
+          } finally {
+            await rm(root, { recursive: true, force: true, maxRetries: 3 });
+          }
+        }
+      });
+    }
+
     for (const revision of revisions) {
       it(`${mode} ${revision} gates by normative revision and uses the actual operation`, async () => {
         const ctx = await open(mode, revision);
