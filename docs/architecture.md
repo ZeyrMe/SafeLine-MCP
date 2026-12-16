@@ -36,6 +36,42 @@ src/server/mcp-server.ts
 
 ## Trust Boundaries
 
+### STDIO Serving and Ownership
+
+`src/cli/index.ts` uses `@modelcontextprotocol/server/stdio`'s `serveStdio` with its default
+legacy serving policy. An `initialize` opening selects the legacy era; modern clients use
+`server/discover` and per-request envelopes. The SDK owns framing, envelope validation and era
+pinning. Protocol metadata is lifted into `ctx.mcpReq` and never becomes a SafeLine request.
+
+The process owns one `InstanceManager`, discovery/index initialization and the global worker pool.
+Discovery finishes once before serving starts. The server factory creates only the SDK server,
+tool registrations and conventional limiter. A repeated discover reuses the probe; fallback
+to initialize discards it and calls the factory again. A probe's close must not close shared clients.
+The process observes the public wire transport's `close()` method, stdin EOF and signals, aborts
+initialization and requests, and awaits one cleanup promise for serving, clients and initialization.
+During initialization, the CLI stages opaque stdin bytes up to the SDK's default 10 MiB input
+limit, then replays them to the SDK without parsing frames. Early EOF cancels discovery; exceeding
+the staging cap aborts startup with exit code 1. This bounds input while discovery is blocked,
+instead of feeding the SDK's unbounded opening queue behind an asynchronous factory.
+
+Code Mode forwards `ctx.mcpReq.signal` to the existing business core. Its tools use `z.object`;
+unknown input fields still follow Zod's stripping behavior. The SDK-generated input schema dialect
+changes from Draft-07 to Draft 2020-12, and v2 omits v1's default `execution.taskSupport: "forbidden"`
+metadata; no Tasks extension is installed. Conventional schemas retain `additionalProperties: false`
+and the host argument allowlist. Conventional definitions are validated once with the public SDK Tool
+schema at registration; this does not validate call arguments or replace the selected instance's guard.
+Both existing text and structured tool results are supplied explicitly, preventing SDK text fallback
+from duplicating them. Modern wire metadata (`resultType`, server identity and cache fields) belongs
+to the SDK and is separate from the business result.
+
+OpenTelemetry is explicitly disabled on both server types. The high-level logger discards debug
+and emits a fixed warning on stderr; serving `onerror` also emits fixed diagnostics. Raw diagnostic
+arguments are not written. The public wire transport sanitizes JSON-RPC error messages/data using
+the existing redaction core while preserving their RPC codes. This covers errors produced by
+both the serving entry and SDK Server; it leaves negotiation, validation and normal results to
+the SDK and the existing business pipeline. No protocol middleware is installed.
+There are no extensions, approval callbacks, resources, exporters or event storage registered here.
+
 1. **CLI & Environment Boundary (`src/cli/config.ts`)**
    - Tokens are resolved exclusively from `process.env[tokenEnv]` (default `SAFELINE_TOKEN`).
    - Direct `http://` is permitted only for loopback hosts (`127.0.0.0/8`, `localhost`, `::1`); remote HTTP requires an SSH tunnel.

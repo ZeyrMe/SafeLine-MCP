@@ -13,6 +13,13 @@
 
 **SafeLine MCP** connects AI coding assistants over **MCP STDIO** to one or more SafeLine WAF instances via direct HTTPS, loopback HTTP, or automatic in-process SSH tunnels. It uses **Code Mode** by default with only **three tools (`instances`, `search`, `execute`)** powered by an isolated **QuickJS WebAssembly** sandbox (`@earendil-works/pi-codemode`). Pass `--codemode=false` to expose authorized operations as conventional MCP tools instead.
 
+Both tool modes use the official MCP SDK STDIO serving entry to automatically serve legacy
+`initialize` clients (`2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`) and modern
+`2026-07-28` clients using discovery and per-request envelopes. Existing command and CLI
+configuration stays the same. Protocol tests cover raw clients and the SDK client; they do not
+establish compatibility with every assistant application. OpenTelemetry is disabled, and SDK
+diagnostics use controlled stderr output. No telemetry exporter or local log storage is enabled.
+
 ## Why Code Mode?
 
 Registering all `162` allowed SafeLine WAF APIs as individual MCP tools balloons `tools/list` to **`54,320` bytes (~`13,580` tokens)**, and endpoints like `GET /api/open/site` embed `~130 KB+` of Base64 app icons in raw responses. SafeLine MCP keeps `tools/list` at **`3,668` bytes (~`917` tokens — a 93.25% reduction)** and lets the model filter, aggregate, and project only needed fields inside a stateless QuickJS WASM worker before anything reaches the context window.
