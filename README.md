@@ -13,6 +13,16 @@
 
 **SafeLine MCP** connects AI coding assistants over **MCP STDIO** to one or more SafeLine WAF instances via direct HTTPS, loopback HTTP, or automatic in-process SSH tunnels. It uses **Code Mode** by default with only **three tools (`instances`, `search`, `execute`)** powered by an isolated **QuickJS WebAssembly** sandbox (`@earendil-works/pi-codemode`). Pass `--codemode=false` to expose authorized operations as conventional MCP tools instead.
 
+Both tool modes use the official MCP SDK STDIO serving entry to automatically serve legacy
+`initialize` clients (`2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`) and modern
+`2026-07-28` clients using discovery and per-request envelopes. Existing command and CLI
+configuration stays the same. Protocol tests cover raw clients and the SDK client; they do not
+establish compatibility with every assistant application. OpenTelemetry is disabled, and SDK
+diagnostics use controlled stderr output. No telemetry exporter is enabled. Local diagnostics
+are off by default except for a bounded in-memory event buffer (see
+[Local Diagnostics](#local-diagnostics-9--12)); nothing is written to disk unless `--log=file`
+is passed explicitly.
+
 ## Why Code Mode?
 
 Registering all `162` allowed SafeLine WAF APIs as individual MCP tools balloons `tools/list` to **`54,320` bytes (~`13,580` tokens)**, and endpoints like `GET /api/open/site` embed `~130 KB+` of Base64 app icons in raw responses. SafeLine MCP keeps `tools/list` at **`3,668` bytes (~`917` tokens — a 93.25% reduction)** and lets the model filter, aggregate, and project only needed fields inside a stateless QuickJS WASM worker before anything reaches the context window.
@@ -246,7 +256,7 @@ Shared schemas can accept arguments that only some instances support, so a call 
 
 - Code Mode preserves `safeline.request()` success as `{ data: <upstream body> }`; conventional tools preserve it as `value`. Empty arrays, `null`, zero, `false`, `201`, `204`, and `206` remain successful results rather than inferred business failures.
 - `requestCount` counts calls to the host request API in a Code Mode script (one per conventional tool call). `httpAttempts` counts actual HTTP attempts observed by transport. A local validation or permission rejection has no dispatch and makes no HTTP request. Automatic retry is limited to the existing read-only GET transport policy; a failed operation never changes instance or permission.
-- Failures expose bounded `source`, `stage`, `dispatch` (`not-dispatched`, `dispatched`, or `unknown`), `outcome`, and `retry` facts, plus HTTP status and selected upstream diagnostics when observed. `outcome: "unknown"` does not prove a write failed or was rolled back; `retry.replay: "unsafe"` means do not blindly repeat it. Retry guidance never performs another request by itself.
+- Failures expose bounded `source`, `stage`, `dispatch` (`not-dispatched`, `dispatched`, or `unknown`), `outcome`, and `retry` facts, plus HTTP status and selected upstream diagnostics when observed. `outcome: "unknown"` does not prove a write failed or was rolled back. If `retry.replay` is `"unsafe"` or `"unknown"`, verify the upstream state before considering another write. Retry guidance never performs another request by itself.
 - A caught Code Mode request error exposes sanitized `error.detail`. Uncaught host errors retain the same facts at the MCP boundary; errors deliberately created or modified by a script remain untrusted script errors. Raw error bodies, HTML, stack traces, caller URLs, credentials, and unlisted response headers are not forwarded.
 - Every Code Mode execution includes a frozen `executionSummary`: `requested = succeeded + failed + unknown + unsettled`, and `notDispatched = requested - dispatched - unknownDispatch`. Wait counts/accounting and an optional `termination` describe budget, timeout, cancellation, and host failures. These facts do not infer unexecuted future loop iterations, confirmed business side effects, or safe replay. `runtime.budget()` is an observation, not a reservation or a guarantee of upstream success. For a `429`, inspect its `retry.afterSeconds` and explicitly choose a bounded wait or stop; no request is automatically resubmitted.
 - Supported query serialization: OpenAPI form with repeated or CSV values, space/pipe/tab delimiters, deepObject, and JSON parameter content; Swagger 2.0 `multi`, `csv`, `ssv`, `tsv`, and `pipes`. Path parameters support scalar/array `simple`, `label`, and `matrix`; declared `simple` headers support scalar/array/object forms, and headers with JSON `content` are sent as JSON. `allowReserved` passes ordinary reserved query characters; values containing `&`, `=`, `?`, or `#` remain encoded so they cannot create query or fragment structure.
@@ -272,10 +282,61 @@ Compatibility note: callers that previously relied on arbitrary unknown query ke
 | `--ssh-fingerprint <fp>`   | -                | OpenSSH `SHA256:...` host key fingerprint. When omitted, verifies against system `known_hosts` and rejects unknown hosts.                                               |
 | `--insecure`               | `false`          | Skip TLS verification **only for this instance's HTTPS requests** (logs a `stderr` warning; does not affect SSH host verification).                                     |
 | `--swagger-url <url>`      | Auto-discover    | Same-origin Swagger/OpenAPI JSON path or URL override.                                                                                                                  |
+| `--log <mode>`             | `memory`         | Local diagnostics: `memory` (default), `file` (memory + local JSONL), or `off`. Does not change security redaction.                                                     |
+| `--log-level <level>`      | `info`           | Diagnostic verbosity: `debug`, `info`, `warn`, or `error`. Affects optional host diagnostics only; core lifecycle facts are always retained.                            |
+| `--log-dir <path>`         | Platform default | Log directory for `--log=file`. Requires `--log=file`; unsafe locations are rejected without a cwd or temp-dir fallback.                                                |
 
 ### Multi-Instance Mode (`--instance`)
 
 Pass `--instance <json>` repeatedly (mutually exclusive with single-instance flags). Supports keys: `name`, `url`, `tokenEnv`, `permission`, `ssh`, `sshKey`, `sshFingerprint`, `insecure`, `swaggerUrl`. Unknown properties, duplicate names, and missing env tokens fail fast at startup.
+
+### Local Diagnostics (#9 / #12)
+
+SafeLine MCP keeps a bounded, minimized set of runtime events for local troubleshooting. It is
+best-effort diagnostics, not an audit ledger, and it never changes tool results, permissions,
+request validation, or redaction.
+
+- **Default (`--log=memory`)**: the last `2,048` events (up to `2 MiB`) stay in process memory.
+  Nothing is written to disk, no directory is created, and no network endpoint exists.
+- **`--log=file`**: the same events are also appended as JSONL to
+  `~/.local/state/safeline-mcp` (Linux), `~/Library/Logs/SafeLine-MCP` (macOS), or
+  `%LOCALAPPDATA%/SafeLine-MCP/Logs` (Windows), or to `--log-dir`. Files are private to the
+  user (`0600`, directory `0700` on POSIX), rotated at `4 MiB` with up to `2` segments per
+  process, pruned after `7` days, and capped by a best-effort `64 MiB` directory target (the
+  per-process cap is hard; concurrent processes can transiently exceed the directory target).
+  If the directory is missing, unsafe, or unwritable, the server continues with memory-only
+  diagnostics and one bounded `stderr` warning.
+- **`--log=off`**: no optional event retention. Security redaction, permission checks, and
+  critical `stderr` diagnostics are unaffected.
+
+Discovery probes alone do not count as sessions. A client that probes and then initializes
+with the legacy protocol produces one session event. Conventional calls to unregistered tools
+are logged as `unknown`, not under the name sent by the client.
+
+Events contain only host-controlled metadata: process/session/call/operation/attempt IDs,
+HTTP status, byte counts, durations, bounded error categories, dispatch/resolution facts, and
+truncation flags. Request paths, query strings, headers, bodies, scripts, sandbox console
+output, stack traces, instance addresses, and credentials are never recorded. Events are
+correlated with explicit host-generated IDs and per-process sequence numbers; sequence gaps
+show dropped events. `dispatch: "dispatched"` means response bytes or a request `finish` event
+were observed and never proves upstream receipt or execution. Local `write` success never means
+the client or model read a result. Each tool call that returns a result, including an
+error result, records exactly one `output.end`; the attempts of a retried GET are
+numbered `1`, `2`, and so on. The final `process.end` event reports the persistence
+state observed at shutdown (`off`, `memory`, `file`, or `degraded`); whether the last
+flush succeeded is printed to `stderr`, because the event is written before that flush.
+On stdin EOF or a shutdown signal, discovery and in-flight tool calls are cancelled and awaited
+before `process.end` and the final flush. Returned sandbox errors are not counted as dropped
+output; call events retain host-observed termination classifications, not script-supplied values.
+
+Redaction is applied before model-visible data crosses a trust boundary (QuickJS host bridge,
+tool results, protocol errors) and again defensively at each output boundary. It masks known
+instance tokens (including common Base64, hex, JSON-escaped, and URL-encoded variants) and
+credential-shaped content such as `Authorization`, `Cookie`, `Bearer`, JWT, PEM private keys,
+and password/token key-value pairs. Legitimate WAF data — attack source IPs, domains, rules,
+statistics, and placeholder text such as `token=rule-037` — is preserved. Unknown
+opaque secrets, values split across fields, arbitrary multi-layer encodings, and encrypted
+values are not detected; diagnostics avoid recording raw values in the first place.
 
 ---
 

@@ -1052,6 +1052,11 @@ describe("worker pool", () => {
       signal: preAborted.signal,
     });
     expect(abortedRes.isError).toBe(true);
+    expect(abortedRes.termination).toEqual({
+      kind: "aborted",
+      source: "cancellation",
+      stage: "request",
+    });
     expect(pool.activeCount).toBe(0);
 
     const recovery = await runSearchSandbox({
@@ -1121,6 +1126,11 @@ describe("sandbox isolation", () => {
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(result.isError).toBe(true);
     expect(errorKind(result)).toBe("timeout");
+    expect(result.termination).toEqual({
+      kind: "timeout",
+      source: "sandbox",
+      stage: "script",
+    });
   });
 
   it("fails allocations beyond the memory limit", async () => {

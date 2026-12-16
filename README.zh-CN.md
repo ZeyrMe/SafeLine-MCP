@@ -13,6 +13,13 @@
 
 **SafeLine MCP** 通过标准 **MCP STDIO** 将 AI 编码助手连接到任意数量的雷池 WAF 实例，支持公网 HTTPS 直连、回环地址 HTTP 以及进程内 SSH 隧道。默认使用 **Code Mode**，仅暴露 **3 个工具（`instances`、`search`、`execute`）**，模型代码运行在隔离的 **QuickJS WebAssembly** 沙箱（`@earendil-works/pi-codemode`）中；传入 `--codemode=false` 可改为传统 MCP 工具模式。
 
+两种工具模式均通过官方 MCP SDK STDIO serving 入口，自动兼容使用 `initialize` 的旧协议客户端
+（`2024-11-05`、`2025-03-26`、`2025-06-18`、`2025-11-25`），以及使用 discovery 和逐请求
+envelope 的 `2026-07-28` 客户端。现有启动命令和 CLI 配置无需调整。协议测试覆盖独立 raw 客户端与
+SDK 客户端，并不代表所有助手应用均已实测。OpenTelemetry 保持关闭，SDK 诊断仅使用受控 stderr
+出口；未启用遥测导出。本地诊断默认仅保留有界内存事件（见
+[本地诊断（#9 / #12）](#本地诊断9--12)），除非显式传入 `--log=file`，否则不写入磁盘。
+
 ## 为什么采用 Code Mode？
 
 如果把雷池白名单中的 `162` 个接口逐一注册为 MCP 工具，仅 `tools/list` 元数据就会膨胀到 **`54,320` 字节（约 `13,580` tokens）**，且像 `GET /api/open/site` 这样的接口会返回约 `130 KB+` 的应用图标 Base64 数据。SafeLine MCP 将 `tools/list` 压缩到 **`3,668` 字节（约 `917` tokens，上下文开销降低 93.25%）**，并让模型在无网络、无状态切换的 QuickJS WASM Worker 中完成过滤与字段裁剪后再返回精简结果。
@@ -246,7 +253,7 @@ npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443 --codemode=false
 
 - Code Mode 的 `safeline.request()` 成功时仍返回 `{ data: <上游正文> }`；传统工具仍以 `value` 保存上游正文。空数组、`null`、零、`false`、`201`、`204` 与 `206` 都保持成功结果，不推测为业务失败。
 - `requestCount` 是 Code Mode 脚本对宿主请求 API 的调用次数（传统模式每次工具调用为 1）；`httpAttempts` 才是 transport 实际观察到的 HTTP 尝试次数。本地校验或权限拒绝不产生 dispatch，也不发出 HTTP 请求。自动重试仅保留原有只读 GET 传输策略，失败不会更换实例或提升权限。
-- 错误包含有界的 `source`、`stage`、`dispatch`（`not-dispatched`、`dispatched`、`unknown`）、`outcome` 和 `retry` 事实，以及实际观察到的 HTTP 状态和选定上游诊断。`outcome: "unknown"` 不代表写入失败或已回滚；`retry.replay: "unsafe"` 表示不得盲目重放。重试建议本身不会执行请求。
+- 错误包含有界的 `source`、`stage`、`dispatch`（`not-dispatched`、`dispatched`、`unknown`）、`outcome` 和 `retry` 事实，以及实际观察到的 HTTP 状态和选定上游诊断。`outcome: "unknown"` 不代表写入失败或已回滚。若 `retry.replay` 为 `"unsafe"` 或 `"unknown"`，请先核实上游状态，再决定是否重新写入。重试建议本身不会执行请求。
 - Code Mode 捕获到的请求错误提供脱敏后的 `error.detail`；未捕获的宿主错误在 MCP 外层保留同样事实。脚本自行创建或修改的异常仍是不可信脚本错误。原始错误正文、HTML、stack、调用方 URL、凭据及未列入白名单的响应头不会透传。
 - 每次 Code Mode 执行包含冻结的 `executionSummary`：`requested = succeeded + failed + unknown + unsettled`，且 `notDispatched = requested - dispatched - unknownDispatch`。等待统计与可选 `termination` 描述预算、超时、取消及宿主失败。这些事实不推断未来循环迭代、已确认业务副作用或安全重放。`runtime.budget()` 只是观察值，不是预留许可或上游成功保证。遇到 `429` 时可读取 `retry.afterSeconds`，显式选择有界等待或停止；不会自动重新提交请求。
 - 支持的查询序列化：OpenAPI form 的重复键或 CSV、空格/竖线/Tab 分隔、deepObject 及 JSON 参数 content；Swagger 2.0 `multi`、`csv`、`ssv`、`tsv`、`pipes`。路径支持标量/数组 `simple`、`label`、`matrix`；已声明 `simple` header 支持标量、数组及对象，使用 JSON `content` 的 header 按 JSON 发送。`allowReserved` 保留普通查询保留字符；包含 `&`、`=`、`?`、`#` 的值仍编码，不能制造查询参数或 fragment 结构。
@@ -272,10 +279,32 @@ npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443 --codemode=false
 | `--ssh-fingerprint <fp>`   | -                | OpenSSH `SHA256:...` 主机密钥指纹；未指定时校验系统 `known_hosts` 并拒绝未知主机。                                                                           |
 | `--insecure`               | `false`          | **仅跳过当前实例的 HTTPS 证书校验**（会在 `stderr` 打印警告，不影响 SSH 主机校验）。                                                                         |
 | `--swagger-url <url>`      | 自动发现         | 可选同源 Swagger/OpenAPI JSON 路径或完整 URL 覆盖。                                                                                                          |
+| `--log <mode>`             | `memory`         | 本地诊断：`memory`（默认）、`file`（内存 + 本地 JSONL）或 `off`。不影响安全脱敏。                                                                            |
+| `--log-level <level>`      | `info`           | 诊断详细程度：`debug`、`info`、`warn` 或 `error`。仅影响可选宿主诊断；核心生命周期事实始终保留。                                                             |
+| `--log-dir <path>`         | 平台默认目录     | `--log=file` 的日志目录。必须与 `--log=file` 同用；不安全位置会被拒绝，不会回退到当前目录或系统临时目录。                                                    |
 
 ### 多实例模式（`--instance`）
 
 可重复传入 `--instance <json>`（与单实例参数互斥），支持键：`name`、`url`、`tokenEnv`、`permission`、`ssh`、`sshKey`、`sshFingerprint`、`insecure`、`swaggerUrl`。启动时严格拒绝未知字段、重复实例名及空 Token。
+
+### 本地诊断（#9 / #12）
+
+SafeLine MCP 保留一组有界、最小化的运行时事件用于本地排障。它是尽力而为的诊断，不是审计账本，也不会改变工具结果、权限、请求校验或脱敏行为。
+
+- **默认（`--log=memory`）**：最近 `2,048` 条事件（最多 `2 MiB`）保存在进程内存中。不写入磁盘、不创建目录、不提供任何网络端点。
+- **`--log=file`**：同时把事件以 JSONL 追加到 `~/.local/state/safeline-mcp`（Linux）、`~/Library/Logs/SafeLine-MCP`（macOS）或 `%LOCALAPPDATA%/SafeLine-MCP/Logs`（Windows），或 `--log-dir` 指定目录。文件仅当前用户可读写（POSIX 上文件 `0600`、目录 `0700`），单段 `4 MiB` 轮转、每进程最多 `2` 段、保留 `7` 天，并以 `64 MiB` 作为尽力而为的目录容量目标（每进程上限是硬限制；多进程并发时目录总量可能暂时超过目标）。若目录缺失、不安全或不可写，服务会降级为仅内存诊断并输出一条有界 `stderr` 警告。
+- **`--log=off`**：不保留可选事件。安全脱敏、权限检查和关键 `stderr` 诊断不受影响。
+
+单独的协议探测不计为会话。客户端探测后回退到旧协议并完成初始化时，只记录一次会话。传统模式下，调用未注册的工具只记为 `unknown`，不记录客户端传入的工具名。
+
+事件只包含宿主控制的元数据：进程/会话/调用/操作/尝试标识、HTTP 状态、字节数、耗时、有界错误类别、dispatch/resolution 事实和截断标记。请求路径、查询串、请求头、请求体、脚本、沙箱控制台输出、堆栈、实例地址和凭据永远不会被记录。事件使用宿主生成的显式 ID 和进程内单调序号关联；序号缺口表示事件被丢弃。`dispatch: "dispatched"` 仅表示观察到响应字节或请求 `finish` 事件，不代表上游已接收或已执行；本地 `write` 成功也不代表客户端或模型已读取结果。每个返回结果的工具调用（包括错误结果）都恰好记录一条
+`output.end`；GET 重试的各次尝试依次编号为 `1`、`2`。最后一条 `process.end` 事件只记录关闭时观察到的
+持久化状态（`off`、`memory`、`file` 或 `degraded`）；由于该事件写于最后一次刷盘之前，刷盘是否成功
+会输出到 `stderr`。
+stdin EOF 或关闭信号到来时，会先取消并等待发现流程和在途工具调用结束，再记录 `process.end`
+并执行最终刷盘。已返回的沙箱错误不计为输出丢弃；调用事件保留宿主观察到的终止分类，不采信脚本伪造的值。
+
+脱敏在数据跨越信任边界（QuickJS 宿主桥、工具结果、协议错误）前执行，并在每个输出边界再次防御性处理。它会遮蔽已知实例 Token（含常见 Base64、hex、JSON 转义和 URL 编码变体）以及凭据形态内容，例如 `Authorization`、`Cookie`、`Bearer`、JWT、PEM 私钥和 password/token 键值对。合法的 WAF 数据——攻击源 IP、域名、规则、统计信息以及形如 `token=rule-037` 的占位文本——会被保留。未知的 opaque 秘密、跨字段拆分的值、任意多层编码和加密值不在检测范围内；因此诊断策略从根本上不记录原始值。
 
 ---
 

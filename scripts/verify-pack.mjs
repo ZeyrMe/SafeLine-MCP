@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 const rootDir = process.cwd();
 const mockToken = "pack-verify-token";
@@ -90,11 +91,17 @@ function startMinimalSwaggerServer() {
   });
 }
 
-async function verifyMcpStdioHandshake(binPath, mockUrl, conventional = false) {
+async function verifyMcpStdioHandshake(binPath, mockUrl, conventional = false, modern = false) {
   const args = [binPath, "--url", mockUrl];
   if (conventional) args.push("--codemode=false");
   const child = spawn(process.execPath, args, {
-    env: { ...process.env, SAFELINE_TOKEN: mockToken },
+    cwd: tempRoot,
+    env: {
+      HOME: tempRoot,
+      ...(process.platform === "win32" ? { USERPROFILE: tempRoot } : {}),
+      PATH: path.dirname(process.execPath),
+      SAFELINE_TOKEN: mockToken,
+    },
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -110,6 +117,15 @@ async function verifyMcpStdioHandshake(binPath, mockUrl, conventional = false) {
   const send = (message) => {
     child.stdin.write(`${JSON.stringify(message)}\n`);
   };
+  const envelope = modern
+    ? {
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {},
+          "io.modelcontextprotocol/clientInfo": { name: "pack-verifier", version: "1.0.0" },
+        },
+      }
+    : {};
 
   const waitForId = (targetId) =>
     new Promise((resolve, reject) => {
@@ -154,20 +170,28 @@ async function verifyMcpStdioHandshake(binPath, mockUrl, conventional = false) {
     send({
       jsonrpc: "2.0",
       id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2024-11-05",
-        capabilities: {},
-        clientInfo: { name: "pack-verifier", version: "1.0.0" },
-      },
+      method: modern ? "server/discover" : "initialize",
+      params: modern
+        ? envelope
+        : {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "pack-verifier", version: "1.0.0" },
+          },
     });
     const initResp = await waitForId(1);
-    if (!initResp.result?.serverInfo?.name) {
-      throw new Error(`Invalid initialize response: ${JSON.stringify(initResp)}`);
+    const serverInfo = modern
+      ? initResp.result?._meta?.["io.modelcontextprotocol/serverInfo"]
+      : initResp.result?.serverInfo;
+    if (
+      !serverInfo?.name ||
+      (modern && !initResp.result.supportedVersions?.includes("2026-07-28"))
+    ) {
+      throw new Error(`Invalid opening response: ${JSON.stringify(initResp)}`);
     }
 
-    send({ jsonrpc: "2.0", method: "notifications/initialized" });
-    send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    if (!modern) send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: envelope });
     const listResp = await waitForId(2);
     const tools = listResp.result?.tools ?? [];
     const toolNames = tools.map((t) => t.name).sort();
@@ -181,7 +205,12 @@ async function verifyMcpStdioHandshake(binPath, mockUrl, conventional = false) {
     }
 
     const call = async (id, name, args) => {
-      send({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+      send({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { ...envelope, name, arguments: args },
+      });
       const response = await waitForId(id);
       if (
         response.error ||
@@ -189,6 +218,16 @@ async function verifyMcpStdioHandshake(binPath, mockUrl, conventional = false) {
         response.result?.structuredContent?.ok !== true
       ) {
         throw new Error(`Packed tool call failed: ${JSON.stringify(response)}`);
+      }
+      if (
+        (modern && response.result.resultType !== "complete") ||
+        response.result.content?.length !== 1 ||
+        !isDeepStrictEqual(
+          JSON.parse(response.result.content[0].text),
+          response.result.structuredContent,
+        )
+      ) {
+        throw new Error("Packed tool result changed its text/structured content contract");
       }
       return response.result.structuredContent;
     };
@@ -223,6 +262,9 @@ async function verifyMcpStdioHandshake(binPath, mockUrl, conventional = false) {
     });
   }
   // Include shutdown output: diagnostics after the last response still violate STDIO.
+  if (stdoutBuffer.includes(mockToken) || stderrBuffer.includes(mockToken)) {
+    throw new Error("Packed CLI leaked its synthetic host token");
+  }
   for (const line of stdoutBuffer.split("\n")) {
     if (line.trim().length === 0) continue;
     if (JSON.parse(line).jsonrpc !== "2.0") {
@@ -316,6 +358,8 @@ try {
   try {
     await verifyMcpStdioHandshake(installedBin, mockServer.url);
     await verifyMcpStdioHandshake(installedBin, mockServer.url, true);
+    await verifyMcpStdioHandshake(installedBin, mockServer.url, false, true);
+    await verifyMcpStdioHandshake(installedBin, mockServer.url, true, true);
   } finally {
     await mockServer.close();
   }

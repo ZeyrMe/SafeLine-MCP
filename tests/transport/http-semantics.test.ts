@@ -359,6 +359,136 @@ describe("HTTP response/error semantics", () => {
     }
   });
 
+  it("numbers observation hooks per real attempt across a GET retry", async () => {
+    // Only a connection-level failure is retried, so fail the first connect at
+    // the Agent boundary and let the second connect reach a real server.
+    const srv = await startHttpServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: { ok: true } }));
+    });
+    const originalCreateConnection = http.Agent.prototype.createConnection;
+    let connectCalls = 0;
+    const connect = vi
+      .spyOn(http.Agent.prototype, "createConnection")
+      .mockImplementation((options, callback) => {
+        connectCalls += 1;
+        if (connectCalls === 1) {
+          queueMicrotask(() => {
+            callback?.(
+              Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
+              new Socket().destroy(),
+            );
+          });
+          return undefined;
+        }
+        return originalCreateConnection.call(this, options, callback);
+      });
+    const client = createSafeLineClient(makeConfig(srv.port));
+    try {
+      const observed: string[] = [];
+      const response = await client.request({
+        method: "GET",
+        path: "/retry-observed",
+        allowRetry: true,
+        onAttempt: (attempt) => {
+          observed.push(`count:${String(attempt)}`);
+        },
+        observation: {
+          onAttemptStart: (attemptNo) => {
+            observed.push(`start:${String(attemptNo)}`);
+          },
+          onAttemptEnd: (facts) => {
+            observed.push(`end:${String(facts.attemptNo)}:${facts.dispatch}`);
+          },
+        },
+      });
+      expect(response.status).toBe(200);
+      expect(connectCalls).toBe(2);
+      // Every hook sees the real attempt number, so the retry is reconstructable.
+      // The failed connect sent nothing; only the retry is `dispatched`.
+      expect(observed).toEqual([
+        "start:1",
+        "count:1",
+        "end:1:not-dispatched",
+        "start:2",
+        "count:2",
+        "end:2:dispatched",
+      ]);
+      // The failure aggregate and the per-attempt records describe the same run.
+      expect(observed.filter((entry) => entry.startsWith("start:"))).toHaveLength(2);
+    } finally {
+      connect.mockRestore();
+      await client.close();
+      srv.server.closeAllConnections();
+      await srv.close();
+    }
+  });
+
+  it("keeps distinct attempt numbers when every retry fails", async () => {
+    const connect = vi
+      .spyOn(http.Agent.prototype, "createConnection")
+      .mockImplementation((_options, callback) => {
+        queueMicrotask(() => {
+          callback?.(
+            Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
+            new Socket().destroy(),
+          );
+        });
+        return undefined;
+      });
+    const client = createSafeLineClient(makeConfig(80));
+    try {
+      const ends: string[] = [];
+      const failure = await captureError(
+        client.request({
+          method: "GET",
+          path: "/always-refused",
+          allowRetry: true,
+          observation: {
+            onAttemptEnd: (facts) => {
+              ends.push(`${String(facts.attemptNo)}:${facts.dispatch}`);
+            },
+          },
+        }),
+      );
+      expect(failure.detail?.attempts).toBe(2);
+      // Both attempts are recorded and remain distinguishable.
+      expect(ends).toEqual(["1:not-dispatched", "2:not-dispatched"]);
+    } finally {
+      connect.mockRestore();
+      await client.close();
+    }
+  });
+
+  it("never numbers an attempt for a request rejected before dispatch", async () => {
+    const client = createSafeLineClient(makeConfig(80));
+    try {
+      const observed: string[] = [];
+      await captureError(
+        client.request({
+          method: "POST",
+          path: "/never-sent",
+          body: {
+            get boom(): never {
+              throw new Error("unserializable");
+            },
+          },
+          observation: {
+            onAttemptStart: (attemptNo) => {
+              observed.push(`start:${String(attemptNo)}`);
+            },
+            onAttemptEnd: (facts) => {
+              observed.push(`end:${String(facts.attemptNo)}:${facts.dispatch}`);
+            },
+          },
+        }),
+      );
+      expect(observed).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
+
   it("retains success statuses", async () => {
     const srv = await startHttpServer((req, res) => {
       if (req.url === "/created") {

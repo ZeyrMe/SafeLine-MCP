@@ -2,6 +2,8 @@ import { getEventListeners } from "node:events";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import { InstanceManager } from "../../src/instances/manager.js";
+import type { CallOutcome, RuntimeEvent } from "../../src/observability/events.js";
+import { EventRecorder } from "../../src/observability/record.js";
 import type { InstanceConfig, SafeLineClient } from "../../src/types/contracts.js";
 
 function makeConfig(overrides: Partial<InstanceConfig> = {}): InstanceConfig {
@@ -81,10 +83,27 @@ function pendingDiscovery() {
   const fetchText = vi.fn<SafeLineClient["fetchText"]>(() => response.promise);
   const request = vi.fn<SafeLineClient["request"]>();
   const close = vi.fn<SafeLineClient["close"]>(async () => {});
+  const events: RuntimeEvent[] = [];
   const manager = new InstanceManager([makeConfig({ swaggerUrl: "/swagger/doc.json" })], {
     clientFactory: () => ({ fetchText, request, close }),
+    recorder: new EventRecorder({ sinks: [(event) => events.push(event)] }),
   });
-  return { manager, response, fetchText, request, close };
+  function expectDiscoveries(...outcomes: (CallOutcome | "pending")[]) {
+    const instanceId = manager.getObservabilityInstanceId("default");
+    const starts = events.filter((event) => event.eventName === "discovery.start");
+    expect(new Set(starts.map((start) => start.eventId)).size).toBe(outcomes.length);
+    expect(events).toMatchObject(
+      outcomes.flatMap((outcome, index) => {
+        const start = { eventName: "discovery.start", instanceId };
+        if (outcome === "pending") return [start];
+        return [
+          start,
+          { eventName: "discovery.end", instanceId, parentId: starts[index]?.eventId, outcome },
+        ];
+      }),
+    );
+  }
+  return { manager, response, fetchText, request, close, expectDiscoveries };
 }
 
 async function expectCancelled(operation: Promise<unknown>): Promise<void> {
@@ -95,7 +114,7 @@ async function expectCancelled(operation: Promise<unknown>): Promise<void> {
 
 describe("InstanceManager initialization cancellation", () => {
   it.each(["first", "second"])("isolates cancellation of the %s caller", async (who) => {
-    const { manager, response, fetchText } = pendingDiscovery();
+    const { manager, response, fetchText, expectDiscoveries } = pendingDiscovery();
     const first = new AbortController();
     const second = new AbortController();
     const initial = manager.getSchemaDocument(undefined, first.signal);
@@ -106,6 +125,7 @@ describe("InstanceManager initialization cancellation", () => {
     caller.abort();
 
     await expectCancelled(leaving);
+    expectDiscoveries("pending");
     expect(getEventListeners(caller.signal, "abort")).toHaveLength(0);
     expect(fetchText.mock.calls[0]?.[1]?.aborted).toBe(false);
     expect(manager.getStatuses()[0]).toMatchObject({
@@ -115,6 +135,7 @@ describe("InstanceManager initialization cancellation", () => {
 
     response.resolve(SWAGGER_RESPONSE);
     await expect(remaining).resolves.toMatchObject({ instanceName: "default" });
+    expectDiscoveries("success");
     expect(fetchText).toHaveBeenCalledTimes(1);
     expect(manager.getStatuses()[0]?.status).toBe("ready");
     expect(getEventListeners(first.signal, "abort")).toHaveLength(0);
@@ -123,7 +144,7 @@ describe("InstanceManager initialization cancellation", () => {
   });
 
   it("abandons discovery when everyone leaves and ignores its late success during a retry", async () => {
-    const { manager, response, fetchText, request } = pendingDiscovery();
+    const { manager, response, fetchText, request, expectDiscoveries } = pendingDiscovery();
     const first = new AbortController();
     const second = new AbortController();
     const initial = manager.getSchemaDocument(undefined, first.signal);
@@ -137,6 +158,7 @@ describe("InstanceManager initialization cancellation", () => {
     expect(fetchText.mock.calls[0]?.[1]?.aborted).toBe(false);
     first.abort();
     expect(fetchText.mock.calls[0]?.[1]?.aborted).toBe(true);
+    expectDiscoveries("cancelled");
 
     const replacement = Promise.withResolvers<typeof SWAGGER_RESPONSE>();
     fetchText.mockReturnValueOnce(replacement.promise);
@@ -148,38 +170,43 @@ describe("InstanceManager initialization cancellation", () => {
     ]);
     response.resolve(SWAGGER_RESPONSE);
     await nextTurn();
+    expectDiscoveries("cancelled", "pending");
     expect(manager.getOperationSnapshots()[0]?.docsStatus).toBe("pending");
     const peer = manager.getSchemaDocument();
     expect(fetchText).toHaveBeenCalledTimes(2);
     replacement.resolve(SWAGGER_RESPONSE);
     await Promise.all([retry, peer]);
+    expectDiscoveries("cancelled", "success");
     expect(request).not.toHaveBeenCalled();
     await manager.close();
   });
 
   it("never starts or joins discovery for a pre-aborted caller", async () => {
-    const { manager, response, fetchText } = pendingDiscovery();
+    const { manager, response, fetchText, expectDiscoveries } = pendingDiscovery();
     const signal = AbortSignal.abort();
     await expectCancelled(manager.getSearchContext(undefined, signal));
     await manager.initializeAll(signal);
     expect(fetchText).not.toHaveBeenCalled();
+    expectDiscoveries();
 
     const startup = manager.initializeAll();
     await expectCancelled(manager.getSchemaDocument(undefined, signal));
     expect(fetchText.mock.calls[0]?.[1]?.aborted).toBe(false);
     response.resolve(SWAGGER_RESPONSE);
     await startup;
+    expectDiscoveries("success");
     expect(manager.getStatuses()[0]?.status).toBe("ready");
     await manager.close();
   });
 
   it("releases all waiters on close and prevents late publication", async () => {
-    const { manager, response, fetchText, close } = pendingDiscovery();
+    const { manager, response, fetchText, close, expectDiscoveries } = pendingDiscovery();
     const caller = new AbortController();
     const startup = manager.initializeAll();
     const search = manager.getSearchContext(undefined, caller.signal);
     const settled = Promise.allSettled([startup, search]);
     await Promise.all([manager.close(), manager.close()]);
+    expectDiscoveries("cancelled");
     await expect(Promise.race([settled, nextTurn()])).resolves.toMatchObject([
       { status: "fulfilled" },
       { status: "rejected", reason: CANCELLED_INITIALIZATION },
@@ -189,6 +216,7 @@ describe("InstanceManager initialization cancellation", () => {
     expect(getEventListeners(caller.signal, "abort")).toHaveLength(0);
     response.resolve(SWAGGER_RESPONSE);
     await nextTurn();
+    expectDiscoveries("cancelled");
     expect(manager.getOperationSnapshots()[0]).toMatchObject({
       docsStatus: "pending",
       operations: undefined,
@@ -197,7 +225,7 @@ describe("InstanceManager initialization cancellation", () => {
   });
 
   it("preserves the last failure across a cancelled retry and ignores late failure after recovery", async () => {
-    const { manager, response, fetchText } = pendingDiscovery();
+    const { manager, response, fetchText, expectDiscoveries } = pendingDiscovery();
     const caller = new AbortController();
     fetchText.mockRejectedValueOnce(new Error("temporary failure"));
     await expect(manager.getSchemaDocument(undefined, caller.signal)).rejects.toThrow(
@@ -208,12 +236,14 @@ describe("InstanceManager initialization cancellation", () => {
     const retry = manager.getSchemaDocument(undefined, caller.signal);
     caller.abort();
     await expectCancelled(retry);
+    expectDiscoveries("failure", "cancelled");
     expect(manager.getStatuses()).toEqual(previous);
 
     fetchText.mockResolvedValueOnce(SWAGGER_RESPONSE);
     await manager.getSchemaDocument();
     response.reject(new Error("late failure"));
     await nextTurn();
+    expectDiscoveries("failure", "cancelled", "success");
     expect(manager.getStatuses()[0]?.status).toBe("ready");
     expect(fetchText).toHaveBeenCalledTimes(3);
     await manager.close();

@@ -1,18 +1,28 @@
 import { Buffer } from "node:buffer";
+import { performance } from "node:perf_hooks";
 
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
-  CallToolRequestSchema,
   type CallToolResult,
-  ListToolsRequestSchema,
+  Server,
+  specTypeSchemas,
   type Tool,
-} from "@modelcontextprotocol/sdk/types.js";
+} from "@modelcontextprotocol/server";
 
 import { formatAndTruncateOutput } from "../codemode/output.js";
 import { buildConventionalTools, type ConventionalToolDefinition } from "../conventional/tools.js";
 import { executionFailurePayload } from "../execution/results.js";
 import type { InstanceManager } from "../instances/manager.js";
+import {
+  endCall,
+  recordOutput,
+  startCall,
+  toEventTermination,
+  type CallScope,
+  type SessionScope,
+} from "../observability/context.js";
 import { PACKAGE_VERSION } from "../version.js";
+import { observeSession } from "./session-events.js";
+import { ToolCallTracker } from "./tool-call-tracker.js";
 
 const MAX_CONCURRENT_TOOL_CALLS = 4;
 const MAX_QUEUED_TOOL_CALLS = 32;
@@ -20,11 +30,65 @@ const TOOL_QUEUE_WAIT_TIMEOUT_MS = 30_000;
 const MAX_TOOL_ARGUMENT_BYTES = 4 * 1024 * 1024;
 const MAX_TOOL_ERROR_CHARS = 4_000;
 
+interface ObservedCall {
+  readonly scope: CallScope;
+  readonly tool: string;
+  readonly startedAtMs: number;
+}
+
+function beginCall(session: SessionScope, toolName: string): ObservedCall {
+  const started = startCall(session, toolName);
+  return {
+    scope: started.scope,
+    tool: started.tool,
+    startedAtMs: performance.now(),
+  };
+}
+
+function finishCall(
+  call: ObservedCall,
+  outcome: "success" | "failure" | "cancelled",
+  isError: boolean,
+  termination?: { kind: string; source: "cancellation" | "sandbox"; stage: "request" | "script" },
+): void {
+  endCall(call.scope, {
+    tool: call.tool,
+    outcome,
+    isError,
+    startedAtMs: call.startedAtMs,
+    ...(termination === undefined ? {} : { termination: toEventTermination(termination) }),
+  });
+}
+
+function recordTextOutput(call: ObservedCall, text: string, truncated: boolean): void {
+  recordOutput(call.scope, {
+    truncated,
+    dropped: false,
+    outputBytes: Buffer.byteLength(text, "utf8"),
+    outputChars: text.length,
+  });
+}
+
+/** An error result is a real delivered output: record it before ending the call. */
+function failCall(
+  call: ObservedCall,
+  outcome: "failure" | "cancelled",
+  result: CallToolResult,
+): CallToolResult {
+  const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+  recordTextOutput(call, text, false);
+  finishCall(call, outcome, true);
+  return result;
+}
+
 export interface CreateConventionalMcpServerOptions {
   readonly version?: string;
   readonly maxConcurrentCalls?: number;
   readonly maxQueuedCalls?: number;
   readonly queueWaitTimeoutMs?: number;
+  readonly callTracker?: ToolCallTracker;
+  /** Event id of this process's `process.start`, used as the session's causal parent. */
+  readonly processStartEventId?: string;
 }
 
 interface ParsedToolArguments {
@@ -59,7 +123,9 @@ export function createConventionalMcpServer(
   manager: InstanceManager,
   options: CreateConventionalMcpServerOptions = {},
 ): Server {
+  const calls = options.callTracker ?? new ToolCallTracker();
   const tools = buildConventionalTools(manager.getOperationSnapshots(), manager.secrets);
+  const publishedTools = [INSTANCES_TOOL, ...tools.map(toMcpTool)];
   const toolDefinitions = new Map<string, ConventionalToolDefinition>();
   for (const definition of tools) {
     toolDefinitions.set(definition.name, definition);
@@ -76,69 +142,96 @@ export function createConventionalMcpServer(
       version: options.version ?? PACKAGE_VERSION,
     },
     {
+      openTelemetry: false,
       capabilities: {
         tools: {},
       },
       instructions: buildConventionalInstructions(manager, tools.length),
     },
   );
+  const session = observeSession(
+    server,
+    manager.recorder,
+    "conventional",
+    options.processStartEventId,
+  );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [INSTANCES_TOOL, ...tools.map(toMcpTool)],
+  server.setRequestHandler("tools/list", async () => ({
+    tools: publishedTools,
   }));
 
-  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-    const name = request.params.name;
-    if (name === "instances") {
-      const structured = { instances: manager.getStatuses() };
-      return {
-        content: [{ type: "text", text: JSON.stringify(structured) }],
-        structuredContent: structured,
-      };
-    }
+  server.setRequestHandler("tools/call", async (request, ctx) =>
+    calls.run(async () => {
+      const name = request.params.name;
+      if (name === "instances") {
+        const call = beginCall(session, "instances");
+        const structured = { instances: manager.getStatuses() };
+        const text = JSON.stringify(structured);
+        recordTextOutput(call, text, false);
+        finishCall(call, "success", false);
+        return {
+          content: [{ type: "text", text }],
+          structuredContent: structured,
+        };
+      }
 
-    const definition = toolDefinitions.get(name);
-    if (definition === undefined) {
-      return buildToolErrorResult(undefined, `Unknown tool "${name}"`, manager.secrets);
-    }
+      const definition = toolDefinitions.get(name);
+      if (definition === undefined) {
+        const call = beginCall(session, "unknown");
+        return failCall(
+          call,
+          "failure",
+          buildToolErrorResult(undefined, `Unknown tool "${name}"`, manager.secrets),
+        );
+      }
 
-    let resolvedInstance: string | undefined;
-    try {
-      const args = parseToolArguments(request.params.arguments);
-      resolvedInstance = manager.resolveInstanceName(args.instance);
-      const result = await limiter.run(extra.signal, () =>
-        manager.executeOperation(
-          resolvedInstance,
-          definition.operationKey,
-          {
-            ...(args.path === undefined ? {} : { path: args.path }),
-            ...(args.query === undefined ? {} : { query: args.query }),
-            ...(args.headers === undefined ? {} : { headers: args.headers }),
-            bodyProvided: args.bodyProvided,
-            ...(args.bodyProvided ? { body: args.body } : {}),
-          },
-          extra.signal,
-        ),
-      );
-      const formatted = formatAndTruncateOutput({
-        instance: resolvedInstance,
-        mode: "tool",
-        ok: true,
-        value: result.data,
-        logs: [],
-        requestCount: 1,
-        httpAttempts: result.httpAttempts,
-        ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
-        secrets: manager.secrets,
-      });
-      return {
-        content: [{ type: "text", text: formatted.text }],
-        structuredContent: formatted.structuredContent,
-      };
-    } catch (error) {
-      return buildToolErrorResult(resolvedInstance, error, manager.secrets);
-    }
-  });
+      const call = beginCall(session, definition.name);
+      let resolvedInstance: string | undefined;
+      try {
+        const args = parseToolArguments(request.params.arguments);
+        resolvedInstance = manager.resolveInstanceName(args.instance);
+        const result = await limiter.run(ctx.mcpReq.signal, () =>
+          manager.executeOperation(
+            resolvedInstance,
+            definition.operationKey,
+            {
+              ...(args.path === undefined ? {} : { path: args.path }),
+              ...(args.query === undefined ? {} : { query: args.query }),
+              ...(args.headers === undefined ? {} : { headers: args.headers }),
+              bodyProvided: args.bodyProvided,
+              ...(args.bodyProvided ? { body: args.body } : {}),
+            },
+            ctx.mcpReq.signal,
+            undefined,
+            call.scope,
+          ),
+        );
+        const formatted = formatAndTruncateOutput({
+          instance: resolvedInstance,
+          mode: "tool",
+          ok: true,
+          value: result.data,
+          logs: [],
+          requestCount: 1,
+          httpAttempts: result.httpAttempts,
+          ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
+          secrets: manager.secrets,
+        });
+        recordTextOutput(call, formatted.text, formatted.structuredContent["truncated"] === true);
+        finishCall(call, "success", false);
+        return {
+          content: [{ type: "text", text: formatted.text }],
+          structuredContent: formatted.structuredContent,
+        };
+      } catch (error) {
+        return failCall(
+          call,
+          ctx.mcpReq.signal.aborted ? "cancelled" : "failure",
+          buildToolErrorResult(resolvedInstance, error, manager.secrets),
+        );
+      }
+    }),
+  );
 
   return server;
 }
@@ -161,7 +254,7 @@ function buildConventionalInstructions(manager: InstanceManager, toolCount: numb
 }
 
 function toMcpTool(definition: ConventionalToolDefinition): Tool {
-  return {
+  const result = specTypeSchemas.Tool["~standard"].validate({
     name: definition.name,
     title: definition.title,
     description: definition.description,
@@ -180,7 +273,11 @@ function toMcpTool(definition: ConventionalToolDefinition): Tool {
       idempotentHint: definition.annotations.idempotentHint,
       openWorldHint: definition.annotations.openWorldHint,
     },
-  };
+  });
+  if (result.issues !== undefined) {
+    throw new Error("Invalid generated conventional tool definition");
+  }
+  return result.value;
 }
 
 function parseToolArguments(raw: unknown): ParsedToolArguments {

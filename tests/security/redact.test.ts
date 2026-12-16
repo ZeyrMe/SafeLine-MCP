@@ -111,14 +111,14 @@ describe("redactObjectFields", () => {
     expect(result.token).toBe("[REDACTED]");
   });
 
-  it("passes primitives and non-plain objects through", () => {
+  it("preserves primitives and replaces non-plain objects with the fixed marker", () => {
     expect(redactObjectFields("plain", ["x"])).toBe("plain");
     expect(redactObjectFields(42, ["x"])).toBe(42);
     expect(redactObjectFields(null, ["x"])).toBeNull();
     const date = new Date(0);
-    expect(redactObjectFields(date, ["x"])).toBe(date);
+    expect(redactObjectFields(date, ["x"])).toBe("[REDACTED]");
     const map = new Map<string, string>([["a", "b"]]);
-    expect(redactObjectFields(map, ["x"])).toBe(map);
+    expect(redactObjectFields(map, ["x"])).toBe("[REDACTED]");
   });
 
   it("handles arrays of mixed content", () => {
@@ -145,18 +145,8 @@ describe("redactObjectFields", () => {
       deep = { nested: deep };
     }
     const result = redactObjectFields(deep, ["token"]) as Record<string, unknown>;
-    let cursor = result;
-    for (let i = 0; i < 200; i += 1) {
-      const nested = cursor["nested"];
-      if (nested === undefined) {
-        break;
-      }
-      cursor = nested as Record<string, unknown>;
-    }
-    expect(cursor["token"]).toBe("deep");
-    // The clone is truncated at the depth limit; below the cut, original
-    // references may survive. The important property is termination.
-    expect(result).toBeDefined();
+    expect(JSON.stringify(result)).not.toContain("deep");
+    expect(JSON.stringify(result)).toContain("[REDACTED]");
   });
 });
 
@@ -192,6 +182,24 @@ describe("formatSafeError", () => {
 });
 
 describe("redactSecretsInValue", () => {
+  it("preserves schema maps without turning annotation values into schema metadata", () => {
+    const input = {
+      $defs: { token: { type: "integer" } },
+      definitions: { cookie: false },
+      dependentRequired: { token: ["cookie"] },
+      headers: { cookie: { schema: { type: "string" } } },
+      properties: { token: { type: "integer" } },
+      examples: [{ properties: { token: "annotation-canary" } }],
+    };
+    const result = redactSecretsInValue(input, [], undefined, { schemaMetadata: true });
+    expect(result).toEqual({
+      ...input,
+      examples: [{ properties: { token: "[REDACTED]" } }],
+    });
+    expect(result).not.toBe(input);
+    expect(input.examples[0]?.properties.token).toBe("annotation-canary");
+  });
+
   it("returns original value when secrets list is empty or contains only empty strings", () => {
     const input = { token: "abc", list: ["def"] };
     expect(redactSecretsInValue(input, [])).toBe(input);
@@ -219,7 +227,7 @@ describe("redactSecretsInValue", () => {
       null,
       { deep: "prefix [REDACTED] suffix" },
     ]);
-    expect(result["createdAt"]).toBe(date);
+    expect(result["createdAt"]).toBe("[REDACTED]");
   });
 
   it("handles circular arrays, circular objects, and redacts over-depth subtrees safely", () => {

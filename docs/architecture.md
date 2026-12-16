@@ -36,6 +36,129 @@ src/server/mcp-server.ts
 
 ## Trust Boundaries
 
+### STDIO Serving and Ownership
+
+`src/cli/index.ts` uses `@modelcontextprotocol/server/stdio`'s `serveStdio` with its default
+legacy serving policy. An `initialize` opening selects the legacy era; modern clients use
+`server/discover` and per-request envelopes. The SDK owns framing, envelope validation and era
+pinning. Protocol metadata is lifted into `ctx.mcpReq` and never becomes a SafeLine request.
+
+The process owns one `InstanceManager`, discovery/index initialization and the global worker pool.
+Discovery finishes once before serving starts. The server factory creates only the SDK server,
+tool registrations and conventional limiter. A repeated discover reuses the probe; fallback
+to initialize discards it and calls the factory again. A probe's close must not close shared clients.
+The process observes the public wire transport's `close()` method, stdin EOF and signals, aborts
+initialization and requests, and awaits one cleanup promise for serving, clients and initialization.
+During initialization, the CLI stages opaque stdin bytes up to the SDK's default 10 MiB input
+limit, then replays them to the SDK without parsing frames. Early EOF cancels discovery; exceeding
+the staging cap aborts startup with exit code 1. This bounds input while discovery is blocked,
+instead of feeding the SDK's unbounded opening queue behind an asynchronous factory.
+
+Code Mode forwards `ctx.mcpReq.signal` to the existing business core. Its tools use `z.object`;
+unknown input fields still follow Zod's stripping behavior. The SDK-generated input schema dialect
+changes from Draft-07 to Draft 2020-12, and v2 omits v1's default `execution.taskSupport: "forbidden"`
+metadata; no Tasks extension is installed. Conventional schemas retain `additionalProperties: false`
+and the host argument allowlist. Conventional definitions are validated once with the public SDK Tool
+schema at registration; this does not validate call arguments or replace the selected instance's guard.
+Both existing text and structured tool results are supplied explicitly, preventing SDK text fallback
+from duplicating them. Modern wire metadata (`resultType`, server identity and cache fields) belongs
+to the SDK and is separate from the business result.
+
+OpenTelemetry is explicitly disabled on both server types. The high-level logger discards debug
+and emits a fixed warning on stderr; serving `onerror` also emits fixed diagnostics. Raw diagnostic
+arguments are not written. The public wire transport sanitizes JSON-RPC error messages/data using
+the existing redaction core while preserving their RPC codes. This covers errors produced by
+both the serving entry and SDK Server; it leaves negotiation, validation and normal results to
+the SDK and the existing business pipeline. The session observer uses pass-through SDK middleware
+for `ping`, `tools/list`, and `tools/call`. It forwards the request and context unchanged and
+does not inspect arguments, results, or caller metadata.
+There are no extensions, approval callbacks, resources, exporters or event storage registered here.
+
+### Shared Redaction and Local Diagnostics (#9 / #12)
+
+Dependency selection, native SDK coverage and tradeoffs are recorded in
+[ADR 0001](adr/0001-local-diagnostics.md); reproducible costs are in
+[observability overhead](testing-and-performance.md#observability-overhead-9--12).
+
+`src/security/redaction-policy.ts` is the single redaction implementation. `redact.ts` keeps the
+existing export names as thin adapters, and `src/security/redact.ts`, `results.ts`, the OpenAPI
+converter, conventional metadata, the Code Mode output formatter, and the CLI wire-error path all
+route through it. The policy distinguishes two contexts that never convert into each other:
+
+- `business` for model-visible results, schemas and errors. It masks registered instance secrets
+  and credential-shaped content while preserving legitimate WAF data (attack IPs, domains, rules,
+  statistics, and placeholder text such as `token=rule-037`).
+- `diagnostic` for anything entering the event recorder. Diagnostic events are built from
+  host-controlled facts and validated by a strict per-kind allow-list before they reach any buffer
+  or sink; raw values are excluded upstream by construction, and the policy is only a defensive
+  second layer.
+
+Known-secret matching covers exact values plus bounded standard variants (Base64, base64url with
+and without padding, hex, JSON escaping, single/double URL encoding, and full percent encoding).
+Short values are only matched in keyed contexts. Structure traversal is descriptor-based (getters
+and `toJSON` are never executed), clone-only, cycle-safe, and bounded by node, depth, text, and
+variant budgets. Exceeding a budget fails closed to a fixed marker; no path returns the raw object
+on failure. Exhausting a node or text budget stops sibling traversal across the shared walk, and
+redacted key collisions use per-object suffix counters. Metadata callers explicitly preserve schema
+definition maps, including credential-named properties and boolean schemas, while examples, defaults,
+and other value annotations retain ordinary credential-field masking. The authoritative index is
+never mutated. Business paths use a text budget aligned with the 4 MiB transport response cap so large
+legitimate responses are narrowed by the caller's output truncation instead of collapsing. A
+`Proxy` cannot be detected without running its traps; sandbox results are JSON round-tripped before
+they reach the host and upstream bodies are `JSON.parse`d, so no proxy can legitimately reach these
+paths.
+
+`src/observability/` owns the SDK-independent event contract, recorder, bounded memory buffer, JSONL
+sink, and platform log-directory resolution. The recorder and buffers are process-owned; call,
+operation and attempt scopes are passed explicitly through host code, and no correlation id is
+accepted from a model, script, or client `_meta`. Events are validated against fixed shapes with
+closed enums and bounded tokens, then frozen before any sink sees them. Sequence numbers are
+assigned before filtering so drops are observable gaps.
+
+`dispatch`, `outcome`, and `termination` reuse the #22/#23 execution facts. `http.attempt.start`
+means the host began an attempt (socket allocation is not proven); a `dispatched` attempt end means
+response bytes or a request `finish` event were observed and never proves upstream receipt or
+execution. One logical operation emits at most one terminal event, and one HTTP attempt emits at
+most one end event, including across GET retries, output failures, and protocol cancellation.
+`attemptNo` is assigned by the retry loop, so a retried GET records attempts `1` and `2` and the
+per-attempt records always agree with `operation.end.httpAttempts`. Every call that returns a
+result, including error results, records exactly one `output.end` whose byte count is the text
+actually delivered.
+Discovery traffic is counted only as `discovery.*`, never as an operation or attempt.
+Callers sharing one instance's discovery can cancel independently. The last cancellation or
+manager shutdown ends that discovery immediately with one `discovery.end: cancelled`, even if
+the client ignores the abort. Late results cannot publish an index, overwrite a retry, or emit
+another end event.
+
+`session.negotiated` is parented to `process.start`. Each SDK instance reserves an opaque ID, but
+only records the session once the SDK reports a negotiated revision at legacy `oninitialized` or
+the first observed non-probe request. Repeated `server/discover` probes alone produce no session;
+fallback to legacy therefore records only the selected revision. When adding an SDK request handler
+that can open a modern session, include its method in `src/server/session-events.ts`.
+Conventional call events use the registered tool definition or the fixed label `unknown`, never
+an unregistered name supplied by the client, even if it matches the generated naming pattern.
+
+`process.end` is the last event of a process, so it is recorded before the final drain and cannot
+report whether that drain succeeded. Shutdown first closes serving and clients to cancel work,
+awaits discovery and tracked tool handlers in both modes, and only then records `process.end`
+and closes diagnostics. The tracker is process-owned, so discarding a negotiation probe does not
+stop shared work. Sandbox termination classifications travel separately from formatted business
+output; a returned error is not a dropped output, and script-created values cannot supply the
+host termination metadata used by `call.end`.
+Its `sinkState` field therefore only states what was already
+true when it was recorded: `off` (optional retention disabled), `memory` (no persistence
+configured), `file` (the JSONL sink had lost nothing), or `degraded` (the sink had already dropped
+or failed to write events). "Lost" covers every way the sink can lose an event, including a full
+write queue, and is decided by the sink itself (`hasLostEvents`) so callers never enumerate its
+counters. The outcome of the final flush is reported on stderr, never claimed in the event.
+
+The default `--log=memory` keeps a bounded in-process buffer. `--log=file` adds a per-process JSONL
+sink with exclusive segment creation, private file modes, rotation, retention, and a best-effort
+directory target; `--log=off` disables optional retention. File writing is asynchronous and
+best-effort: sink failures degrade to memory with bounded stderr warnings and never block or replay
+business work. No exporter, collector, remote endpoint, or diagnostic MCP tool exists, and
+OpenTelemetry remains disabled.
+
 1. **CLI & Environment Boundary (`src/cli/config.ts`)**
    - Tokens are resolved exclusively from `process.env[tokenEnv]` (default `SAFELINE_TOKEN`).
    - Direct `http://` is permitted only for loopback hosts (`127.0.0.0/8`, `localhost`, `::1`); remote HTTP requires an SSH tunnel.
@@ -58,6 +181,7 @@ src/server/mcp-server.ts
 4. **QuickJS WASM Sandbox (`src/codemode/`)**
    - Model-supplied JS runs inside `@earendil-works/pi-codemode` (`quickjs-wasi` inside a Node `worker_threads` Worker), never via host `eval`, `new Function`, or `node:vm`.
    - Each call spawns a fresh stateless sandbox (`store` is never persisted) and closes it in `finally`.
+   - A Worker reservation can be claimed only once. Cancellation or release before launch prevents a delayed WASM load from starting a Worker with a reassigned slot. After launch the slot stays occupied until the Worker exits.
    - Code Mode host errors use pi-codemode 1.7.0's public `start()` / `deliver()` `properties` to expose sanitized `Error.detail` to caught guest requests. Host responses are applied in call order using sequence/`onIdle()` bookkeeping, while HTTP requests execute concurrently; slower leading calls can delay later result delivery without changing observed request outcomes. Uncaught failures are attributed only when the current host Error's name/message and sequence match; script-created values cannot manufacture trusted execution details.
    - Execute-only `runtime.sleep()` uses cancellable host Node timers and `runtime.budget()` returns a read-only snapshot. Monotonic host time controls deadlines and wait accounting; the deterministic guest clock advances only through ordered result delivery. Parallel waits reserve their requested duration against the shared wait budget, then charge observed monotonic elapsed time. Completion, timeout, cancellation, or termination aborts pending waits and requests, removes bridge listeners, and releases queue/Worker resources without enabling guest timers or background execution.
    - `catalog()`, `operation()`, and `schema()` recursively redact configured secrets and credential patterns before discovery metadata reaches the guest. Catalog filtering uses the same redacted catalog entries, so match counts cannot confirm a redacted value. Execution continues to use the authoritative index.
