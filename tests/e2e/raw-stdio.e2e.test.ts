@@ -225,15 +225,30 @@ describe("raw STDIO fixture isolation", () => {
       ).toBe(true);
 
       const probe = await probeIsolatedChild(isolated);
-      const injectedKeys = Object.keys(probe.env).filter(
-        (key) => !Object.hasOwn(isolated.env, key),
+      const isolatedEnvKeys = new Set(
+        Object.keys(isolated.env).map((key) =>
+          process.platform === "win32" ? key.toLowerCase() : key,
+        ),
       );
-      expect(injectedKeys.every((key) => key === "__CF_USER_TEXT_ENCODING")).toBe(true);
+      const injectedKeys = Object.keys(probe.env).filter(
+        (key) => !isolatedEnvKeys.has(process.platform === "win32" ? key.toLowerCase() : key),
+      );
+      expect(
+        injectedKeys.every((key) => key === "__CF_USER_TEXT_ENCODING"),
+        `Unexpected child environment keys: ${injectedKeys.join(", ")}`,
+      ).toBe(true);
       const probeEnv = { ...probe.env };
       for (const key of injectedKeys) {
         delete probeEnv[key];
       }
-      expect(probeEnv).toEqual(isolated.env);
+      const normalizeEnv = (env: Readonly<Record<string, string>>): Record<string, string> =>
+        Object.fromEntries(
+          Object.entries(env).map(([key, value]) => [
+            process.platform === "win32" ? key.toLowerCase() : key,
+            value,
+          ]),
+        );
+      expect(normalizeEnv(probeEnv)).toEqual(normalizeEnv(isolated.env));
       expect(probe.home).toBe(isolated.homeDir);
       expect(await realpath(probe.cwd)).toBe(await realpath(isolated.homeDir));
       expect(probe.env[SYNTHETIC_TOKEN_ENV]).toBe(isolated.token);
