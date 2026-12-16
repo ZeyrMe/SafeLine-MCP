@@ -9,8 +9,8 @@ import {
   redactTextDetailed,
   redactValue,
   redactValueDetailed,
-  safeErrorText,
   type SecretRef,
+  safeErrorText,
 } from "../../src/security/redaction-policy.js";
 
 function secret(value: string, id = "synthetic"): SecretRef {
@@ -190,6 +190,19 @@ describe("credential-shaped content", () => {
       '{"password":"[REDACTED]"}',
     );
     expect(redactText("password=[REDACTED]", "business")).toBe("password=[REDACTED]");
+  });
+
+  it("preserves original delimiters across adjacent folded, quoted and bare matches", () => {
+    const text = `前😀 ｐａｓｓｗｏｒｄ：＂甲😀乙＂&token＝＇value＇;secret="";cookie=end, keep=原样`;
+    expect(redactText(text, "business")).toBe(
+      `前😀 ｐａｓｓｗｏｒｄ：＂[REDACTED]＂&token＝＇[REDACTED]＇;secret="";cookie=[REDACTED], keep=原样`,
+    );
+    expect(redactText("note: ＇ab 😀＇; next=＂ab＂", "business", [secret("ab")])).toBe(
+      "note: ＇[REDACTED] 😀＇; next=＂[REDACTED]＂",
+    );
+    expect(redactText("prefix authorization: Basic example, keep", "business")).toBe(
+      "prefix authorization: Basic [REDACTED], keep",
+    );
   });
 
   it("keeps JSON balanced when redacting a quoted credential value", () => {

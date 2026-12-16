@@ -536,6 +536,30 @@ describe("generic structured output budgets", () => {
     expect(objectCut?.omittedKeys?.length).toBeLessThanOrEqual(20);
   });
 
+  it("preserves scalar values, approval notices and cut counts when redacted keys collide", () => {
+    const scalars = [0, false, null, 123.5, true];
+    const values = Array.from({ length: 2_000 }, (_, index) => scalars[index % scalars.length]);
+    const wide = Object.fromEntries(values.map((value, index) => [`token=item-${index}`, value]));
+    const result = formatValue(wide, { approvalUnavailable: true });
+    expectBudget(result);
+    expect(result.structuredContent["approvalUnavailable"]).toBe(true);
+    expect(result.text).not.toContain("item-");
+    const retained = Object.entries(result.structuredContent["value"] as Record<string, unknown>);
+    expect(retained.length).toBeGreaterThan(0);
+    expect(retained.length).toBeLessThan(values.length);
+    const indices = retained.map(([key]) => Number(key.split("#")[1] ?? 1) - 1);
+    expect(indices).toEqual(indices.toSorted((left, right) => left - right));
+    expect(retained.map(([, value]) => value)).toEqual(indices.map((index) => values[index]));
+    expect(truncationInfoOf(result.structuredContent).cuts).toMatchObject([
+      {
+        kind: "object",
+        path: "/value",
+        originalKeys: values.length,
+        retainedKeys: retained.length,
+      },
+    ]);
+  });
+
   it("redacts pattern secrets in a large value before sizing or recording cuts", () => {
     const secret = "fixture-explicit-secret";
     const result = formatValue(

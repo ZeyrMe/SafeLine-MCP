@@ -708,17 +708,16 @@ function fitObject(
     (entry, index) => (keyCosts[index] ?? 0) + cost(minimum(entry.node)),
   );
   const retained = affordable(minimumCosts, availableChars);
-  const fullCosts = node.entries.map((entry, index) =>
-    retained.has(index) ? (keyCosts[index] ?? 0) + cost(entry.node) : 0,
-  );
-  const minimumTotal = minimumCosts.reduce(
-    (sum, cost, index) => sum + (retained.has(index) ? cost : 0),
-    0,
-  );
-  const surplusCosts = fullCosts.map((cost, index) =>
-    Math.max(0, cost - (minimumCosts[index] ?? 0)),
-  );
-  const level = waterLevel(surplusCosts, Math.max(0, availableChars - minimumTotal));
+  let minimumTotal = 0;
+  const surplusCosts = node.entries.map((entry, index) => {
+    if (!retained.has(index)) return 0;
+    const minimumCost = minimumCosts[index] ?? 0;
+    minimumTotal += minimumCost;
+    return Math.max(0, (keyCosts[index] ?? 0) + cost(entry.node) - minimumCost);
+  });
+  const level = surplusCosts.some((surplus) => surplus > 0)
+    ? waterLevel(surplusCosts, Math.max(0, availableChars - minimumTotal))
+    : 0;
   const entries: Entry[] = [];
   const omitted: string[] = [];
   for (let index = 0; index < node.entries.length; index += 1) {
@@ -726,6 +725,10 @@ function fitObject(
     if (entry === undefined) continue;
     if (!retained.has(index)) {
       if (omitted.length < 20) omitted.push(entry.key);
+      continue;
+    }
+    if (entry.node.kind === "scalar") {
+      entries.push(entry);
       continue;
     }
     const allocation =

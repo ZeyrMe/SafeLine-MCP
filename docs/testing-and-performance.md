@@ -109,6 +109,16 @@ relies on profile ACLs instead.
 | `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2                              | Full Code Mode flow plus conventional `--codemode=false` tool discovery and invocation                                                                                                                  |
 | `corepack pnpm run verify:pack`   | Exact `pnpm pack` tarball -> clean temp consumer install -> STDIO MCP | Required/forbidden files, LF shebang, executable bin, both modes and protocol eras, QuickJS discovery and request execution, text/structured equivalence, clean EOF shutdown, unchanged archive digest. |
 
+### Redacted keys and truncation
+
+The collision benchmark includes both credential matching and output allocation. The matcher
+folds fullwidth ASCII one UTF-16 code unit at a time. Each match starts with its key and ends
+with the captured value or its closing quote. Keep those invariants when changing either pattern:
+the replacement offsets refer to the original, unmodified text. Regression tests cover mixed
+delimiters, adjacent matches, short secrets and non-BMP characters. Fixed-size scalars already
+fit their minimum allocation; truncation tests check the retained values, key order, omitted
+counts and host approval notices together.
+
 ## Release Procedure
 
 Release builds use Node.js 24 and `corepack pnpm`. Run **Release** manually with `publish=false` and no tag to verify the current `main` commit. Manual and tag-triggered runs require a commit belonging to `main` with successful push CI. PR runs instead verify the exact PR head, explicitly set `publish=false`, and cannot enter the publish job.
