@@ -381,6 +381,7 @@ export class RawStdioServer {
   readonly #exitTimeoutMs: number;
   readonly #pending = new Map<string, PendingRequest>();
   readonly #frames: JsonRpcFrame[] = [];
+  readonly #frameBarrier = new ValueBarrier<JsonRpcFrame>();
   readonly #violations: string[] = [];
   readonly #stderrChunks: Buffer[] = [];
   readonly #exitWaiters = new Set<ExitWaiter>();
@@ -518,6 +519,21 @@ export class RawStdioServer {
     await this.writeFrame(frame);
   }
 
+  public async waitForFrame(
+    predicate: (frame: JsonRpcFrame) => boolean,
+    timeoutMs = this.#requestTimeoutMs,
+  ): Promise<JsonRpcFrame> {
+    return await this.#frameBarrier.wait(predicate, timeoutMs, "server frame");
+  }
+
+  public async reply(id: JsonRpcId, result: unknown): Promise<void> {
+    await this.writeFrame({ jsonrpc: "2.0", id, result });
+  }
+
+  public async replyError(id: JsonRpcId, code: number, message: string): Promise<void> {
+    await this.writeFrame({ jsonrpc: "2.0", id, error: { code, message } });
+  }
+
   public async sendCancellation(requestId: JsonRpcId, reason: string): Promise<void> {
     await this.notify("notifications/cancelled", { requestId, reason });
   }
@@ -616,6 +632,7 @@ export class RawStdioServer {
       return;
     }
     this.#frames.push(frame);
+    this.#frameBarrier.push(frame);
     if (frame.method !== undefined || frame.id === undefined) {
       return;
     }

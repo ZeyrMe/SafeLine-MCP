@@ -1,4 +1,6 @@
 import { performance } from "node:perf_hooks";
+import type { ApprovalChannel, ApprovalMode } from "../approval/contracts.js";
+import { ApprovalService } from "../approval/service.js";
 import {
   type ApiExecutionFailure,
   asApiExecutionError,
@@ -49,6 +51,19 @@ import type {
 
 type ClientFactory = (config: InstanceConfig) => SafeLineClient;
 
+function readApprovalIntent(request: unknown): boolean {
+  if (typeof request !== "object" || request === null) return false;
+  const descriptor = Object.getOwnPropertyDescriptor(request, "requestApproval");
+  if (descriptor === undefined) return false;
+  if (!("value" in descriptor) || typeof descriptor.value !== "boolean") {
+    throw localExecutionError(
+      "invalid_approval_intent",
+      'The host field "requestApproval" must be a boolean',
+    );
+  }
+  return descriptor.value;
+}
+
 // Matches the transport response cap (4 MiB): legitimate large responses are
 // narrowed by the caller's output budget, not collapsed by the redactor.
 const RESPONSE_TEXT_BUDGET_CHARS = 4 * 1024 * 1024;
@@ -57,6 +72,7 @@ export interface InstanceManagerOptions {
   readonly clientFactory?: ClientFactory;
   /** Process-owned recorder. Omitted in unit tests and library embedding. */
   readonly recorder?: EventRecorder;
+  readonly approval?: ApprovalMode;
 }
 
 export interface ExecutedApiResult {
@@ -101,6 +117,8 @@ export class InstanceManager {
   readonly #secretRefs: readonly SecretRef[];
   readonly #shutdownController = new AbortController();
   readonly #recorder: EventRecorder;
+  readonly #approval: ApprovalService;
+  public readonly approvalMode: ApprovalMode;
   #closed = false;
 
   public constructor(configs: readonly InstanceConfig[], options: InstanceManagerOptions = {}) {
@@ -109,6 +127,8 @@ export class InstanceManager {
     }
     const clientFactory = options.clientFactory ?? ((config) => createSafeLineClient(config));
     this.#recorder = options.recorder ?? disabledRecorder();
+    this.approvalMode = options.approval ?? "auto";
+    this.#approval = new ApprovalService(this.approvalMode);
 
     for (const config of configs) {
       if (this.#instances.has(config.name)) {
@@ -299,6 +319,7 @@ export class InstanceManager {
     onResponseBytes?: (deltaBytes: number) => void,
     onHttpAttempt?: (attempt: number) => void,
     callScope?: CallScope,
+    approvalChannel?: ApprovalChannel,
   ): Promise<ExecutedApiResult> {
     const method = readRequestMethod(rawRequest);
     const rawOperationKey = readRequestOperationKey(rawRequest);
@@ -330,6 +351,7 @@ export class InstanceManager {
     return this.#executeReadyRequest(instance, rawRequest, signal, onResponseBytes, {
       ...(onHttpAttempt === undefined ? {} : { onAttempt: onHttpAttempt }),
       ...(operation === undefined ? {} : { operation }),
+      ...(approvalChannel === undefined ? {} : { approvalChannel }),
     });
   }
 
@@ -342,10 +364,12 @@ export class InstanceManager {
       readonly headers?: unknown;
       readonly bodyProvided: boolean;
       readonly body?: unknown;
+      readonly requestApproval?: boolean;
     },
     signal?: AbortSignal,
     onResponseBytes?: (deltaBytes: number) => void,
     callScope?: CallScope,
+    approvalChannel?: ApprovalChannel,
   ): Promise<ExecutedApiResult> {
     const requestedInstanceId =
       requestedInstance === undefined
@@ -482,12 +506,16 @@ export class InstanceManager {
           ...(Object.keys(query).length === 0 ? {} : { query }),
           ...(Object.keys(headers).length === 0 ? {} : { headers }),
           ...(input.bodyProvided ? { body: input.body } : {}),
+          ...(input.requestApproval === undefined
+            ? {}
+            : { requestApproval: input.requestApproval }),
         },
         signal,
         onResponseBytes,
         {
           expectedOperationKey: operationKey,
           ...(operation === undefined ? {} : { operation }),
+          ...(approvalChannel === undefined ? {} : { approvalChannel }),
         },
       );
     } catch (error) {
@@ -511,6 +539,7 @@ export class InstanceManager {
       readonly expectedOperationKey?: string;
       readonly onAttempt?: (attempt: number) => void;
       readonly operation?: OperationScope;
+      readonly approvalChannel?: ApprovalChannel;
     } = {},
   ): Promise<ExecutedApiResult> {
     if (instance.index === undefined) {
@@ -561,6 +590,25 @@ export class InstanceManager {
     }
 
     const combinedSignal = combineAbortSignals(this.#shutdownController.signal, signal);
+    let dispatchRequest = prepared;
+    try {
+      const intent = readApprovalIntent(rawRequest);
+      const approved = await this.#approval.authorize({
+        instanceName: instance.config.name,
+        instanceId: instance.observabilityId,
+        prepared,
+        requested: intent,
+        signal: combinedSignal,
+        secrets: this.#secretRefs,
+        ...(options.approvalChannel === undefined ? {} : { channel: options.approvalChannel }),
+        ...(options.operation === undefined ? {} : { operation: options.operation }),
+      });
+      if (approved !== undefined) dispatchRequest = { ...prepared, ...approved };
+    } catch (error) {
+      const failure = asApiExecutionError(error, { secrets: this.#secrets });
+      this.#recordRejected(options.operation, failure.detail);
+      throw failure;
+    }
     if (combinedSignal.aborted) {
       const failure = localExecutionError(
         "cancelled",
@@ -582,11 +630,11 @@ export class InstanceManager {
     const operationScope = options.operation;
     try {
       const response = await instance.client.request({
-        method: prepared.method,
-        path: prepared.resolvedPath,
-        query: prepared.query,
-        body: prepared.body,
-        headers: prepared.headers,
+        method: dispatchRequest.method,
+        path: dispatchRequest.resolvedPath,
+        query: dispatchRequest.query,
+        body: dispatchRequest.body,
+        headers: dispatchRequest.headers,
         signal: combinedSignal,
         allowRetry: prepared.method === "GET",
         ...(onResponseBytes === undefined ? {} : { onResponseBytes }),
@@ -658,6 +706,7 @@ export class InstanceManager {
       return;
     }
     this.#closed = true;
+    this.#approval.close();
     this.resourceStore.close();
     this.#shutdownController.abort(new Error("InstanceManager closed"));
     await Promise.allSettled(

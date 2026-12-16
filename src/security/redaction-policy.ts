@@ -124,14 +124,14 @@ const AUTH_SCHEME_VALUE_SOURCE = `${AUTH_SCHEME_SOURCE}[ \\t]+[^\\s,;&"']+`;
 
 const CREDENTIAL_KV_PATTERN = new RegExp(
   [
-    `\\b(?<authKey>authorization)\\b(?:["'])?(?<authSep>[ \\t]*[:=][ \\t]*)(?<authValue>${AUTH_SCHEME_VALUE_SOURCE})`,
-    `\\b(?<key>${CREDENTIAL_KEY_SOURCE})\\b(?:["'])?(?<sep>[ \\t]*[:=][ \\t]*)(?:"(?<dq>[^"\\r\\n]*)"|'(?<sq>[^'\\r\\n]*)'|(?<bare>[^\\s,;&"']+))`,
+    `\\b(?<authKey>authorization)\\b["']?[ \\t]*[:=][ \\t]*(?<authValue>${AUTH_SCHEME_VALUE_SOURCE})`,
+    `\\b(?<key>${CREDENTIAL_KEY_SOURCE})\\b["']?[ \\t]*[:=][ \\t]*(?:"(?<dq>[^"\\r\\n]*)"|'(?<sq>[^'\\r\\n]*)'|(?<bare>[^\\s,;&"']+))`,
   ].join("|"),
-  "gid",
+  "gi",
 );
 
 const GENERIC_KV_PATTERN =
-  /\b(?<key>[A-Za-z][A-Za-z0-9_.-]{0,63})\b(?:["'])?(?<sep>[ \t]*[:=][ \t]*)(?:"(?<dq>[^"\r\n]*)"|'(?<sq>[^'\r\n]*)'|(?<bare>[^\r\n]*))/dg;
+  /\b(?<key>[A-Za-z][A-Za-z0-9_.-]{0,63})\b["']?[ \t]*[:=][ \t]*(?:"(?<dq>[^"\r\n]*)"|'(?<sq>[^'\r\n]*)'|(?<bare>[^\r\n]*))/g;
 
 const WAF_PLACEHOLDER_PATTERN = /^\{\{[A-Za-z0-9_]{1,128}\}\}$/;
 const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -581,7 +581,7 @@ function replaceKeyValueMatches(
   let result = "";
   let cursor = 0;
   for (const match of folded.matchAll(pattern)) {
-    const groups = match.indices?.groups;
+    const groups = match.groups;
     if (match.index === undefined || groups === undefined) {
       continue;
     }
@@ -590,22 +590,21 @@ function replaceKeyValueMatches(
     if (keyGroup === undefined || contentGroup === undefined) {
       continue;
     }
-    const key = text.slice(keyGroup[0], keyGroup[1]);
-    const content = text.slice(contentGroup[0], contentGroup[1]);
+    const quoted = groups["dq"] !== undefined || groups["sq"] !== undefined;
+    const matchEnd = match.index + match[0].length;
+    const contentEnd = quoted ? matchEnd - 1 : matchEnd;
+    const contentStart = contentEnd - contentGroup.length;
     const replacement = replacer({
-      key,
-      content,
-      quoted: groups["dq"] !== undefined || groups["sq"] !== undefined,
+      key: text.slice(match.index, match.index + keyGroup.length),
+      content: text.slice(contentStart, contentEnd),
+      quoted,
       scheme: groups["authValue"] !== undefined,
     });
     if (replacement === undefined) {
       continue;
     }
-    result +=
-      text.slice(cursor, contentGroup[0]) +
-      replacement +
-      text.slice(contentGroup[1], match.index + match[0].length);
-    cursor = match.index + match[0].length;
+    result += text.slice(cursor, contentStart) + replacement;
+    cursor = contentEnd;
   }
   return result + text.slice(cursor);
 }

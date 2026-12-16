@@ -1,3 +1,4 @@
+import type { ApprovalDecision, ApprovalMode } from "../approval/contracts.js";
 import type { DispatchState, ExecutionSource, ExecutionStage } from "../execution/results.js";
 import type { ResourceFact } from "../resources/contracts.js";
 import type { HttpMethod } from "../types/contracts.js";
@@ -38,6 +39,8 @@ export const EVENT_NAMES = [
   "call.end",
   "operation.start",
   "operation.end",
+  "approval.start",
+  "approval.end",
   "http.attempt.start",
   "http.attempt.end",
   "output.end",
@@ -149,6 +152,23 @@ export interface HttpAttemptStartEvent extends EventEnvelope {
   readonly attemptNo: number;
 }
 
+interface ApprovalStartEvent extends EventEnvelope {
+  readonly eventName: "approval.start";
+  readonly operationId: string;
+  readonly approvalId: string;
+  readonly policy: ApprovalMode;
+  readonly capability: "form" | "unavailable";
+}
+
+interface ApprovalEndEvent extends EventEnvelope {
+  readonly eventName: "approval.end";
+  readonly operationId: string;
+  readonly approvalId: string;
+  readonly decision: ApprovalDecision;
+  readonly consumed: boolean;
+  readonly durationUs: number;
+}
+
 export interface HttpAttemptEndEvent extends EventEnvelope {
   readonly eventName: "http.attempt.end";
   readonly operationId: string;
@@ -199,6 +219,8 @@ export type RuntimeEvent =
   | CallEndEvent
   | OperationStartEvent
   | OperationEndEvent
+  | ApprovalStartEvent
+  | ApprovalEndEvent
   | HttpAttemptStartEvent
   | HttpAttemptEndEvent
   | OutputEndEvent
@@ -231,6 +253,8 @@ export const CORE_EVENT_NAMES: ReadonlySet<EventName> = new Set<EventName>([
   "call.start",
   "call.end",
   "operation.start",
+  "approval.start",
+  "approval.end",
   "operation.end",
   "http.attempt.start",
   "http.attempt.end",
@@ -501,6 +525,37 @@ const EVENT_SHAPES: Readonly<Record<EventName, EventShape>> = {
       responseBytes: isNonNegativeInteger,
       termination: isTermination,
     },
+  },
+  "approval.start": {
+    required: {
+      operationId: isOpaqueId,
+      approvalId: isOpaqueId,
+      policy: isEnumOf(new Set(["auto", "required", "off"])),
+      capability: isEnumOf(new Set(["form", "unavailable"])),
+    },
+    optional: {},
+  },
+  "approval.end": {
+    required: {
+      operationId: isOpaqueId,
+      approvalId: isOpaqueId,
+      decision: isEnumOf(
+        new Set([
+          "accepted",
+          "declined",
+          "cancelled",
+          "expired",
+          "invalid_response",
+          "client_error",
+          "unavailable",
+          "capacity",
+          "display_unavailable",
+        ]),
+      ),
+      consumed: isBoolean,
+      durationUs: isDurationUs,
+    },
+    optional: {},
   },
   "http.attempt.start": {
     required: { operationId: isOpaqueId, attemptNo: isPositiveAttempt },

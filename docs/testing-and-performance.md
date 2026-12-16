@@ -109,6 +109,16 @@ relies on profile ACLs instead.
 | `corepack pnpm run test:e2e`      | Real spawned STDIO CLI + HTTP/HTTPS/SSH2                              | Full Code Mode flow plus conventional `--codemode=false` tool discovery and invocation                                                                                                                  |
 | `corepack pnpm run verify:pack`   | Exact `pnpm pack` tarball -> clean temp consumer install -> STDIO MCP | Required/forbidden files, LF shebang, executable bin, both modes and protocol eras, QuickJS discovery and request execution, text/structured equivalence, clean EOF shutdown, unchanged archive digest. |
 
+### Redacted keys and truncation
+
+The collision benchmark includes both credential matching and output allocation. The matcher
+folds fullwidth ASCII one UTF-16 code unit at a time. Each match starts with its key and ends
+with the captured value or its closing quote. Keep those invariants when changing either pattern:
+the replacement offsets refer to the original, unmodified text. Regression tests cover mixed
+delimiters, adjacent matches, short secrets and non-BMP characters. Fixed-size scalars already
+fit their minimum allocation; truncation tests check the retained values, key order, omitted
+counts and host approval notices together.
+
 ## Release Procedure
 
 Release builds use Node.js 24 and `corepack pnpm`. Run **Release** manually with `publish=false` and no tag to verify the current `main` commit. Manual and tag-triggered runs require a commit belonging to `main` with successful push CI. PR runs instead verify the exact PR head, explicitly set `publish=false`, and cannot enter the publish job.
@@ -349,3 +359,21 @@ done
 - **Refuse rather than spill.** A full store refuses new entries instead of evicting a live link
   or writing data to disk. This avoids file permission and crash-cleanup requirements. Clients
   must handle partial recovery and expiry; a link is not durable storage.
+
+## Approval Verification
+
+Run `corepack pnpm run build` before the STDIO fixtures. For focused coverage, run
+`corepack pnpm exec vitest run tests/approval tests/server/approval-adapter.test.ts tests/server/conventional-server.test.ts tests/e2e/approval-adapter.e2e.test.ts tests/e2e/operation-confirmation.e2e.test.ts`.
+
+The service and manager tests check validation before approval, immutable snapshots, exact
+affirmative content, single use and bounded capacity. The adapter tests check cancellation before
+start, expiry after an approved write, and shutdown while a job is held between modern rounds.
+The original job must resume without a second start. A logical timeout after dispatch cannot
+promise that replay is safe.
+
+Both tool modes treat `2024-11-05` and `2025-03-26` as unavailable and exercise standard Form
+paths for `2025-06-18`, `2025-11-25` and `2026-07-28`. Loopback counters distinguish refusal
+before dispatch from cancellation after a write reached the server. JSONL assertions check that
+each logical call ends once, no intermediate or abandoned result claims delivery, and `process.end`
+comes last. Native resource reads remain unprompted. These fixtures test the protocol, not whether
+a particular client displays a human confirmation dialog.

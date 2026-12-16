@@ -223,11 +223,11 @@ return {
 | ----------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `instances` | _(none)_                         | Returns `[{ name, status, permission, docsStatus, availableOperations, error? }]`. Never exposes tokens or internal host addresses.                                                |
 | `search`    | `{ instance?, code, truncate? }` | Runs async JS in a networkless QuickJS WASM worker with `safeline.catalog()`, `safeline.operation()`, and `safeline.schema()` to discover endpoints and inspect permitted schemas. |
-| `execute`   | `{ instance?, code, truncate? }` | Runs async JS in QuickJS WASM with `await safeline.request({ method, path, query?, body?, headers? })` validated against the whitelist and `Ajv2020`.                              |
+| `execute`   | `{ instance?, code, truncate? }` | Runs async JS in QuickJS WASM with `await safeline.request({ method, path, query?, body?, headers?, requestApproval? })` validated against the whitelist and `Ajv2020`.            |
 
 Within `execute`, `await runtime.sleep(ms)` provides a cancellable host-controlled wait for bounded sampling, and `await runtime.budget()` returns a read-only snapshot of remaining execution time, API requests, response bytes, waits, request slots, and host calls. Sleeps accept integer `0`–`30000` ms, with at most `100` waits and `15000` ms of wait budget per execution. The existing `50` API requests, `60s` timeout, and `16 MiB` cumulative response limits remain unchanged. Up to four requests hold HTTP slots; additional admitted requests use a bounded per-execution FIFO queue. Host calls are capped at `256` total and `64` pending. No Node timers, background work, cross-call scheduling, automatic pacing, or write replay are exposed.
 
-Conventional mode replaces `search` and `execute` with `artifacts_read` and one tool per distinct operation discovered and authorized on at least one instance. `instances` remains available. Operation arguments are `{ instance?, path?, query?, headers?, body?, truncate? }`; `path`, `query`, and `headers` are nested objects keyed by declared parameter names.
+Conventional mode replaces `search` and `execute` with `artifacts_read` and one tool per distinct operation discovered and authorized on at least one instance. `instances` remains available. Operation arguments are `{ instance?, path?, query?, headers?, body?, truncate?, requestApproval? }`; `path`, `query`, and `headers` are nested objects keyed by declared parameter names.
 
 ---
 
@@ -265,6 +265,69 @@ Shared schemas can accept arguments that only some instances support, so a call 
 Compatibility note: callers that previously relied on arbitrary unknown query keys, scalar-or-array coercion for a scalar declaration, `"001"`/`"1e3"`/`"0x10"` numeric conversion, or `String(value)` object/array coercion must supply the declared shape instead. Existing successful response wrapping and tool names are unchanged. A `Promise.all()` batch that previously failed on its fifth concurrent API call now queues it; concurrent calls are still not a transaction or ordered-write guarantee.
 
 ---
+
+## Operation Approval
+
+`--approval=auto|required|off` controls server-initiated MCP **Form Elicitation** in both tool
+modes. It adds a gate after the selected instance, whitelist, permission, operation binding and
+parameters have been validated. It grants no additional API permissions.
+
+| Policy           | Behavior                                                                                                                                                                                                                                                                   |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `auto` (default) | Existing calls retain their permission policy. Set `requestApproval: true` for a particular operation when the task warrants confirmation. If Form is known unavailable before asking, execution can continue with `approvalUnavailable: true`; this is not user approval. |
+| `required`       | Every authorized `full`-tier operation needs its own valid affirmative response before first dispatch. Missing capability, rejection, cancellation, timeout or malformed input blocks the operation. Readonly operations remain unprompted.                                |
+| `off`            | Sends no approval Form. Explicit intent has no effect and returns `approvalIgnored: true`. Client-native tool confirmations remain under client control.                                                                                                                   |
+
+After inspecting the actual operation schema, Code Mode can request confirmation with:
+
+```js
+const response = await safeline.request({
+  method: 'POST', path: '/api/open/site',
+  body: { /* fields required by this instance's schema */ },
+  requestApproval: true,
+});
+return response.data;
+```
+
+Check the result for `approvalUnavailable` or `approvalIgnored` even when the operation fails.
+Neither notice confirms that a user approved the request.
+
+Conventional tools use top-level `requestApproval: true`, alongside `instance`, `path`, `query`,
+`headers` and `body`. The host field never enters the upstream request and does not collide with
+an upstream field nested inside those groups. The model supplies only an intent: a chat message,
+a boolean in the business body, an annotation, or `action: accept` without the exact affirmative
+Form content cannot authorize execution. On refusal or an approval failure, stop and explain it;
+do not remove the intent, change the arguments or quietly retry. Once asking has begun, auto
+never falls back to an unconfirmed dispatch. A client that advertises Form but answers
+`-32601` has failed this approval, rather than becoming an unavailable preflight client.
+
+| Negotiated revision        | Form path in either tool mode                                                                                                                                                          |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `2024-11-05`, `2025-03-26` | Unavailable: these revisions predate standard Elicitation. Auto explicit intent reports the limitation; required full operations fail closed.                                          |
+| `2025-06-18`, `2025-11-25` | Standard legacy `elicitation/create`, directly awaited. Empty `elicitation: {}` is compatible form-only; explicit `form: {}` also works. URL-only or absent capability is unavailable. |
+| `2026-07-28`               | Standard `input_required` / keyed `inputResponses` and opaque `requestState`. Capability comes from each request's envelope.                                                           |
+
+Modern continuation retains the original bounded job and QuickJS worker: completed operations
+and the script are not replayed. Sequential operations and `Promise.all` are supported with one
+Form per round; extra, missing, unknown or repeated response keys fail closed. Each state is
+connection-bound and single-use. Idle time between modern rounds has no active request ID to
+cancel: the approval deadline, logical deadline and connection/EOF cleanup release the job.
+Cancellation of an active request uses that request's signal. No durable or cross-process
+continuation exists; a restart or lost state requires a new logical call.
+
+A Form identifies the actual instance, operation and effective parameters. Unsafe, redacted,
+incomplete or oversized decision data is refused rather than replaced with a blind approval.
+Each approval waits at most 30 seconds. The 60-second execution limit includes every round and
+does not reset on continuation. Limits are 16 approvals per call, 4 pending per call, 8 per connection and 16 per process,
+with 4 MiB per immutable snapshot and 16 MiB of pending snapshots. Existing worker, HTTP, memory,
+request and output budgets remain in force. Resource reads do not request approval.
+
+Approval means permission to attempt that one operation, not remote success or rollback.
+Timeout or cancellation after dispatch can leave the existing `dispatched_unknown` / `response_discarded`
+uncertainty; never blindly replay a write. Local approval events contain fixed lifecycle facts,
+not forms, arguments or state. No additional remote service is contacted. Protocol fixtures do
+not establish a human UI or prove that a client response came from a human; actual Codex/PI/Zed
+interactive compatibility remains unverified. Use `required` when confirmation is mandatory.
 
 ## Bounded Output Resources
 
@@ -328,6 +391,7 @@ real Codex/PI/Zed resource UI and model-driven retrieval have not been verified.
 
 | Flag                       | Default          | Description                                                                                                                                                             |
 | -------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--approval <mode>`        | `auto`           | Server Form approval: `auto`, `required`, or `off`; independent of instance permission and tool mode.                                                                   |
 | `--codemode <boolean>`     | `true`           | `true` keeps `instances` / `search` / `execute`; `false` registers conventional per-operation tools.                                                                    |
 | `--url <url>`              | Required         | Absolute `http://` or `https://` URL (no query, fragment, or userinfo). Direct `http://` without `--ssh` is restricted to loopback (`127.0.0.0/8`, `localhost`, `::1`). |
 | `--name <name>`            | `default`        | Instance identifier (`[a-zA-Z0-9._-]{1,64}`).                                                                                                                           |

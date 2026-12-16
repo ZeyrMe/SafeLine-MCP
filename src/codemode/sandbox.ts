@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import type { ApprovalNotices } from "../approval/contracts.js";
 import {
   type CodemodeExecuteOptions,
   type CodemodeOutcome,
@@ -62,7 +63,7 @@ const CATALOG_SIGNATURE =
 const OPERATION_SIGNATURE = "(method: string, path: string): Promise<ApiOperation | null>";
 const SCHEMA_SIGNATURE = "(): Promise<SanitizedSchemaDocument>";
 const EXECUTE_SIGNATURE =
-  "(request: { method: string; path: string; query?: Record<string, unknown>; body?: unknown; headers?: Record<string, string> }): Promise<{ data: unknown }>; // Calls above four wait in a bounded FIFO queue. Rejected requests throw Error with a sanitized `detail` object: kind/source/stage/dispatch/outcome/retry, plus HTTP/upstream facts when observed.";
+  "(request: { method: string; path: string; query?: Record<string, unknown>; body?: unknown; headers?: Record<string, string>; requestApproval?: boolean }): Promise<{ data: unknown }>; // requestApproval asks the user; it never proves approval. Stop on refusal/error, never remove intent and retry. Calls above four wait in a bounded FIFO queue. Rejected requests throw Error with a sanitized `detail` object: kind/source/stage/dispatch/outcome/retry, plus HTTP/upstream facts when observed.";
 const SLEEP_SIGNATURE = `(ms: number): Promise<void>; // Non-negative integer, 0-${MAX_WAIT_MS} ms. Bounded, cancellable host wait; not a background task.`;
 const BUDGET_SIGNATURE =
   "(): Promise<{ remainingTimeMs: number; remainingRequests: number; remainingResponseBytes: number; remainingWaitMs: number; remainingWaitCalls: number; maxConcurrentRequests: number; availableRequestSlots: number; remainingHostCalls: number }>; // Read-only snapshot, not a reservation or guarantee of upstream success.";
@@ -418,6 +419,7 @@ export interface RunExecuteSandboxOptions {
   readonly maxCumulativeBytes?: number;
   readonly waitBudgetMs?: number;
   readonly secrets?: readonly string[];
+  readonly approvalNotices?: () => ApprovalNotices;
   /** Host-global resource reader; never a fourth MCP tool. */
   readonly resourceRead?: ResourceReadOptions;
   /** Only the final projected response may publish resource references. */
@@ -566,6 +568,7 @@ export async function runExecuteSandbox(
     // truncated chunk array would expose inconsistent payload/cursor pairs.
     const outputResources = artifactReadSucceeded ? options.resourceRead : options.outputResources;
     return formatResult("execute", options.instanceName, result, {
+      ...options.approvalNotices?.(),
       requestCount: summary.requested,
       httpAttempts,
       executionSummary: summary,
@@ -1233,7 +1236,7 @@ function formatResult(
   mode: "search" | "execute",
   instanceName: string,
   result: CodemodeResult,
-  extras: {
+  extras: ApprovalNotices & {
     readonly requestCount?: number;
     readonly httpAttempts?: number;
     readonly executionSummary?: ExecutionSummary;
@@ -1247,6 +1250,8 @@ function formatResult(
   const counts = {
     instance: instanceName,
     mode,
+    ...(extras.approvalUnavailable === true ? { approvalUnavailable: true as const } : {}),
+    ...(extras.approvalIgnored === true ? { approvalIgnored: true as const } : {}),
     ...(extras.requestCount === undefined ? {} : { requestCount: extras.requestCount }),
     ...(extras.httpAttempts === undefined ? {} : { httpAttempts: extras.httpAttempts }),
     ...(extras.executionSummary === undefined ? {} : { executionSummary: extras.executionSummary }),
@@ -1291,6 +1296,7 @@ function formatUnexpectedError(
   options: {
     readonly truncate?: boolean;
     readonly secrets?: readonly string[];
+    readonly approvalNotices?: () => ApprovalNotices;
   },
   counts?: {
     readonly requestCount?: number;
@@ -1304,6 +1310,7 @@ function formatUnexpectedError(
     instance: instanceName,
     mode,
     ok: false,
+    ...options.approvalNotices?.(),
     logs: [],
     error:
       counts?.termination === undefined

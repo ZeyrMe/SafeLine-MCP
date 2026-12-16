@@ -21,6 +21,52 @@ const ENV = Object.freeze({
   WHITESPACE_TOKEN: "   ",
 });
 
+describe("approval policy", () => {
+  it("defaults to auto without changing the default permission", () => {
+    const config = parseCliArgs(["--url", "https://waf.example.test"], ENV);
+    expect(config.approval).toBe("auto");
+    expect(config.instances[0]?.permission).toBe("readonly");
+  });
+
+  it.each(["auto", "required", "off"])("accepts %s with either instance layout", (mode) => {
+    expect(
+      parseCliArgs(["--url", "https://waf.example.test", `--approval=${mode}`], ENV).approval,
+    ).toBe(mode);
+    expect(
+      parseCliArgs(
+        [
+          "--instance",
+          JSON.stringify({ name: "test", url: "https://waf.example.test" }),
+          "--codemode=false",
+          `--approval=${mode}`,
+        ],
+        ENV,
+      ).approval,
+    ).toBe(mode);
+  });
+
+  it.each(["true", "false", "", "AUTO", "required,off", "unknown"])(
+    "rejects invalid policy %s",
+    (mode) => {
+      expect(() =>
+        parseCliArgs(["--url", "https://waf.example.test", `--approval=${mode}`], ENV),
+      ).toThrow(CliConfigError);
+    },
+  );
+
+  it("keeps approval process-wide and rejects it inside an instance", () => {
+    expect(() =>
+      parseCliArgs(
+        [
+          "--instance",
+          JSON.stringify({ name: "test", url: "https://waf.example.test", approval: "off" }),
+        ],
+        ENV,
+      ),
+    ).toThrow(CliConfigError);
+  });
+});
+
 describe("parseSshSpec", () => {
   it("defaults to port 22", () => {
     expect(parseSshSpec("admin@example.com")).toEqual({

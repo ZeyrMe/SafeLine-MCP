@@ -1,3 +1,4 @@
+import type { ApprovalNotices } from "../approval/contracts.js";
 import type { ApiExecutionFailure } from "../execution/results.js";
 import type {
   ResourceCandidate,
@@ -69,7 +70,7 @@ function toSecretRefs(secrets: readonly string[] | undefined): readonly SecretRe
   return refs;
 }
 
-export interface FormatAndTruncateOutputInput {
+export interface FormatAndTruncateOutputInput extends ApprovalNotices {
   readonly instance: string;
   readonly mode: "search" | "execute" | "tool";
   readonly ok: boolean;
@@ -161,6 +162,8 @@ function formatEnvelope(input: FormatAndTruncateOutputInput): FormattedOutput {
     mode: input.mode,
     ok: input.ok,
   };
+  if (input.approvalUnavailable === true) envelope["approvalUnavailable"] = true;
+  if (input.approvalIgnored === true) envelope["approvalIgnored"] = true;
   if (input.error !== undefined) {
     envelope["error"] = {
       kind: input.error.kind,
@@ -705,17 +708,16 @@ function fitObject(
     (entry, index) => (keyCosts[index] ?? 0) + cost(minimum(entry.node)),
   );
   const retained = affordable(minimumCosts, availableChars);
-  const fullCosts = node.entries.map((entry, index) =>
-    retained.has(index) ? (keyCosts[index] ?? 0) + cost(entry.node) : 0,
-  );
-  const minimumTotal = minimumCosts.reduce(
-    (sum, cost, index) => sum + (retained.has(index) ? cost : 0),
-    0,
-  );
-  const surplusCosts = fullCosts.map((cost, index) =>
-    Math.max(0, cost - (minimumCosts[index] ?? 0)),
-  );
-  const level = waterLevel(surplusCosts, Math.max(0, availableChars - minimumTotal));
+  let minimumTotal = 0;
+  const surplusCosts = node.entries.map((entry, index) => {
+    if (!retained.has(index)) return 0;
+    const minimumCost = minimumCosts[index] ?? 0;
+    minimumTotal += minimumCost;
+    return Math.max(0, (keyCosts[index] ?? 0) + cost(entry.node) - minimumCost);
+  });
+  const level = surplusCosts.some((surplus) => surplus > 0)
+    ? waterLevel(surplusCosts, Math.max(0, availableChars - minimumTotal))
+    : 0;
   const entries: Entry[] = [];
   const omitted: string[] = [];
   for (let index = 0; index < node.entries.length; index += 1) {
@@ -723,6 +725,10 @@ function fitObject(
     if (entry === undefined) continue;
     if (!retained.has(index)) {
       if (omitted.length < 20) omitted.push(entry.key);
+      continue;
+    }
+    if (entry.node.kind === "scalar") {
+      entries.push(entry);
       continue;
     }
     const allocation =
@@ -1265,6 +1271,8 @@ function minimalFormatted(
     mode: input.mode,
     ok: input.ok,
   };
+  if (input.approvalUnavailable === true) content["approvalUnavailable"] = true;
+  if (input.approvalIgnored === true) content["approvalIgnored"] = true;
   if (Object.hasOwn(root.value, "value")) content["value"] = RESOURCE_OMITTED;
   content["truncated"] = true;
   content["recovery"] = "unavailable";
