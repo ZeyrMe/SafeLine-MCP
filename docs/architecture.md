@@ -96,7 +96,11 @@ and without padding, hex, JSON escaping, single/double URL encoding, and full pe
 Short values are only matched in keyed contexts. Structure traversal is descriptor-based (getters
 and `toJSON` are never executed), clone-only, cycle-safe, and bounded by node, depth, text, and
 variant budgets. Exceeding a budget fails closed to a fixed marker; no path returns the raw object
-on failure. Business paths use a text budget aligned with the 4 MiB transport response cap so large
+on failure. Exhausting a node or text budget stops sibling traversal across the shared walk, and
+redacted key collisions use per-object suffix counters. Metadata callers explicitly preserve schema
+definition maps, including credential-named properties and boolean schemas, while examples, defaults,
+and other value annotations retain ordinary credential-field masking. The authoritative index is
+never mutated. Business paths use a text budget aligned with the 4 MiB transport response cap so large
 legitimate responses are narrowed by the caller's output truncation instead of collapsing. A
 `Proxy` cannot be detected without running its traps; sandbox results are JSON round-tripped before
 they reach the host and upstream bodies are `JSON.parse`d, so no proxy can legitimately reach these

@@ -182,6 +182,24 @@ describe("formatSafeError", () => {
 });
 
 describe("redactSecretsInValue", () => {
+  it("preserves schema maps without turning annotation values into schema metadata", () => {
+    const input = {
+      $defs: { token: { type: "integer" } },
+      definitions: { cookie: false },
+      dependentRequired: { token: ["cookie"] },
+      headers: { cookie: { schema: { type: "string" } } },
+      properties: { token: { type: "integer" } },
+      examples: [{ properties: { token: "annotation-canary" } }],
+    };
+    const result = redactSecretsInValue(input, [], undefined, { schemaMetadata: true });
+    expect(result).toEqual({
+      ...input,
+      examples: [{ properties: { token: "[REDACTED]" } }],
+    });
+    expect(result).not.toBe(input);
+    expect(input.examples[0]?.properties.token).toBe("annotation-canary");
+  });
+
   it("returns original value when secrets list is empty or contains only empty strings", () => {
     const input = { token: "abc", list: ["def"] };
     expect(redactSecretsInValue(input, [])).toBe(input);

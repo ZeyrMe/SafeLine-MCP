@@ -153,7 +153,8 @@ Verified non-destructively (`--permission readonly` and read-only `GET` queries 
 
 Measured on 2026-12-16 with Node.js `24.22.3`, macOS `darwin/arm64`, without coverage or
 concurrent test workers. Baseline: `main` at `c8af7e592275`; candidate: PR #32 `aef6458` plus
-the shutdown/termination fixes. `scripts/benchmark-observability.mjs` alternates baseline and
+the shutdown/termination fixes (before the subsequent text-scan optimization).
+`scripts/benchmark-observability.mjs` alternates baseline and
 candidate formatter order, uses 10 warmups and 40 samples, and checks serialized output and
 credential suppression. It measures the existing public formatter including redaction and
 truncation, rather than claiming an isolated regex cost.
@@ -168,6 +169,15 @@ This is a real CPU regression in exchange for broader bounded redaction, not a p
 The large fixture remains below the existing 20 ms P95 output gate on this machine. Different
 machines and payloads need their own measurement; these samples do not establish production
 latency or leakage coverage beyond the asserted canary.
+
+The later `a2a2a11` CI run exposed this cost on hosted runners: the IP-group fixture reached
+21.397 ms P95 on Linux and 27.999 ms on macOS, failing the unchanged 20 ms gate despite passing all
+674 tests. Profiling identified repeated fullwidth folding and credential scans on strings lacking
+the required separators. The follow-up keeps fullwidth matching, known-secret replacement and all
+budgets, skips scans only when their delimiters are absent, and folds fullwidth characters without
+rebuilding every ASCII string. On the same local Node 24.22.3/macOS arm64 setup, the isolated output
+gate then measured P95 3.519 ms (IP groups), 1.420 ms (resources), and 1.992 ms (rules). These are local
+post-fix samples, not evidence that the hosted CI rerun has passed.
 
 The same script records seven core lifecycle events per simulated call, with real host ID
 generation, validation and default retention limits. Memory is exercised at steady capacity.

@@ -49,6 +49,30 @@ function snapshot(
 }
 
 describe("conventional tool aggregation", () => {
+  it("keeps required credential-named business fields satisfiable in published body schemas", () => {
+    const tools = buildConventionalTools([
+      snapshot("prod", [
+        operation({
+          method: "POST",
+          requestBodyRequired: true,
+          requestBodySchema: {
+            type: "object",
+            properties: { token: { type: "integer" }, cookie: { type: "boolean" } },
+            required: ["token", "cookie"],
+            additionalProperties: false,
+            example: { token: "synthetic-canary", cookie: "secret-value" },
+          },
+        }),
+      ]),
+    ]);
+    const tool = tools[0];
+    expect(tool).toBeDefined();
+    const validate = new Ajv2020({ strict: false }).compile(tool?.inputSchema ?? {});
+    expect(validate({ body: { token: 42, cookie: true } })).toBe(true);
+    expect(validate({ body: { token: "42", cookie: true } })).toBe(false);
+    expect(JSON.stringify(tool)).not.toContain("secret-value");
+  });
+
   it("registers the union of operations once and keeps names independent of instance order", () => {
     const x = operation({ method: "GET", path: "/api/open/events" });
     const y = operation({ method: "GET", path: "/api/open/site" });

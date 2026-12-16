@@ -39,6 +39,7 @@ export interface RedactionTextOptions {
 export interface RedactionValueOptions extends RedactionTextOptions {
   readonly sensitiveFields?: readonly string[];
   readonly transformText?: (text: string) => string;
+  readonly schemaMetadata?: boolean;
 }
 
 export interface SafeErrorTextOptions extends RedactionTextOptions {
@@ -134,6 +135,19 @@ const GENERIC_KV_PATTERN =
 
 const WAF_PLACEHOLDER_PATTERN = /^\{\{[A-Za-z0-9_]{1,128}\}\}$/;
 const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+type ValueStructure = "value" | "metadata" | "schema-map";
+const SCHEMA_MAP_KEYS = new Set([
+  "properties",
+  "patternProperties",
+  "$defs",
+  "definitions",
+  "dependentSchemas",
+  "dependentRequired",
+  "dependencies",
+  "schemas",
+  "headers",
+]);
+const SCHEMA_VALUE_KEYS = new Set(["example", "examples", "default", "const", "enum"]);
 
 const DEFAULT_SENSITIVE_FIELDS: readonly string[] = [
   "password",
@@ -228,6 +242,7 @@ export function redactValueDetailed(
     state,
     0,
     new WeakSet<object>(),
+    options.schemaMetadata === true ? "metadata" : "value",
   );
   return { value: result, truncated: state.truncated };
 }
@@ -398,10 +413,10 @@ function redactTextInternal(
   if (rules.pem) {
     result = redactPemBlocks(result, marker);
   }
-  if (rules.headers) {
+  if (rules.headers && result.includes(":")) {
     result = redactHeaders(result, marker);
   }
-  if (rules.urlUserinfo) {
+  if (rules.urlUserinfo && result.includes("://")) {
     result = result.replace(URL_USERINFO_PATTERN, `$1$2:${marker}@`);
   }
   if (rules.credentialPatterns) {
@@ -531,6 +546,7 @@ function replaceKeyValueMatches(
   pattern: RegExp,
   replacer: (match: KeyValueMatch) => string | undefined,
 ): string {
+  if (!/[:=：＝]/u.test(text)) return text;
   const folded = foldAsciiFullwidth(text);
   let result = "";
   let cursor = 0;
@@ -570,18 +586,9 @@ function authorizationScheme(content: string): string | undefined {
 }
 
 function foldAsciiFullwidth(text: string): string {
-  let result = "";
-  for (const character of text) {
-    const code = character.charCodeAt(0);
-    if (code >= 0xff01 && code <= 0xff5e) {
-      result += String.fromCharCode(code - 0xfee0);
-    } else if (code === 0x3000) {
-      result += " ";
-    } else {
-      result += character;
-    }
-  }
-  return result;
+  return text.replace(/[\uFF01-\uFF5E\u3000]/gu, (character) =>
+    character === "\u3000" ? " " : String.fromCharCode(character.charCodeAt(0) - 0xfee0),
+  );
 }
 
 function replaceShortSecretOccurrences(
@@ -639,6 +646,7 @@ function redactValueInternal(
   state: RedactionState,
   depth: number,
   ancestors: WeakSet<object>,
+  structure: ValueStructure,
 ): unknown {
   state.nodes += 1;
   if (state.nodes > state.budget.maxNodes) {
@@ -706,6 +714,7 @@ function redactValueInternal(
           state,
           depth,
           ancestors,
+          structure,
         );
       }
       const prototype: unknown = Object.getPrototypeOf(value);
@@ -722,6 +731,7 @@ function redactValueInternal(
         state,
         depth,
         ancestors,
+        structure,
       );
     } finally {
       ancestors.delete(value);
@@ -741,6 +751,7 @@ function cloneArray(
   state: RedactionState,
   depth: number,
   ancestors: WeakSet<object>,
+  structure: ValueStructure,
 ): unknown[] {
   const lengthDescriptor = descriptors["length"];
   const length =
@@ -754,6 +765,7 @@ function cloneArray(
   }
   const clone: unknown[] = [];
   for (let index = 0; index < length; index += 1) {
+    if (state.truncated) break;
     const descriptor = descriptors[String(index)];
     if (descriptor === undefined) {
       clone.push(null);
@@ -774,6 +786,7 @@ function cloneArray(
         state,
         depth + 1,
         ancestors,
+        structure,
       ),
     );
   }
@@ -790,9 +803,12 @@ function cloneObject(
   state: RedactionState,
   depth: number,
   ancestors: WeakSet<object>,
+  structure: ValueStructure,
 ): Record<string, unknown> {
   const clone: Record<string, unknown> = {};
+  const suffixes = new Map<string, number>();
   for (const [key, descriptor] of Object.entries(descriptors)) {
+    if (state.truncated) break;
     if (!descriptor.enumerable) {
       continue;
     }
@@ -811,7 +827,15 @@ function cloneObject(
     if (isDangerousKey(safeKey)) {
       continue;
     }
-    const sensitive = isSensitiveKey(key, sensitiveFields);
+    const sensitive = structure !== "schema-map" && isSensitiveKey(key, sensitiveFields);
+    const childStructure =
+      structure === "schema-map"
+        ? "metadata"
+        : structure === "metadata" && !SCHEMA_VALUE_KEYS.has(key)
+          ? SCHEMA_MAP_KEYS.has(key)
+            ? "schema-map"
+            : "metadata"
+          : "value";
     const child = sensitive
       ? UNSUPPORTED_MARKER
       : !("value" in descriptor)
@@ -826,19 +850,26 @@ function cloneObject(
             state,
             depth + 1,
             ancestors,
+            childStructure,
           );
-    defineCloneKey(clone, safeKey, child);
+    defineCloneKey(clone, safeKey, child, suffixes);
   }
   return clone;
 }
 
-function defineCloneKey(clone: Record<string, unknown>, key: string, value: unknown): void {
+function defineCloneKey(
+  clone: Record<string, unknown>,
+  key: string,
+  value: unknown,
+  suffixes: Map<string, number>,
+): void {
   let candidate = key;
-  let suffix = 2;
+  let suffix = suffixes.get(key) ?? 2;
   while (Object.hasOwn(clone, candidate)) {
     candidate = `${key}#${suffix}`;
     suffix += 1;
   }
+  suffixes.set(key, suffix);
   Object.defineProperty(clone, candidate, {
     value,
     enumerable: true,

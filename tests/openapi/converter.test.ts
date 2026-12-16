@@ -1365,6 +1365,62 @@ describe("OpenAPI parameter and response fidelity", () => {
     ).not.toContain(exactSecret);
   });
 
+  it("preserves sensitive property definitions while redacting schema annotations", async () => {
+    const exactSecret = "schema-canary-credential";
+    const schema = {
+      type: "object",
+      properties: {
+        token: { type: "integer", description: `token=${exactSecret}` },
+        cookie: false,
+        nested: {
+          type: "object",
+          properties: { password: { type: "string", default: exactSecret } },
+        },
+      },
+      required: ["token"],
+      additionalProperties: false,
+      example: { token: exactSecret, properties: { password: exactSecret } },
+      default: { cookie: exactSecret },
+    };
+    const index = await buildOpenApiIndex(
+      {
+        openapi: "3.1.0",
+        info: { title: "Synthetic", version: "1" },
+        paths: {
+          "/metadata": {
+            post: {
+              requestBody: { content: { "application/json": { schema } } },
+              responses: {
+                "200": { description: "OK", content: { "application/json": { schema } } },
+              },
+            },
+          },
+        },
+      },
+      allowAll,
+    );
+    const published = [
+      getApiOperation("full", index, "POST", "/metadata", [exactSecret]),
+      toSanitizedSchemaDocument("prod", "full", index, [exactSecret]).operations[0],
+    ];
+    for (const entry of published) {
+      expect(entry?.requestBodySchema).toMatchObject({
+        properties: {
+          token: { type: "integer", description: "token=[REDACTED]" },
+          cookie: false,
+          nested: { properties: { password: { type: "string", default: "[REDACTED]" } } },
+        },
+        required: ["token"],
+        additionalProperties: false,
+        example: { token: "[REDACTED]", properties: { password: "[REDACTED]" } },
+        default: { cookie: "[REDACTED]" },
+      });
+      expect(entry?.responseSchema).toEqual(entry?.requestBodySchema);
+      expect(JSON.stringify(entry)).not.toContain(exactSecret);
+    }
+    expect(requireOperation(index, "POST", "/metadata").requestBodySchema).toEqual(schema);
+  });
+
   it("reuses the normalized response schema within the per-operation expansion budget", async () => {
     const properties = Object.fromEntries(
       Array.from({ length: 1100 }, (_, index) => [`field${index}`, { type: "string" }]),
