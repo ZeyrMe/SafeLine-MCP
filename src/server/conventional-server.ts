@@ -13,14 +13,13 @@ import { buildConventionalTools, type ConventionalToolDefinition } from "../conv
 import { executionFailurePayload } from "../execution/results.js";
 import type { InstanceManager } from "../instances/manager.js";
 import {
+  type CallScope,
   endCall,
   recordOutput,
   recordResource,
-  startCall,
-  startSession,
-  toEventTermination,
-  type CallScope,
   type SessionScope,
+  startCall,
+  toEventTermination,
 } from "../observability/context.js";
 import { PACKAGE_VERSION } from "../version.js";
 import {
@@ -31,6 +30,8 @@ import {
   installResourceHandlers,
   resourceLinkBlocks,
 } from "./resources.js";
+import { observeSession } from "./session-events.js";
+import { ToolCallTracker } from "./tool-call-tracker.js";
 
 const MAX_CONCURRENT_TOOL_CALLS = 4;
 const MAX_QUEUED_TOOL_CALLS = 32;
@@ -48,7 +49,7 @@ function beginCall(session: SessionScope, toolName: string): ObservedCall {
   const started = startCall(session, toolName);
   return {
     scope: started.scope,
-    tool: started.tool ?? "instances",
+    tool: started.tool,
     startedAtMs: performance.now(),
   };
 }
@@ -96,6 +97,7 @@ export interface CreateConventionalMcpServerOptions {
   readonly queueWaitTimeoutMs?: number;
   /** When false, operation tool results are not offloaded into resources. */
   readonly outputResources?: boolean;
+  readonly callTracker?: ToolCallTracker;
   /** Event id of this process's `process.start`, used as the session's causal parent. */
   readonly processStartEventId?: string;
 }
@@ -178,6 +180,7 @@ export function createConventionalMcpServer(
   manager: InstanceManager,
   options: CreateConventionalMcpServerOptions = {},
 ): Server {
+  const calls = options.callTracker ?? new ToolCallTracker();
   const tools = buildConventionalTools(manager.getOperationSnapshots(), manager.secrets);
   if (tools.some((definition) => definition.name === ARTIFACTS_READ_TOOL.name)) {
     throw new Error(`Conventional tool name collision: ${ARTIFACTS_READ_TOOL.name}`);
@@ -206,168 +209,169 @@ export function createConventionalMcpServer(
       instructions: buildConventionalInstructions(manager, tools.length),
     },
   );
-  const session = startSession(manager.recorder, {
-    toolMode: "conventional",
-    ...(options.processStartEventId === undefined
-      ? {}
-      : { processStartEventId: options.processStartEventId }),
-  });
+  const session = observeSession(
+    server,
+    manager.recorder,
+    "conventional",
+    options.processStartEventId,
+  );
   const resourceSession = createResourceSession(manager);
   attachResourceLifecycle(server, resourceSession);
   installResourceHandlers(server, resourceSession, session, manager.secretRefs);
-  const outputResourcesEnabled = options.outputResources !== false;
 
   server.setRequestHandler("tools/list", async () => ({
     tools: publishedTools,
   }));
 
-  server.setRequestHandler("tools/call", async (request, ctx) => {
-    const name = request.params.name;
-    if (name === "instances") {
-      const call = beginCall(session, "instances");
-      const structured = { instances: manager.getStatuses() };
-      const text = JSON.stringify(structured);
-      recordTextOutput(call, text, false);
-      finishCall(call, "success", false);
-      return {
-        content: [{ type: "text", text }],
-        structuredContent: structured,
-      };
-    }
-
-    if (name === ARTIFACTS_READ_TOOL.name) {
-      const call = beginCall(session, ARTIFACTS_READ_TOOL.name);
-      let resolvedInstance: string;
-      let args: ParsedArtifactsReadArguments;
-      try {
-        args = parseArtifactsReadArguments(request.params.arguments);
-        resolvedInstance = manager.resolveInstanceName(args.instance);
-      } catch (error) {
-        return failCall(
-          call,
-          ctx.mcpReq.signal.aborted ? "cancelled" : "failure",
-          buildToolErrorResult(undefined, error, manager.secrets),
-        );
-      }
-      try {
-        const chunk = await limiter.run(ctx.mcpReq.signal, async () =>
-          resourceSession.read(
-            resolvedInstance,
-            args.uri,
-            args.offset,
-            args.length,
-            ctx.mcpReq.signal,
-            (fact) => recordResource(call.scope, fact),
-          ),
-        );
-        assertSafeChunkData(chunk, manager.secretRefs);
-        const payload = {
-          ok: true,
-          uri: chunk.uri,
-          kind: chunk.kind,
-          mimeType: chunk.mimeType,
-          encoding: chunk.encoding,
-          data: chunk.data,
-          offset: chunk.offset,
-          nextOffset: chunk.nextOffset,
-          total: chunk.total,
-          eof: chunk.eof,
-        };
-        const text = JSON.stringify(payload);
+  server.setRequestHandler("tools/call", async (request, ctx) =>
+    calls.run(async () => {
+      const name = request.params.name;
+      if (name === "instances") {
+        const call = beginCall(session, "instances");
+        const structured = { instances: manager.getStatuses() };
+        const text = JSON.stringify(structured);
         recordTextOutput(call, text, false);
         finishCall(call, "success", false);
         return {
           content: [{ type: "text", text }],
-          structuredContent: payload,
-        };
-      } catch (error) {
-        const info = describeResourceError(error);
-        const payload = { ok: false, error: info };
-        const text = JSON.stringify(payload);
-        recordTextOutput(call, text, false);
-        finishCall(
-          call,
-          info.code === "aborted" || ctx.mcpReq.signal.aborted ? "cancelled" : "failure",
-          true,
-        );
-        return {
-          isError: true,
-          content: [{ type: "text", text }],
-          structuredContent: payload,
+          structuredContent: structured,
         };
       }
-    }
 
-    const definition = toolDefinitions.get(name);
-    if (definition === undefined) {
-      const call = beginCall(session, name);
-      return failCall(
-        call,
-        "failure",
-        buildToolErrorResult(undefined, `Unknown tool "${name}"`, manager.secrets),
-      );
-    }
+      if (name === ARTIFACTS_READ_TOOL.name) {
+        const call = beginCall(session, ARTIFACTS_READ_TOOL.name);
+        let resolvedInstance: string;
+        let args: ParsedArtifactsReadArguments;
+        try {
+          args = parseArtifactsReadArguments(request.params.arguments);
+          resolvedInstance = manager.resolveInstanceName(args.instance);
+        } catch (error) {
+          return failCall(
+            call,
+            ctx.mcpReq.signal.aborted ? "cancelled" : "failure",
+            buildToolErrorResult(undefined, error, manager.secrets),
+          );
+        }
+        try {
+          const chunk = await limiter.run(ctx.mcpReq.signal, async () =>
+            resourceSession.read(
+              resolvedInstance,
+              args.uri,
+              args.offset,
+              args.length,
+              ctx.mcpReq.signal,
+              (fact) => recordResource(call.scope, fact),
+            ),
+          );
+          assertSafeChunkData(chunk, manager.secretRefs);
+          const payload = {
+            ok: true,
+            uri: chunk.uri,
+            kind: chunk.kind,
+            mimeType: chunk.mimeType,
+            encoding: chunk.encoding,
+            data: chunk.data,
+            offset: chunk.offset,
+            nextOffset: chunk.nextOffset,
+            total: chunk.total,
+            eof: chunk.eof,
+          };
+          const text = JSON.stringify(payload);
+          recordTextOutput(call, text, false);
+          finishCall(call, "success", false);
+          return {
+            content: [{ type: "text", text }],
+            structuredContent: payload,
+          };
+        } catch (error) {
+          const info = describeResourceError(error);
+          const payload = { ok: false, error: info };
+          const text = JSON.stringify(payload);
+          recordTextOutput(call, text, false);
+          finishCall(
+            call,
+            info.code === "aborted" || ctx.mcpReq.signal.aborted ? "cancelled" : "failure",
+            true,
+          );
+          return {
+            isError: true,
+            content: [{ type: "text", text }],
+            structuredContent: payload,
+          };
+        }
+      }
 
-    const call = beginCall(session, name);
-    let resolvedInstance: string | undefined;
-    try {
-      const args = parseToolArguments(request.params.arguments);
-      resolvedInstance = manager.resolveInstanceName(args.instance);
-      const result = await limiter.run(ctx.mcpReq.signal, () =>
-        manager.executeOperation(
-          resolvedInstance,
-          definition.operationKey,
-          {
-            ...(args.path === undefined ? {} : { path: args.path }),
-            ...(args.query === undefined ? {} : { query: args.query }),
-            ...(args.headers === undefined ? {} : { headers: args.headers }),
-            bodyProvided: args.bodyProvided,
-            ...(args.bodyProvided ? { body: args.body } : {}),
-          },
-          ctx.mcpReq.signal,
-          undefined,
-          call.scope,
-        ),
-      );
-      const formatted = formatAndTruncateOutput({
-        instance: resolvedInstance,
-        mode: "tool",
-        ok: true,
-        value: result.data,
-        logs: [],
-        requestCount: 1,
-        httpAttempts: result.httpAttempts,
-        ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
-        secrets: manager.secrets,
-        ...(outputResourcesEnabled
-          ? {
-              resources: {
-                session: resourceSession,
-                instance: resolvedInstance,
-                signal: ctx.mcpReq.signal,
-                observe: (fact: Parameters<typeof recordResource>[1]) =>
-                  recordResource(call.scope, fact),
-              },
-            }
-          : {}),
-      });
-      recordTextOutput(call, formatted.text, formatted.structuredContent["truncated"] === true);
-      finishCall(call, "success", false);
-      return {
-        content: [
-          { type: "text", text: formatted.text },
-          ...resourceLinkBlocks(server, formatted.structuredContent),
-        ],
-        structuredContent: formatted.structuredContent,
-      };
-    } catch (error) {
-      return failCall(
-        call,
-        ctx.mcpReq.signal.aborted ? "cancelled" : "failure",
-        buildToolErrorResult(resolvedInstance, error, manager.secrets),
-      );
-    }
-  });
+      const definition = toolDefinitions.get(name);
+      if (definition === undefined) {
+        const call = beginCall(session, "unknown");
+        return failCall(
+          call,
+          "failure",
+          buildToolErrorResult(undefined, `Unknown tool "${name}"`, manager.secrets),
+        );
+      }
+
+      const call = beginCall(session, definition.name);
+      let resolvedInstance: string | undefined;
+      try {
+        const args = parseToolArguments(request.params.arguments);
+        resolvedInstance = manager.resolveInstanceName(args.instance);
+        const result = await limiter.run(ctx.mcpReq.signal, () =>
+          manager.executeOperation(
+            resolvedInstance,
+            definition.operationKey,
+            {
+              ...(args.path === undefined ? {} : { path: args.path }),
+              ...(args.query === undefined ? {} : { query: args.query }),
+              ...(args.headers === undefined ? {} : { headers: args.headers }),
+              bodyProvided: args.bodyProvided,
+              ...(args.bodyProvided ? { body: args.body } : {}),
+            },
+            ctx.mcpReq.signal,
+            undefined,
+            call.scope,
+          ),
+        );
+        const formatted = formatAndTruncateOutput({
+          instance: resolvedInstance,
+          mode: "tool",
+          ok: true,
+          value: result.data,
+          logs: [],
+          requestCount: 1,
+          httpAttempts: result.httpAttempts,
+          ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
+          secrets: manager.secrets,
+          ...(options.outputResources === false
+            ? {}
+            : {
+                resources: {
+                  session: resourceSession,
+                  instance: resolvedInstance,
+                  signal: ctx.mcpReq.signal,
+                  observe: (fact: Parameters<typeof recordResource>[1]) =>
+                    recordResource(call.scope, fact),
+                },
+              }),
+        });
+        recordTextOutput(call, formatted.text, formatted.structuredContent["truncated"] === true);
+        finishCall(call, "success", false);
+        return {
+          content: [
+            { type: "text", text: formatted.text },
+            ...resourceLinkBlocks(server, formatted.structuredContent),
+          ],
+          structuredContent: formatted.structuredContent,
+        };
+      } catch (error) {
+        return failCall(
+          call,
+          ctx.mcpReq.signal.aborted ? "cancelled" : "failure",
+          buildToolErrorResult(resolvedInstance, error, manager.secrets),
+        );
+      }
+    }),
+  );
 
   return server;
 }
@@ -385,7 +389,7 @@ function buildConventionalInstructions(manager: InstanceManager, toolCount: numb
     "Availability notes only consider instances whose OpenAPI documents loaded successfully; use instances to inspect failed or pending instances.",
     "Shared schemas are discovery aids. The selected instance validates the final request, so instance-specific schema differences can produce correctable validation errors.",
     "Large permitted results can include a host-generated resources table. Read it with artifacts_read({ instance?, uri, offset?, length? }); each response is one independently decodable Base64 chunk and reads never repeat the API request.",
-    "Successful calls return the upstream body as value. Empty arrays/null are success; truncated:true means local output was cut. Errors include source/stage/dispatch/outcome/retry. requestCount counts host calls; httpAttempts counts HTTP attempts. Do not replay a write when outcome is unknown.",
+    "Successful operations return the upstream body as value. Empty arrays/null are success; truncated:true means local output was cut. Errors include source/stage/dispatch/outcome/retry. requestCount counts API operations; httpAttempts counts HTTP attempts. Resource reads count toward neither. Do not replay a write when outcome is unknown.",
     "Readonly instances allow only audited non-mutating operations. Unknown, denied, and unauthorized operations are not exposed.",
   ].join("\n");
 }
@@ -417,6 +421,15 @@ function toMcpTool(definition: ConventionalToolDefinition): Tool {
   return result.value;
 }
 
+function checkArgumentSize(raw: object): void {
+  const bytes = Buffer.byteLength(JSON.stringify(raw), "utf8");
+  if (bytes > MAX_TOOL_ARGUMENT_BYTES) {
+    throw new Error(
+      `Tool arguments are ${bytes} bytes; maximum is ${MAX_TOOL_ARGUMENT_BYTES} bytes`,
+    );
+  }
+}
+
 function parseToolArguments(raw: unknown): ParsedToolArguments {
   if (raw === undefined) {
     return { bodyProvided: false };
@@ -424,13 +437,7 @@ function parseToolArguments(raw: unknown): ParsedToolArguments {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new Error("Tool arguments must be an object");
   }
-  const bytes = Buffer.byteLength(JSON.stringify(raw), "utf8");
-  if (bytes > MAX_TOOL_ARGUMENT_BYTES) {
-    throw new Error(
-      `Tool arguments are ${bytes} bytes; maximum is ${MAX_TOOL_ARGUMENT_BYTES} bytes`,
-    );
-  }
-
+  checkArgumentSize(raw);
   const args = raw as Record<string, unknown>;
   const allowed = new Set(["instance", "path", "query", "headers", "body", "truncate"]);
   for (const key of Object.keys(args)) {
@@ -474,6 +481,7 @@ function parseArtifactsReadArguments(raw: unknown): ParsedArtifactsReadArguments
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw invalidArtifactsReadArgument("artifacts_read arguments must be an object");
   }
+  checkArgumentSize(raw);
   const args = raw as Record<string, unknown>;
   const allowed = new Set(["instance", "uri", "offset", "length"]);
   for (const key of Object.keys(args)) {

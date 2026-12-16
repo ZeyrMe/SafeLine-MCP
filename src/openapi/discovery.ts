@@ -26,6 +26,7 @@ export async function discoverSwaggerDocument(
   try {
     return await fetchValidatedDocument(client, DEFAULT_SWAGGER_DOCUMENT_PATH, signal);
   } catch (error) {
+    signal?.throwIfAborted();
     // The canonical document is optional; continue with Swagger UI discovery.
     canonicalError = error;
   }
@@ -43,6 +44,7 @@ export async function discoverSwaggerDocument(
     try {
       return await fetchValidatedDocument(client, candidate, signal);
     } catch {
+      signal?.throwIfAborted();
       // Non-spec url: candidates (HTML pages, wrong documents) are skipped.
     }
   }
@@ -60,6 +62,7 @@ export async function discoverSwaggerDocument(
       try {
         return await fetchValidatedDocument(client, candidate, signal);
       } catch {
+        signal?.throwIfAborted();
         // Try the next candidate before falling back further.
       }
     }
@@ -79,6 +82,7 @@ async function fetchFallbackDocument(
     try {
       return await fetchValidatedDocument(client, path, signal);
     } catch {
+      signal?.throwIfAborted();
       // Continue to the next safe same-origin fallback.
     }
   }
@@ -221,13 +225,16 @@ async function fetchTextIfOk(
   path: string,
   signal: AbortSignal | undefined,
 ): Promise<string | null> {
+  signal?.throwIfAborted();
   try {
     const response = await client.fetchText(path, signal);
+    signal?.throwIfAborted();
     if (response.status < 200 || response.status >= 300) {
       return null;
     }
     return response.text;
   } catch {
+    signal?.throwIfAborted();
     return null;
   }
 }
@@ -237,7 +244,9 @@ async function fetchValidatedDocument(
   path: string,
   signal: AbortSignal | undefined,
 ): Promise<DiscoveredSwaggerDocument> {
+  signal?.throwIfAborted();
   const response = await client.fetchText(path, signal);
+  signal?.throwIfAborted();
   if (response.status < 200 || response.status >= 300) {
     throw new Error(`Failed to fetch Swagger document from ${path} (HTTP ${response.status})`);
   }

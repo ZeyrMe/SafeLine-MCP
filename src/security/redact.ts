@@ -63,9 +63,10 @@ export function redactSecretsInValue(
   value: unknown,
   secrets: readonly string[],
   transformText?: (text: string) => string,
+  options: { readonly schemaMetadata?: boolean } = {},
 ): unknown {
   const refs = toSecretRefs(secrets);
-  if (refs.length === 0 && transformText === undefined) {
+  if (refs.length === 0 && transformText === undefined && options.schemaMetadata !== true) {
     return value;
   }
   return redactValue(value, "business", {
@@ -74,6 +75,7 @@ export function redactSecretsInValue(
       maxTextChars: Math.max(DEFAULT_REDACTION_BUDGET.maxTextChars, BUSINESS_TEXT_BUDGET_CHARS),
     },
     ...(transformText === undefined ? {} : { transformText }),
+    ...options,
   });
 }
 

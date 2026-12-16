@@ -525,7 +525,7 @@ describe("parseCliArgs local diagnostics options", () => {
         expect(parseCliArgs(args, ENV).log).toEqual({
           mode,
           level,
-          ...(mode === "file" ? { directory: "/tmp/safeline-mcp-test-logs" } : {}),
+          ...(mode === "file" ? { directory: path.resolve("/tmp/safeline-mcp-test-logs") } : {}),
         });
       }
     }
@@ -546,7 +546,7 @@ describe("parseCliArgs local diagnostics options", () => {
     ).toEqual({
       mode: "file",
       level: "warn",
-      directory: "/tmp/x",
+      directory: path.resolve("/tmp/x"),
     });
   });
 

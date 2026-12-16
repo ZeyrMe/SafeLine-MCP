@@ -5,13 +5,15 @@ import type {
   ResourceObserver,
   ResourceReference,
 } from "../resources/contracts.js";
-import { detectResourceString, isDataUrl, isResourceStringCandidate } from "../resources/detect.js";
+import { detectResourceString, estimateResourceDecodeBytes } from "../resources/detect.js";
 import type { ResourceSession, ResourceTransaction } from "../resources/store.js";
 import {
+  childValueStructure,
+  createTextRedactor,
   isSensitiveFieldName,
   REDACTED_MARKER,
-  redactTextDetailed,
   type SecretRef,
+  type ValueStructure,
 } from "../security/redaction-policy.js";
 import type { TruncationCut, TruncationInfo } from "../types/contracts.js";
 import type { ExecutionSummary, ExecutionTermination } from "./runtime.js";
@@ -52,7 +54,7 @@ type OutputNormalizationLoss =
   | "media-budget"
   | "snapshot-unavailable";
 
-type OutputRecovery = "complete" | "available" | "partial" | "unavailable";
+type OutputRecovery = "complete" | "partial" | "unavailable";
 
 function toSecretRefs(secrets: readonly string[] | undefined): readonly SecretRef[] {
   if (secrets === undefined) return [];
@@ -87,6 +89,7 @@ export interface FormatAndTruncateOutputInput {
   readonly resources?: {
     readonly session: ResourceSession;
     readonly instance: string;
+    readonly allowOffload?: boolean;
     readonly signal?: AbortSignal;
     readonly observe?: ResourceObserver;
   };
@@ -96,6 +99,7 @@ export interface FormattedOutput {
   readonly isError: boolean;
   readonly text: string;
   readonly structuredContent: Record<string, unknown>;
+  readonly termination?: Pick<ExecutionTermination, "kind" | "source" | "stage">;
 }
 
 interface Size {
@@ -124,6 +128,8 @@ type SizeNode = Size &
 interface NormalizationState {
   nodes: number;
   hasLargeString: boolean;
+  readonly secretRefs: readonly SecretRef[];
+  readonly redact: ReturnType<typeof createTextRedactor>;
   readonly losses: Set<OutputNormalizationLoss>;
 }
 
@@ -137,17 +143,28 @@ interface CutCollector {
 }
 
 export function formatAndTruncateOutput(input: FormatAndTruncateOutputInput): FormattedOutput {
-  const logs = prepareLogs(input.logs, input.secrets);
+  const result = formatEnvelope(input);
+  if (input.termination === undefined) return result;
+  const { kind, source, stage } = input.termination;
+  return { ...result, termination: { kind, source, stage } };
+}
+
+function formatEnvelope(input: FormatAndTruncateOutputInput): FormattedOutput {
+  const secretRefs = toSecretRefs(input.secrets);
+  const redact = createTextRedactor("business", {
+    secrets: secretRefs,
+    budget: { maxTextChars: OUTPUT_TEXT_BUDGET_CHARS },
+  });
+  const logs = prepareLogs(input.logs, redact);
   const envelope: Record<string, unknown> = {
     instance: input.instance,
     mode: input.mode,
     ok: input.ok,
   };
-  if (input.value !== undefined) envelope["value"] = input.value;
   if (input.error !== undefined) {
     envelope["error"] = {
       kind: input.error.kind,
-      message: clipString(redactText(input.error.message, input.secrets), MAX_ERROR_CHARS),
+      message: clipString(redact(input.error.message).text.toWellFormed(), MAX_ERROR_CHARS),
       ...(input.error.detail === undefined ? {} : { detail: input.error.detail }),
     };
   }
@@ -157,10 +174,23 @@ export function formatAndTruncateOutput(input: FormatAndTruncateOutputInput): Fo
   if (input.termination !== undefined) envelope["termination"] = input.termination;
   envelope["logs"] = logs.entries;
   if (logs.truncated) envelope["logsTruncated"] = true;
+  if (input.value !== undefined) envelope["value"] = input.value;
 
   // Normalize exactly once. All later allocations share immutable, already-sized subtrees.
-  const state: NormalizationState = { nodes: 0, hasLargeString: false, losses: new Set() };
-  const root = normalize(envelope, new WeakSet(), 0, input.secrets, state);
+  const state: NormalizationState = {
+    nodes: 0,
+    hasLargeString: false,
+    secretRefs,
+    redact,
+    losses: new Set(),
+  };
+  const root = normalize(
+    envelope,
+    new WeakSet(),
+    0,
+    state,
+    input.mode === "search" ? "metadata" : "value",
+  );
   if (root?.kind !== "object") throw new Error("Output envelope must be an object");
   const maxChars = input.truncate === false ? HARD_OUTPUT_MAX_CHARS : DEFAULT_OUTPUT_MAX_CHARS;
   const maxBytes = input.truncate === false ? HARD_OUTPUT_MAX_BYTES : DEFAULT_OUTPUT_MAX_BYTES;
@@ -191,14 +221,14 @@ export function formatAndTruncateOutput(input: FormatAndTruncateOutputInput): Fo
 
 function prepareLogs(
   logs: readonly string[],
-  secrets: readonly string[] | undefined,
+  redact: NormalizationState["redact"],
 ): { entries: string[]; truncated: boolean } {
   const entries: string[] = [];
   let remaining = MAX_LOG_CHARS;
   let truncated = logs.length > MAX_LOG_ENTRIES;
   for (const raw of logs) {
     if (entries.length >= MAX_LOG_ENTRIES) break;
-    const redacted = redactText(raw, secrets).toWellFormed();
+    const redacted = redact(raw).text.toWellFormed();
     if (remaining <= 0) {
       truncated = true;
       break;
@@ -220,19 +250,12 @@ function clipString(value: string, limit: number): string {
   return `${value.slice(0, end)}…`;
 }
 
-function redactText(text: string, secrets: readonly string[] | undefined): string {
-  return redactTextDetailed(text, "business", {
-    secrets: toSecretRefs(secrets),
-    budget: { maxTextChars: OUTPUT_TEXT_BUDGET_CHARS },
-  }).text.toWellFormed();
-}
-
 function normalize(
   raw: unknown,
   ancestors: WeakSet<object>,
   depth: number,
-  secrets: readonly string[] | undefined,
   state: NormalizationState,
+  structure: ValueStructure,
 ): SizeNode | undefined {
   const value = raw;
   if (state.nodes >= MAX_NORMALIZE_NODES) {
@@ -241,7 +264,7 @@ function normalize(
   }
   state.nodes += 1;
   if (typeof value === "string") {
-    const safe = safeString(value, secrets, state);
+    const safe = safeString(value, state);
     if (safe.length >= RESOURCE_SCAN_STRING_CHARS) state.hasLargeString = true;
     return stringNode(safe);
   }
@@ -296,7 +319,7 @@ function normalize(
           break;
         }
         const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
-        const child = normalizeDescriptor(descriptor, ancestors, depth, secrets, state);
+        const child = normalizeDescriptor(descriptor, ancestors, depth, state, structure);
         if (child === undefined) {
           state.nodes += 1;
           state.losses.add("unsupported");
@@ -316,15 +339,21 @@ function normalize(
           break;
         }
         if (!Object.hasOwn(value, rawKey)) continue;
-        const safeKey = safeString(rawKey, secrets, state);
+        const safeKey = safeString(rawKey, state);
         let child: SizeNode | undefined;
-        if (isSensitiveFieldName(rawKey)) {
+        if (isSensitiveFieldName(rawKey, structure)) {
           state.nodes += 1;
           child = stringNode(REDACTED_MARKER);
         } else {
           const descriptor = Object.getOwnPropertyDescriptor(value, rawKey);
           if (descriptor === undefined || !descriptor.enumerable) continue;
-          child = normalizeDescriptor(descriptor, ancestors, depth, secrets, state);
+          child = normalizeDescriptor(
+            descriptor,
+            ancestors,
+            depth,
+            state,
+            childValueStructure(structure, rawKey),
+          );
         }
         if (child === undefined) {
           state.losses.add("unsupported");
@@ -361,8 +390,8 @@ function normalizeDescriptor(
   descriptor: PropertyDescriptor | undefined,
   ancestors: WeakSet<object>,
   depth: number,
-  secrets: readonly string[] | undefined,
   state: NormalizationState,
+  structure: ValueStructure,
 ): SizeNode | undefined {
   if (descriptor === undefined) return undefined;
   if (!("value" in descriptor)) {
@@ -370,7 +399,7 @@ function normalizeDescriptor(
     state.losses.add("accessor");
     return stringNode(REDACTED_MARKER);
   }
-  return normalize(descriptor.value, ancestors, depth + 1, secrets, state);
+  return normalize(descriptor.value, ancestors, depth + 1, state, structure);
 }
 
 function scalarNull(): SizeNode {
@@ -385,15 +414,8 @@ function atomStringNode(value: string): SizeNode {
   return { kind: "string", value, atom: true, ...stringSize(value) };
 }
 
-function safeString(
-  value: string,
-  secrets: readonly string[] | undefined,
-  state: NormalizationState,
-): string {
-  const redacted = redactTextDetailed(value, "business", {
-    secrets: toSecretRefs(secrets),
-    budget: { maxTextChars: OUTPUT_TEXT_BUDGET_CHARS },
-  });
+function safeString(value: string, state: NormalizationState): string {
+  const redacted = state.redact(value);
   if (redacted.truncated) state.losses.add("redaction-budget");
   const wellFormed = redacted.text.toWellFormed();
   if (wellFormed !== redacted.text) state.losses.add("unsupported");
@@ -845,17 +867,6 @@ interface ResourcePlan {
   readonly candidates: ResourceCandidate[];
 }
 
-function estimatedDecodedBytes(text: string): number {
-  if (isDataUrl(text)) {
-    const comma = text.indexOf(",");
-    if (comma < 0) return 0;
-    const header = text.slice(5, comma).toLowerCase();
-    const payload = text.length - comma - 1;
-    return header.split(";").includes("base64") ? Math.ceil((payload * 3) / 4) : payload;
-  }
-  return Math.ceil((text.length * 3) / 4);
-}
-
 function recordOmittedResource(
   plan: ResourcePlan,
   losses: Set<OutputNormalizationLoss>,
@@ -876,31 +887,31 @@ function collectResourcePlan(
   let detected = 0;
   let scannedBytes = 0;
   let offloadBytes = 0;
+  const chargeScan = (bytes: number): boolean => {
+    if (bytes > MAX_RESOURCE_DECODED_BYTES - scannedBytes) return false;
+    scannedBytes += bytes;
+    return true;
+  };
 
   const visit = (node: SizeNode, path: string): void => {
     if (node.kind === "string") {
-      if (Buffer.byteLength(node.value, "utf8") < MIN_RESOURCE_CANDIDATE_BYTES) return;
-      const estimate = estimatedDecodedBytes(node.value);
+      const estimate = estimateResourceDecodeBytes(node.value);
+      if (estimate === undefined) return;
       const canDetect =
         detected < MAX_DETECTED_CANDIDATES &&
         plan.candidates.length < MAX_RESOURCE_REFS &&
         offloadBytes < MAX_RESOURCE_DECODED_BYTES &&
-        scannedBytes + estimate <= MAX_RESOURCE_DECODED_BYTES;
+        chargeScan(estimate);
       if (!canDetect) {
-        if (isResourceStringCandidate(node.value)) {
-          recordOmittedResource(plan, losses, path, "media_budget");
-        }
+        recordOmittedResource(plan, losses, path, "media_budget");
         return;
       }
       detected += 1;
-      scannedBytes += estimate;
       let decision: ResourceDetection;
       try {
-        decision = detectResourceString(node.value, secrets);
+        decision = detectResourceString(node.value, secrets, chargeScan);
       } catch {
-        if (isResourceStringCandidate(node.value)) {
-          recordOmittedResource(plan, losses, path, "media_budget");
-        }
+        recordOmittedResource(plan, losses, path, "media_budget");
         return;
       }
       if (decision.decision === "keep") return;
@@ -1016,6 +1027,11 @@ function makeSnapshotCandidate(
   // already passed the shared policy. Serialize that exact safe representation.
   // A second redaction traversal would both duplicate work and drop JSON keys.
   const safe = value.value;
+  const byteLength = typeof safe === "string" ? Buffer.byteLength(safe, "utf8") : value.bytes;
+  if (byteLength > MAX_SNAPSHOT_BYTES) {
+    losses.add("snapshot-unavailable");
+    return undefined;
+  }
   let kind: "text" | "json";
   let mimeType: string;
   let serialized: string;
@@ -1035,12 +1051,7 @@ function makeSnapshotCandidate(
   } else {
     return undefined;
   }
-  const bytes = Buffer.from(serialized, "utf8");
-  if (bytes.byteLength > MAX_SNAPSHOT_BYTES) {
-    losses.add("snapshot-unavailable");
-    return undefined;
-  }
-  return { path: "/value", kind, mimeType, bytes };
+  return { path: "/value", kind, mimeType, bytes: Buffer.from(serialized, "utf8") };
 }
 
 function resourcesMetadataSize(refs: readonly ResourceReference[], recovery: OutputRecovery): Size {
@@ -1245,13 +1256,16 @@ function validateFinalOutput(result: FormattedOutput, maxChars: number, maxBytes
   JSON.parse(result.text);
 }
 
-function minimalFormatted(input: FormatAndTruncateOutputInput, hadValue: boolean): FormattedOutput {
+function minimalFormatted(
+  input: FormatAndTruncateOutputInput,
+  root: SizeNode & { kind: "object" },
+): FormattedOutput {
   const content: Record<string, unknown> = {
-    instance: input.instance,
+    instance: root.value["instance"],
     mode: input.mode,
     ok: input.ok,
   };
-  if (hadValue) content["value"] = RESOURCE_OMITTED;
+  if (Object.hasOwn(root.value, "value")) content["value"] = RESOURCE_OMITTED;
   content["truncated"] = true;
   content["recovery"] = "unavailable";
   content["normalizationLoss"] = ["media-omitted"];
@@ -1266,9 +1280,9 @@ function renderOmissionFallback(
   maxChars: number,
   maxBytes: number,
 ): FormattedOutput {
-  losses.add("media-omitted");
+  losses.add(plan.decisions.size > 0 ? "media-omitted" : "snapshot-unavailable");
   const valueEntry = root.entries.find((entry) => entry.key === "value");
-  if (valueEntry !== undefined) {
+  if (valueEntry !== undefined && plan.decisions.size > 0) {
     const rewritten = rewriteResourceValue(
       valueEntry.node,
       "/value",
@@ -1278,15 +1292,13 @@ function renderOmissionFallback(
     );
     root = replaceRootValue(root, rewritten);
   }
-  const attempted = plan.decisions.size > 0 || losses.size > 0;
-  const recovery = attempted ? "unavailable" : undefined;
   return renderFormatted(
     root,
     maxChars,
     maxBytes,
     losses,
-    recovery === undefined ? {} : { recovery },
-    losses.size > 0,
+    { recovery: "unavailable" },
+    true,
     input.ok,
   );
 }
@@ -1301,7 +1313,7 @@ function formatWithResources(
 ): FormattedOutput {
   const losses = state.losses;
   const hadValue = root.entries.some((entry) => entry.key === "value");
-  let plan: ResourcePlan = { decisions: new Map(), candidates: [] };
+  let plan: ResourcePlan | undefined;
   let transaction: ResourceTransaction | undefined;
   let committed = false;
 
@@ -1313,8 +1325,13 @@ function formatWithResources(
       !state.hasLargeString ||
       valueEntry.node.bytes < MIN_RESOURCE_CANDIDATE_BYTES
         ? { decisions: new Map(), candidates: [] }
-        : collectResourcePlan(valueEntry.node, toSecretRefs(input.secrets), losses);
+        : collectResourcePlan(valueEntry.node, state.secretRefs, losses);
     const mediaAttempted = plan.decisions.size > 0;
+    if (resources.allowOffload === false) {
+      return mediaAttempted
+        ? renderOmissionFallback(input, root, plan, losses, maxChars, maxBytes)
+        : renderFormatted(root, maxChars, maxBytes, losses, {}, losses.size > 0, input.ok);
+    }
     const likelyTruncated = !fits(root, maxChars, maxBytes);
     const snapshotCandidate =
       !mediaAttempted && valueEntry !== undefined && likelyTruncated
@@ -1515,12 +1532,12 @@ function formatWithResources(
     transaction = undefined;
     return finalizeContent(content, input.ok);
   } catch (error) {
-    rollbackSafely(transaction);
     if (isAbortError(error) || resources.signal?.aborted === true) throw abortError();
+    if (plan === undefined) return minimalFormatted(input, root);
     try {
       return renderOmissionFallback(input, root, plan, losses, maxChars, maxBytes);
     } catch {
-      return minimalFormatted(input, hadValue);
+      return minimalFormatted(input, root);
     }
   } finally {
     if (!committed) rollbackSafely(transaction);

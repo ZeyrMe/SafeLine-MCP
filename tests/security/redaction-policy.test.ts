@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  createTextRedactor,
   DEFAULT_REDACTION_BUDGET,
   REDACTED_MARKER,
   REDACTION_TRUNCATION_MARKER,
@@ -34,6 +35,24 @@ function fullPercent(value: string, uppercase: boolean): string {
 }
 
 describe("known secrets", () => {
+  it("prepares variants per output while keeping text budgets independent", () => {
+    const canary = "local-example+42";
+    const report = { truncated: false };
+    const redact = createTextRedactor("business", {
+      secrets: [secret(canary)],
+      budget: { maxTextChars: 64 },
+      report,
+    });
+    expect(redact("x".repeat(65))).toEqual({ text: REDACTION_TRUNCATION_MARKER, truncated: true });
+    expect(redact(Buffer.from(canary).toString("base64"))).toEqual({
+      text: REDACTED_MARKER,
+      truncated: false,
+    });
+    expect(redact("next field")).toEqual({ text: "next field", truncated: false });
+    expect(report.truncated).toBe(true);
+    expect(createTextRedactor("business")(canary).text).toBe(canary);
+  });
+
   it("replaces exact values anywhere, including URL userinfo and query values", () => {
     const value = "sk-synthetic-alpha-7f3c9d";
     const ref = secret(value);
@@ -389,6 +408,17 @@ describe("structured values", () => {
     expect(redactValue(undefined, "business")).toBeUndefined();
   });
 
+  it("retains many colliding redacted keys with unique suffixes", () => {
+    const value = Object.fromEntries(
+      Array.from({ length: 1_000 }, (_value, index) => [`token=value-${index}`, index]),
+    );
+    const result = redactValue(value, "business") as Record<string, unknown>;
+    expect(Object.keys(result)).toHaveLength(1_000);
+    expect(result["token=[REDACTED]"]).toBe(0);
+    expect(result["token=[REDACTED]#1000"]).toBe(999);
+    expect(Object.values(result)).toEqual(Object.values(value));
+  });
+
   it("returns the fixed marker when transformText throws", () => {
     const result = redactValue({ text: "value" }, "business", {
       transformText: () => {
@@ -441,6 +471,36 @@ describe("structured values", () => {
     expect(JSON.stringify(result)).toContain(REDACTION_TRUNCATION_MARKER);
     expect(JSON.stringify(result)).not.toContain("ghijkl");
     expect(report.truncated).toBe(true);
+  });
+
+  it("stops all sibling traversal after exhausting the shared node budget", () => {
+    const visited: string[] = [];
+    const wide = Object.fromEntries(
+      Array.from({ length: 5_000 }, (_value, index) => [`field${index}`, "safe"]),
+    );
+    const result = redactValueDetailed({ nested: wide, tail: "unvisited" }, "business", {
+      budget: { maxNodes: 10 },
+      transformText: (text) => {
+        visited.push(text);
+        return text;
+      },
+    });
+    const output = result.value as { nested: Record<string, unknown>; tail?: unknown };
+    expect(result.truncated).toBe(true);
+    expect(Object.keys(output.nested)).toHaveLength(9);
+    expect(output.nested["field8"]).toBe(REDACTION_TRUNCATION_MARKER);
+    expect(output).not.toHaveProperty("tail");
+    expect(visited).toHaveLength(8);
+  });
+
+  it("stops array siblings after a nested text budget failure", () => {
+    const result = redactValueDetailed([{ text: "too long" }, { text: "raw tail" }], "business", {
+      budget: { maxTextChars: 4 },
+    });
+    expect(result).toEqual({
+      value: [{ text: REDACTION_TRUNCATION_MARKER }],
+      truncated: true,
+    });
   });
 
   it("ignores non-enumerable properties and empty sensitive field names", () => {

@@ -243,6 +243,23 @@ function errorMessage(result: unknown): string {
 }
 
 describe("conventional MCP server", () => {
+  it("enforces the tool argument byte limit before reading a resource", async () => {
+    const ctx = await connectConventional([makeInstance()]);
+    try {
+      const result = await ctx.client.callTool({
+        name: "artifacts_read",
+        arguments: {
+          uri: `safeline-resource://${"0".repeat(48)}`,
+          offset: "0".repeat(4 * 1024 * 1024),
+        },
+      });
+      expect(result.isError).toBe(true);
+      expect(errorMessage(result)).toContain("maximum is 4194304 bytes");
+    } finally {
+      await ctx.cleanup();
+    }
+  });
+
   it("publishes and invokes path placeholders omitted from Swagger parameter declarations", async () => {
     const ctx = await connectConventional([makeInstance()], {
       fetchText: async (_config, path) => ({
