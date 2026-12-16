@@ -1,3 +1,4 @@
+import { CodemodeSandbox, loadQuickJSWasm } from "@earendil-works/pi-codemode";
 import { describe, expect, it, vi } from "vitest";
 import type { FormattedOutput } from "../../src/codemode/output.js";
 import { DEFAULT_OUTPUT_MAX_CHARS } from "../../src/codemode/output.js";
@@ -10,6 +11,7 @@ import {
   WorkerPool,
 } from "../../src/codemode/sandbox.js";
 import { localExecutionError } from "../../src/execution/results.js";
+import { ResourceStore } from "../../src/resources/store.js";
 import type {
   ApiCatalog,
   ApiOperation,
@@ -91,6 +93,28 @@ async function waitForActiveCount(
 }
 
 describe("search sandbox", () => {
+  it("preserves credential-named schema definitions but redacts annotation values", async () => {
+    const operation = schemaDocument.operations[0];
+    if (operation === undefined) throw new Error("Missing operation fixture");
+    const properties = { password: { type: "string" }, token: false, cookie: true };
+    const result = await runSearchSandbox({
+      instanceName: "prod",
+      operation: () => ({
+        ...operation,
+        responseSchema: {
+          properties,
+          examples: [{ properties: { token: "annotation-canary" } }],
+        },
+      }),
+      code: 'return (await safeline.operation("GET", "/api/status")).responseSchema;',
+    });
+    expect(result.isError).toBe(false);
+    expect(contentOf(result)["value"]).toEqual({
+      properties,
+      examples: [{ properties: { token: "[REDACTED]" } }],
+    });
+  });
+
   it("exposes catalog, operation, and schema globals without request access", async () => {
     const result = await runSearchSandbox({
       instanceName: schemaDocument.instance,
@@ -156,6 +180,66 @@ describe("search sandbox", () => {
 });
 
 describe("execute sandbox", () => {
+  it("preserves host facts when the guest result exhausts the node budget", async () => {
+    const result = await runExecuteSandbox({
+      instanceName: "prod",
+      code: `
+        await safeline.request({ method: "GET", path: "/api/status" });
+        console.log("complete");
+        return Array(100000).fill(0);
+      `,
+      executeRequest: async () => ({ data: null, httpAttempts: 1 }),
+    });
+    expect(contentOf(result)).toMatchObject({
+      ok: true,
+      requestCount: 1,
+      httpAttempts: 1,
+      executionSummary: { requested: 1, succeeded: 1 },
+      logs: ["complete"],
+      truncated: true,
+      normalizationLoss: ["node-budget"],
+    });
+  });
+
+  it("checks media after failed and successful reads without republishing chunks", async () => {
+    const store = new ResourceStore();
+    try {
+      const resources = { instance: "prod", session: store.createSession(() => true) };
+      const transaction = resources.session.reserve("prod", [
+        { path: "/value", kind: "text", mimeType: "text/plain", bytes: Buffer.from("stored") },
+      ]);
+      const uri = transaction.references[0]?.uri;
+      if (uri === undefined) throw new Error("Missing resource fixture");
+      transaction.commit([uri]);
+      const run = (read: string) =>
+        runExecuteSandbox({
+          instanceName: "prod",
+          resourceRead: resources,
+          outputResources: resources,
+          code: `
+            ${read}
+            const response = await safeline.request({ method: "GET", path: "/api/status" });
+            return response.data;
+          `,
+          executeRequest: async () => ({ data: `data:application/zip;base64,${"A".repeat(3000)}` }),
+        });
+      const failed = await run("try { await artifact.read({}); } catch {}");
+      expect(contentOf(failed)).toMatchObject({
+        ok: true,
+        value: "[Resource omitted]",
+        recovery: "unavailable",
+        requestCount: 1,
+      });
+      const success = await run(`await artifact.read({ uri: ${JSON.stringify(uri)} });`);
+      expect(errorKind(success)).toBe("resource_read_output_limit");
+      expect(contentOf(success)["requestCount"]).toBe(1);
+      expect(success.text).not.toContain("data:application/zip");
+      expect(store.stats().entries).toBe(1);
+    } finally {
+      store.close();
+    }
+  });
+
   it("supports sequential and concurrent requests", async () => {
     const seenPaths: string[] = [];
     const executeRequest = async (request: unknown) => {
@@ -905,16 +989,108 @@ describe("worker pool", () => {
     expect(pool.activeCount).toBe(1);
   });
 
-  it("allows aborting an active reservation while it runs", async () => {
+  it("rejects a late worker launch after its slot has been reassigned", async () => {
+    const pool = new WorkerPool(1);
+    const first = await pool.reserve();
+    const queued = pool.reserve();
+    first.release();
+    const next = await queued;
+
+    expect(first.claimed).toBe(false);
+    expect(() => first.claim()).toThrow(/reservation/i);
+    expect(first.workerAcquired).toBe(false);
+    first.release();
+    expect(pool.activeCount).toBe(1);
+    const onExit = next.claim();
+    expect(next.workerAcquired).toBe(true);
+    onExit();
+    expect(pool.activeCount).toBe(0);
+  });
+
+  it("does not start a cancelled worker when WASM loads after the next worker starts", async () => {
+    const pool = new WorkerPool(1);
+    const controller = new AbortController();
+    const first = await pool.reserve({ signal: controller.signal });
+    const wasm = await loadQuickJSWasm();
+    const delayedWasm = Promise.withResolvers<typeof wasm>();
+    const lateAttempt = Promise.withResolvers<void>();
+    const firstStarted = vi.fn();
+    const firstSandbox = new CodemodeSandbox({
+      wasm: delayedWasm.promise,
+      acquireWorker: () => {
+        lateAttempt.resolve();
+        return first.claim();
+      },
+      onWorkerStarted: firstStarted,
+    });
+    const cancelled = firstSandbox.execute("return 1;", { signal: controller.signal });
+    const queued = pool.reserve();
+    controller.abort();
+    await expect(cancelled).resolves.toMatchObject({ ok: false, error: { kind: "aborted" } });
+    await firstSandbox.close();
+    first.release();
+
+    const next = await queued;
+    const finishNext = Promise.withResolvers<number>();
+    const nextExit = Promise.withResolvers<void>();
+    const nextSandbox = new CodemodeSandbox({
+      wasm,
+      acquireWorker: () => next.claim(),
+      onWorkerStarted: (exited) => {
+        nextExit.resolve(exited);
+        delayedWasm.resolve(wasm);
+      },
+      globals: [{ name: "finish", execute: () => finishNext.promise }],
+    });
+    const running = nextSandbox.execute("return await finish();");
+    try {
+      await lateAttempt.promise;
+      expect(firstStarted).not.toHaveBeenCalled();
+      expect(first.workerAcquired).toBe(false);
+      expect(next.workerAcquired).toBe(true);
+      expect(next.claimed).toBe(true);
+      expect(pool.activeCount).toBe(1);
+      finishNext.resolve(2);
+      await expect(running).resolves.toMatchObject({ ok: true, value: 2 });
+      await nextExit.promise;
+      expect(pool.activeCount).toBe(0);
+    } finally {
+      await nextSandbox.close();
+    }
+  });
+
+  it("rejects a worker launch cancelled before the host releases the slot", async () => {
     const pool = new WorkerPool(1);
     const controller = new AbortController();
     const active = await pool.reserve({ signal: controller.signal });
     expect(active.claimed).toBe(true);
     controller.abort();
+    expect(() => active.claim()).toThrow(/aborted/i);
+    expect(active.workerAcquired).toBe(false);
     active.release();
     active.release();
     expect(pool.activeCount).toBe(0);
     expect(pool.queuedCount).toBe(0);
+  });
+
+  it("keeps a claimed slot until worker exit even after cancellation", async () => {
+    const pool = new WorkerPool(1);
+    const controller = new AbortController();
+    const active = await pool.reserve({ signal: controller.signal });
+    const onExit = active.claim();
+    expect(() => active.claim()).toThrow(/reservation/i);
+    const queued = pool.reserve();
+    controller.abort();
+    expect(pool.activeCount).toBe(1);
+    expect(pool.queuedCount).toBe(1);
+
+    onExit();
+    const next = await queued;
+    onExit();
+    active.release();
+    expect(pool.activeCount).toBe(1);
+    next.release();
+    expect(pool.activeCount).toBe(0);
   });
 
   it("releases a transferred slot exactly once", async () => {
@@ -959,6 +1135,11 @@ describe("worker pool", () => {
       signal: preAborted.signal,
     });
     expect(abortedRes.isError).toBe(true);
+    expect(abortedRes.termination).toEqual({
+      kind: "aborted",
+      source: "cancellation",
+      stage: "request",
+    });
     expect(pool.activeCount).toBe(0);
 
     const recovery = await runSearchSandbox({
@@ -984,6 +1165,29 @@ describe("worker pool", () => {
 });
 
 describe("sandbox isolation", () => {
+  it.each([
+    ["search", "catalog"],
+    ["execute", "request"],
+  ])("allows local tools and console bindings in %s", async (mode, member) => {
+    const options = {
+      instanceName: "prod",
+      code: `
+        const tools = Object.keys(safeline);
+        const console = globalThis.console;
+        console.log("guest");
+        return tools;
+      `,
+    };
+    const result =
+      mode === "search"
+        ? await runSearchSandbox(options)
+        : await runExecuteSandbox({ ...options, executeRequest: async () => ({ data: null }) });
+
+    expect(result.isError).toBe(false);
+    expect(contentOf(result)["value"]).toContain(member);
+    expect(contentOf(result)["logs"]).toEqual(["guest"]);
+  });
+
   it("hides Node and web globals", async () => {
     const probes = await runSearchSandbox({
       instanceName: "prod",
@@ -1028,6 +1232,11 @@ describe("sandbox isolation", () => {
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(result.isError).toBe(true);
     expect(errorKind(result)).toBe("timeout");
+    expect(result.termination).toEqual({
+      kind: "timeout",
+      source: "sandbox",
+      stage: "script",
+    });
   });
 
   it("fails allocations beyond the memory limit", async () => {

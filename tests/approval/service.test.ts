@@ -447,6 +447,22 @@ describe("ApprovalService strict decisions", () => {
     expect(cancelChannel.aborts).toHaveLength(1);
   });
 
+  it("refuses a pending acceptance after a parallel approval on the same call declines", async () => {
+    const channel = new TestChannel();
+    const deferred = channel.defer();
+    channel.handler = () =>
+      channel.requests.length === 1 ? { action: "decline" } : deferred.promise;
+    const service = new ApprovalService("required");
+    const first = service.authorize(makeInput({ channel }));
+    const second = service.authorize(makeInput({ channel }));
+    const decline = await captureError(first);
+    expectKind(decline, "approval_declined");
+    expect(channel.requests).toHaveLength(2);
+    deferred.resolve({ action: "accept", content: { confirm: true } });
+    expect(await captureError(second)).toBe(decline);
+    expect(channel.aborts).toHaveLength(1);
+  });
+
   it("does not execute getters in approval responses", async () => {
     const channel = new TestChannel();
     let reads = 0;
@@ -493,6 +509,19 @@ describe("ApprovalService strict decisions", () => {
     const error = await captureError(new ApprovalService("auto").authorize(makeInput({ channel })));
     expectKind(error, "approval_invalid_response");
     expect(traps).toBe(0);
+  });
+
+  it("rejects revoked response content and releases pending capacity", async () => {
+    const channel = new TestChannel();
+    const { proxy, revoke } = Proxy.revocable({ confirm: true }, {});
+    revoke();
+    channel.handler = () => ({ action: "accept", content: proxy });
+    const service = new ApprovalService("required", { maxPending: 1 });
+    const error = await captureError(service.authorize(makeInput({ channel })));
+    expectKind(error, "approval_invalid_response");
+    expect(channel.failure).toBe(error);
+    const fresh = new TestChannel({ callId: "call-2" });
+    expect(await service.authorize(makeInput({ channel: fresh }))).toBeDefined();
   });
 
   it("preserves a fixed adapter rejection kind without fallback", async () => {
@@ -900,6 +929,18 @@ describe("ApprovalService limits and lifecycle", () => {
       service.authorize(makeInput({ channel, requested: false })),
     );
     expect(poisoned).toBe(error);
+  });
+
+  it("does not request a form when cancelled before the request microtask", async () => {
+    const channel = new TestChannel();
+    const controller = new AbortController();
+    const service = new ApprovalService("required");
+    const pending = service.authorize(makeInput({ channel, signal: controller.signal }));
+    controller.abort();
+    const error = await captureError(pending);
+    expectKind(error, "approval_cancelled");
+    expect(channel.requests).toHaveLength(0);
+    expect(channel.failure).toBe(error);
   });
 
   it("cancels on external abort and poisons the logical call", async () => {

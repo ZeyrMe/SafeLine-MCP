@@ -16,21 +16,21 @@ import {
   isApiExecutionError,
   localExecutionError,
 } from "../execution/results.js";
-import type {
-  ApiCatalog,
-  ApiCatalogFilter,
-  ApiOperation,
-  SanitizedSchemaDocument,
-} from "../types/contracts.js";
 import type { ResourceChunk, ResourceObserver } from "../resources/contracts.js";
 import type { ResourceSession } from "../resources/store.js";
-import { type FormattedOutput, formatAndTruncateOutput } from "./output.js";
 import {
   type RedactionBudget,
   redactTextDetailed,
   redactValue,
   type SecretRef,
 } from "../security/redaction-policy.js";
+import type {
+  ApiCatalog,
+  ApiCatalogFilter,
+  ApiOperation,
+  SanitizedSchemaDocument,
+} from "../types/contracts.js";
+import { type FormattedOutput, formatAndTruncateOutput } from "./output.js";
 import {
   EXECUTION_TIMEOUT_MS,
   ExecutionRuntime,
@@ -166,12 +166,13 @@ export class WorkerReservation {
 
   /** Claims the slot for the sandbox creating its worker, returning the release callback. */
   public claim(): () => void {
-    this.#workerAcquired = true;
-    if (this.#settled) {
-      return this.release.bind(this);
+    if (this.#released || !this.#claimed || this.#workerAcquired) {
+      throw new Error("Worker reservation is unavailable");
     }
-    this.#claimed = true;
-    this.#clearQueueState();
+    if (this.#signal?.aborted === true) {
+      throw new Error("Worker reservation aborted before launch");
+    }
+    this.#workerAcquired = true;
     return this.release.bind(this);
   }
 
@@ -188,6 +189,7 @@ export class WorkerReservation {
     }
     this.#pool = undefined;
     pool.releaseOne(this);
+    this.#claimed = false;
   }
 
   #clearQueueState(): void {
@@ -265,7 +267,7 @@ export class WorkerPool {
       return Promise.reject(new Error("Worker reservation aborted before queueing"));
     }
     if (this.#active < this.#maxWorkers) {
-      return Promise.resolve(this.#reserveImmediate());
+      return Promise.resolve(this.#reserveImmediate(signal));
     }
     if (this.#queue.length >= this.#maxQueueLength) {
       return Promise.reject(
@@ -345,9 +347,9 @@ export class WorkerPool {
     return this.#waitTimeoutMs;
   }
 
-  #reserveImmediate(): WorkerReservation {
+  #reserveImmediate(signal: AbortSignal | undefined): WorkerReservation {
     this.#active += 1;
-    return new WorkerReservation(this, undefined, undefined, undefined, undefined, true, true);
+    return new WorkerReservation(this, undefined, undefined, undefined, signal, true, true);
   }
 
   releaseOne(reservation: WorkerReservation): void {
@@ -455,13 +457,30 @@ export async function runSearchSandbox(options: RunSearchSandboxOptions): Promis
       ),
     );
     executionController.abort();
+    const termination = resultTermination(result);
     return formatResult("search", options.instanceName, result, {
+      ...(termination === undefined ? {} : { termination }),
       ...(options.truncate === undefined ? {} : { truncate: options.truncate }),
       ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
     });
   } catch (error) {
     executionController.abort();
-    return formatUnexpectedError("search", options.instanceName, error, options);
+    return formatUnexpectedError(
+      "search",
+      options.instanceName,
+      error,
+      options,
+      options.signal?.aborted
+        ? {
+            termination: {
+              kind: "aborted",
+              source: "cancellation",
+              stage: "request",
+              message: "Search cancelled",
+            },
+          }
+        : undefined,
+    );
   } finally {
     executionController.abort();
     if (sandbox !== undefined) {
@@ -483,7 +502,7 @@ export async function runExecuteSandbox(
   const maxConcurrency = options.maxConcurrency ?? MAX_EXECUTE_CONCURRENCY;
   const maxCumulativeBytes = options.maxCumulativeBytes ?? MAX_CUMULATIVE_RESPONSE_BYTES;
   let httpAttempts = 0;
-  let artifactReadInvoked = false;
+  let artifactReadSucceeded = false;
   const executionController = new AbortController();
 
   let reservation: WorkerReservation | undefined;
@@ -526,7 +545,7 @@ export async function runExecuteSandbox(
     ];
     if (options.resourceRead !== undefined) {
       const artifactRead = createArtifactReadGlobal(options.resourceRead, runtime, () => {
-        artifactReadInvoked = true;
+        artifactReadSucceeded = true;
       });
       globals.push({
         name: ARTIFACT_READ_GLOBAL_NAME,
@@ -547,10 +566,7 @@ export async function runExecuteSandbox(
     // A script that used artifact.read is recovering already-retained bytes.
     // Never snapshot that projection: a second resource would recurse and a
     // truncated chunk array would expose inconsistent payload/cursor pairs.
-    const outputResources =
-      options.outputResources !== undefined && !artifactReadInvoked
-        ? options.outputResources
-        : undefined;
+    const outputResources = artifactReadSucceeded ? options.resourceRead : options.outputResources;
     return formatResult("execute", options.instanceName, result, {
       ...options.approvalNotices?.(),
       requestCount: summary.requested,
@@ -560,7 +576,7 @@ export async function runExecuteSandbox(
       ...(options.truncate === undefined ? {} : { truncate: options.truncate }),
       ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
       ...(outputResources === undefined ? {} : { resources: outputResources }),
-      readOccurred: artifactReadInvoked,
+      readOccurred: artifactReadSucceeded,
     });
   } catch (error) {
     termination ??= runtime.termination;
@@ -824,7 +840,7 @@ function resourceReadExecutionError(error: unknown): Error {
 function createArtifactReadGlobal(
   options: ResourceReadOptions,
   runtime: ExecutionRuntime,
-  onInvoke: () => void,
+  onRead: () => void,
 ): CodemodeTool {
   return {
     name: ARTIFACT_READ_GLOBAL_NAME,
@@ -832,7 +848,6 @@ function createArtifactReadGlobal(
       "Read one bounded chunk of an output resource retained by the host. Each Base64 chunk decodes independently; offsets count stored bytes, not Base64 characters.",
     signature: ARTIFACT_READ_SIGNATURE,
     execute: async (args, context) => {
-      onInvoke();
       if (!isRecordArgument(args) || typeof args["uri"] !== "string") {
         throw localExecutionError(
           "invalid_resource_range",
@@ -866,6 +881,7 @@ function createArtifactReadGlobal(
       // Resource bytes consume the same per-execution response budget as API
       // bytes, but never the request count or HTTP-attempt count.
       runtime.chargeResponse(Buffer.byteLength(JSON.stringify(chunk), "utf8"));
+      onRead();
       return chunk;
     },
   };
@@ -1249,7 +1265,9 @@ function formatResult(
     ...(result.ok && result.value !== undefined ? { value: result.value } : {}),
     logs: collectLogs(result.output),
     ...(result.ok ? {} : { error: scriptErrorPayload(result) }),
-    ...(extras.resources === undefined ? {} : { resources: extras.resources }),
+    ...(extras.resources === undefined
+      ? {}
+      : { resources: { ...extras.resources, allowOffload: !extras.readOccurred } }),
   };
   const formatted = formatAndTruncateOutput(input);
   if (
@@ -1264,7 +1282,7 @@ function formatResult(
       error: {
         kind: "resource_read_output_limit",
         message:
-          "Resource read output exceeded the final response limit; return a smaller projection",
+          "Resource read output cannot be returned intact; return a smaller projection without media",
       },
     });
   }
@@ -1281,9 +1299,9 @@ function formatUnexpectedError(
     readonly approvalNotices?: () => ApprovalNotices;
   },
   counts?: {
-    readonly requestCount: number;
-    readonly httpAttempts: number;
-    readonly executionSummary: ExecutionSummary;
+    readonly requestCount?: number;
+    readonly httpAttempts?: number;
+    readonly executionSummary?: ExecutionSummary;
     readonly termination?: ExecutionTermination;
     readonly failure?: ApiExecutionFailure;
   },

@@ -1,5 +1,5 @@
 import { deflateSync } from "node:zlib";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ResourceDetection } from "../src/resources/contracts.js";
 import { detectResourceString } from "../src/resources/detect.js";
 import type { SecretRef } from "../src/security/redaction-policy.js";
@@ -257,6 +257,70 @@ describe("detectResourceString — text resources", () => {
     expect(textOf(csvResult.bytes)).toBe(csv);
   });
 
+  it("preserves the original UTF-8 spelling of unchanged JSON", () => {
+    const json = ` {\n  "data": "${LONG_TEXT},\\u002c中文", "values": [1.00, 1e+3, 9007199254740993]\n}\n`;
+    const result = offloaded(detectResourceString(textDataUrl("application/json", json, true), []));
+    expect(textOf(result.bytes)).toBe(json);
+  });
+
+  it("ignores escaped quotes and delimiters inside strings at the JSON depth limit", () => {
+    const value = JSON.stringify('\\",[{'.repeat(1_000));
+    const json = `${"[ ".repeat(64)}${value}${" ]".repeat(64)}`;
+    const result = offloaded(detectResourceString(textDataUrl("application/json", json, true), []));
+    expect(textOf(result.bytes)).toBe(json);
+  });
+
+  it.each([false, true])("redacts decoded JSON by field and value (base64=%s)", (encoded) => {
+    const escaped = `\\u${SECRET.charCodeAt(0).toString(16).padStart(4, "0")}${SECRET.slice(1)}`;
+    const json = `{"data":"${LONG_TEXT}","items":[{"jwt":{"inner":"private"},"to\\u006ben":42,"password":true}],"note":"${escaped}"}`;
+    const result = offloaded(
+      detectResourceString(textDataUrl("application/json", json, encoded), SECRETS),
+    );
+    expect(result.mimeType).toBe("application/json");
+    expect(JSON.parse(textOf(result.bytes))).toEqual({
+      data: LONG_TEXT,
+      items: [{ jwt: "[REDACTED]", token: "[REDACTED]", password: "[REDACTED]" }],
+      note: "[REDACTED]",
+    });
+  });
+
+  it("does not restore shadowed JSON fields when preserving formatting", () => {
+    const json = `{"data":{"jwt":"private"},"data":"${LONG_TEXT}"}`;
+    const result = offloaded(detectResourceString(textDataUrl("application/json", json, true), []));
+    expect(textOf(result.bytes)).not.toContain("private");
+    expect(JSON.parse(textOf(result.bytes))).toEqual({ data: LONG_TEXT });
+  });
+
+  it("omits JSON when a whole-text secret match would break a numeric literal", () => {
+    const json = JSON.stringify({ data: LONG_TEXT, id: 12345678 });
+    const result = detectResourceString(textDataUrl("application/json", json, true), [
+      { id: "numeric", value: "12345678" },
+    ]);
+    expect(omitted(result)).toBe("unsafe_media");
+  });
+
+  it("omits malformed JSON", () => {
+    const invalid = `{"data":"${LONG_TEXT}"`;
+    expect(omitted(detectResourceString(textDataUrl("application/json", invalid, true), []))).toBe(
+      "invalid_media",
+    );
+  });
+
+  it.each([
+    ["excessive depth", `${"[".repeat(65)}"${LONG_TEXT}"${"]".repeat(65)}`],
+    ["excessive width", `[${"0,".repeat(49_999)}0]`],
+    ["too many nested nodes", `[${'{"id":0},'.repeat(24_999)}{"id":0}]`],
+  ])("rejects JSON with %s before parsing", (_reason, json) => {
+    const parse = vi.spyOn(JSON, "parse").mockReturnValue(null);
+    try {
+      const result = detectResourceString(textDataUrl("application/json", json, true), []);
+      expect(parse.mock.calls.length).toBe(0);
+      expect(omitted(result)).toBe("media_budget");
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
   it("stores sanitized UTF-8 when #9 redacts the complete decoded text", () => {
     const text = `${"A".repeat(9)}${SECRET}${"B".repeat(3_000)}`;
     const result = offloaded(detectResourceString(textDataUrl("text/plain", text, true), SECRETS));
@@ -411,6 +475,23 @@ describe("detectResourceString — strict PNG resources", () => {
     const small = buildPng({ width: 4, height: 4 });
     expect(base64(small).length).toBeLessThan(2_048);
     expect(detectResourceString(base64(small), [])).toEqual({ decision: "keep" });
+  });
+
+  it("charges the full scanlines once per inflate across both PNG encodings", () => {
+    const png = base64(buildPng({ width: 32, height: 48, channels: 3, idatChunks: 3 }));
+    const charge = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    expect(offloaded(detectResourceString(png, [], charge)).kind).toBe("binary");
+    expect(omitted(detectResourceString(`data:image/png;base64,${png}`, [], charge))).toBe(
+      "media_budget",
+    );
+    const inflatedBytes = (32 * 3 + 1) * 48;
+    expect(charge.mock.calls).toEqual([[inflatedBytes], [inflatedBytes]]);
+  });
+
+  it("rejects a denied inflate before decoding the stream, even if it is invalid", () => {
+    const png = base64(buildPng({ idatSuffix: Buffer.from("invalid") }));
+    expect(omitted(detectResourceString(png, [], () => false))).toBe("media_budget");
+    expect(omitted(detectResourceString(png, [], () => true))).toBe("invalid_media");
   });
 
   it("accepts data URLs, Sub/Up/Average/Paeth filters, and split IDAT chunks", () => {

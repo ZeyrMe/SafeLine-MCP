@@ -13,8 +13,9 @@ import {
 } from "@modelcontextprotocol/server";
 import { describe, expect, it } from "vitest";
 import type { ApprovalChannel, ApprovalForm } from "../../src/approval/contracts.js";
-import { ApprovalConnection, type ApprovalWork } from "../../src/server/approval.js";
 import { isApiExecutionError, localExecutionError } from "../../src/execution/results.js";
+import { ApprovalConnection, type ApprovalWork } from "../../src/server/approval.js";
+import { ToolCallTracker } from "../../src/server/tool-call-tracker.js";
 
 const FORM: ApprovalForm = {
   mode: "form",
@@ -377,8 +378,13 @@ describe("ApprovalConnection legacy direct adapter", () => {
       await waitFor(() => pair.counts.abandon === 1, "abandon after active cancel");
       expect(pair.counts.deliver).toBe(0);
       expect(pair.channels[0]?.failure?.detail.kind).toBe("approval_cancelled");
-      expect(pair.channels[0]?.failure?.detail.source).toBe("local");
-      expect(pair.channels[0]?.failure?.detail.stage).toBe("authorization");
+      expect(pair.channels[0]?.failure?.detail).toMatchObject({
+        source: "cancellation",
+        stage: "request",
+        dispatch: "unknown",
+        outcome: "unknown",
+        retry: { replay: "unknown" },
+      });
     } finally {
       await pair.close();
     }
@@ -668,6 +674,102 @@ function createDirect(options: { readonly testLogicalTimeoutMs?: number } = {}):
 }
 
 describe("ApprovalConnection modern requestState lifecycle", () => {
+  it("never starts a cancelled call or accepts a cancelled continuation", async () => {
+    const direct = createDirect();
+    try {
+      const signal = AbortSignal.abort();
+      await expect(direct.run(directContext({ signal }))).rejects.toMatchObject({
+        detail: { kind: "approval_cancelled", dispatch: "not-dispatched" },
+      });
+      expect(direct.counts.start).toBe(0);
+      const round = requireRound(await direct.run(directContext()));
+      const answer = { state: round.requestState, responses: { [round.approvalId]: ACCEPT } };
+      await expect(direct.run(directContext({ ...answer, signal }))).rejects.toMatchObject({
+        detail: { kind: "approval_cancelled" },
+      });
+      await expect(direct.run(directContext(answer))).rejects.toThrow(/Invalid or expired/);
+      await waitFor(() => direct.counts.abandon === 1, "cancelled continuation");
+      expect(direct.counts).toEqual({ start: 1, deliver: 0, abandon: 1, effect: 0 });
+    } finally {
+      direct.close();
+    }
+  });
+
+  it("drains held work on connection close before finishing process shutdown", async () => {
+    const callTracker = new ToolCallTracker();
+    const connection = new ApprovalConnection({ callTracker });
+    const cleanup = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const identity = { name: "execute", arguments: {} };
+    const first = await connection.run(
+      directServer(),
+      directContext(),
+      identity,
+      async (channel, signal) => {
+        await channel.request("first", FORM, signal).catch(() => undefined);
+        await cleanup.promise;
+        return {
+          result: failure("closed"),
+          deliver: () => events.push("deliver"),
+          abandon: () => events.push("abandon"),
+        };
+      },
+    );
+    requireRound(first);
+    connection.close();
+    const closing = callTracker.close().then(() => events.push("process.end"));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    cleanup.resolve();
+    await closing;
+    expect(events).toEqual(["abandon", "process.end"]);
+  });
+
+  it("keeps the original summary and never recommends replay after an approved write times out", async () => {
+    const connection = new ApprovalConnection({ testLogicalTimeoutMs: 100 });
+    const identity = { name: "execute", arguments: {} };
+    const events: string[] = [];
+    const run = (context: ServerContext) =>
+      connection.run(directServer(), context, identity, async (channel, signal) => {
+        await channel.request("first", FORM, signal);
+        events.push("POST");
+        await new Promise<void>((resolve) =>
+          signal.addEventListener("abort", () => resolve(), { once: true }),
+        );
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        const detail = isApiExecutionError(signal.reason) ? signal.reason.detail : undefined;
+        return {
+          result: { ...failure("expired"), structuredContent: { httpAttempts: 1, detail } },
+          deliver: () => events.push("deliver"),
+          abandon: () => events.push("abandon"),
+        };
+      });
+    try {
+      const round = requireRound(await run(directContext()));
+      const final = await run(
+        directContext({
+          state: round.requestState,
+          responses: { [round.approvalId]: ACCEPT },
+        }),
+      );
+      expect(final).toMatchObject({
+        isError: true,
+        structuredContent: {
+          httpAttempts: 1,
+          detail: {
+            kind: "timeout",
+            stage: "request",
+            dispatch: "unknown",
+            outcome: "unknown",
+            retry: { replay: "unknown" },
+          },
+        },
+      });
+      expect(events).toEqual(["POST", "deliver"]);
+    } finally {
+      connection.close();
+    }
+  });
+
   it("resumes one held job and delivers only its final result", async () => {
     const direct = createDirect();
     try {

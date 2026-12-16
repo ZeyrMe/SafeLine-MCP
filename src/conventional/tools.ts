@@ -120,7 +120,7 @@ function redactToolMetadata(
   secrets: readonly string[],
 ): ConventionalToolDefinition {
   const redact = (value: unknown): unknown =>
-    redactSecretsInValue(value, secrets, redactPublicationText);
+    redactSecretsInValue(value, secrets, redactPublicationText, { schemaMetadata: true });
   const properties = Object.fromEntries(
     Object.entries(tool.inputSchema.properties).map(([key, value]) => {
       if (key === "body") {

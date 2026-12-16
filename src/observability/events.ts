@@ -369,16 +369,18 @@ const isProtocolRevision: FieldValidator = (value) =>
   isBoundedPattern(value, PROTOCOL_REVISION_PATTERN);
 const isBoolean: FieldValidator = (value) => typeof value === "boolean";
 
-function isTool(value: unknown): value is string {
+export function isTool(value: unknown): value is string {
   if (typeof value !== "string" || value.length > 120) return false;
   if (
     value === "instances" ||
     value === "search" ||
     value === "execute" ||
+    value === "unknown" ||
     value === "artifacts_read" ||
     value === "resources_read"
-  )
+  ) {
     return true;
+  }
   return CONVENTIONAL_TOOL_PATTERN.test(value);
 }
 

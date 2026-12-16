@@ -10,6 +10,14 @@ export const EVIDENCE_ROOT = tmpdir();
 export const SYNTHETIC_TOKEN_ENV = "SAFELINE_TOKEN";
 
 const ALLOWED_ENV_KEYS = ["HOME", "PATH", SYNTHETIC_TOKEN_ENV, "TMPDIR"] as const;
+const WINDOWS_SYSTEM_ENV_KEY = "SystemRoot";
+const WINDOWS_PLATFORM_ENV_KEYS = [
+  "WINDIR",
+  "SYSTEMDRIVE",
+  "USERDOMAIN",
+  "USERNAME",
+  "LOGONSERVER",
+] as const;
 const FORBIDDEN_ENV_KEYS = [
   "ALL_PROXY",
   "HTTP_PROXY",
@@ -217,12 +225,25 @@ export async function createIsolatedChildEnv(label: string): Promise<IsolatedChi
   const tmpDir = path.join(homeDir, "tmp");
   await mkdir(tmpDir, { recursive: true });
   const token = `raw-stdio-synthetic-${randomUUID()}`;
+  const windowsEnv: Record<string, string> = {};
+  if (process.platform === "win32") {
+    for (const key of [WINDOWS_SYSTEM_ENV_KEY, ...WINDOWS_PLATFORM_ENV_KEYS]) {
+      const value = process.env[key];
+      if (value !== undefined) windowsEnv[key] = value;
+    }
+    const homeRoot = path.parse(homeDir).root;
+    windowsEnv["HOMEDRIVE"] = homeRoot.slice(0, 2);
+    windowsEnv["HOMEPATH"] = homeDir.slice(2);
+    windowsEnv["TEMP"] = tmpDir;
+    windowsEnv["TMP"] = tmpDir;
+  }
   const env: Record<string, string> = {
     HOME: homeDir,
     PATH: path.dirname(process.execPath),
     [SYNTHETIC_TOKEN_ENV]: token,
     TMPDIR: tmpDir,
     ...(process.platform === "win32" ? { USERPROFILE: homeDir } : {}),
+    ...windowsEnv,
   };
   assertIsolatedEnv(env);
   return {
@@ -239,7 +260,17 @@ export async function createIsolatedChildEnv(label: string): Promise<IsolatedChi
 export function assertIsolatedEnv(env: Readonly<Record<string, string>>): void {
   const keys = Object.keys(env).sort();
   const expected: string[] = [...ALLOWED_ENV_KEYS];
-  if (process.platform === "win32") expected.push("USERPROFILE");
+  if (process.platform === "win32") {
+    expected.push(
+      "USERPROFILE",
+      "HOMEDRIVE",
+      "HOMEPATH",
+      "TEMP",
+      "TMP",
+      WINDOWS_SYSTEM_ENV_KEY,
+      ...WINDOWS_PLATFORM_ENV_KEYS,
+    );
+  }
   expected.sort();
   if (keys.join("\u0000") !== expected.join("\u0000")) {
     throw new Error(

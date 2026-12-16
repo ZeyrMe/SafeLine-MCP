@@ -22,7 +22,7 @@ SDK 客户端，并不代表所有助手应用均已实测。OpenTelemetry 保�
 
 ## 为什么采用 Code Mode？
 
-如果把雷池白名单中的 `162` 个接口逐一注册为 MCP 工具，仅 `tools/list` 元数据就会膨胀到 **`54,320` 字节（约 `13,580` tokens）**，且像 `GET /api/open/site` 这样的接口会返回约 `130 KB+` 的应用图标 Base64 数据。SafeLine MCP 将 `tools/list` 压缩到 **`3,668` 字节（约 `917` tokens，上下文开销降低 93.25%）**，并让模型在无网络、无状态切换的 QuickJS WASM Worker 中完成过滤与字段裁剪后再返回精简结果。
+无论有多少授权操作，Code Mode 的 `tools/list` 都只有三个工具。建议先用 API 自带的过滤条件，再在无状态的 QuickJS WASM Worker 中选择字段或汇总数据。如果之后还需要完整结果，两种工具模式都可把大值保留为[会话资源](#有界输出资源)。在[本地基准](docs/testing-and-performance.md#output-resource-verification)中，内嵌 PNG 改为引用后，预览从 23,998 字节、4 个站点变为 3,998 字节、全部 18 个站点。这节省了模型上下文，不会减少上游流量。
 
 ```text
 MCP 客户端（STDIO JSON-RPC）
@@ -216,15 +216,15 @@ return {
 
 ## 工具一览
 
-| 工具        | 入参                             | 说明                                                                                                                                                |
-| ----------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `instances` | _(无)_                           | 返回 `[{ name, status, permission, docsStatus, availableOperations, error? }]`，绝不泄露 Token 或内网拓扑。                                         |
-| `search`    | `{ instance?, code, truncate? }` | 在无网络 QuickJS WASM 中执行异步 JS，通过 `safeline.catalog()`、`safeline.operation()` 与 `safeline.schema()` 发现接口并按需阅读权限可见的 Schema。 |
-| `execute`   | `{ instance?, code, truncate? }` | 在 QuickJS WASM 中通过 `await safeline.request({ method, path, query?, body?, headers? })` 发起经白名单与 `Ajv2020` 校验的 API 调用。               |
+| 工具        | 入参                             | 说明                                                                                                                                                    |
+| ----------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `instances` | _(无)_                           | 返回 `[{ name, status, permission, docsStatus, availableOperations, error? }]`，绝不泄露 Token 或内网拓扑。                                             |
+| `search`    | `{ instance?, code, truncate? }` | 在无网络 QuickJS WASM 中执行异步 JS，通过 `safeline.catalog()`、`safeline.operation()` 与 `safeline.schema()` 发现接口并按需阅读权限可见的 Schema。     |
+| `execute`   | `{ instance?, code, truncate? }` | 在 QuickJS WASM 中通过 `await safeline.request({ method, path, query?, body?, headers?, requestApproval? })` 发起经白名单与 `Ajv2020` 校验的 API 调用。 |
 
 在 `execute` 中，`await runtime.sleep(ms)` 提供可取消的宿主等待，用于有界间隔采样；`await runtime.budget()` 返回只读快照，包含剩余执行时间、API 请求数、响应字节、等待额度、请求槽位与宿主调用额度。等待仅接受整数 `0`–`30000` ms，每次执行最多 `100` 次，累计等待预算 `15000` ms。原有 `50` 次 API 请求、`60s` 超时及 `16 MiB` 累计响应限制不变。最多四个请求占用 HTTP 槽位，额外准入请求进入单次执行内的有界 FIFO 队列。宿主调用总计最多 `256` 次、同时挂起最多 `64` 个。不提供 Node 定时器、后台任务、跨调用调度、自动限流等待或写入重放。
 
-传统工具模式下不存在 `search` 与 `execute`，而是保留 `instances`，并为所有实例“已成功发现且已授权”操作的并集各注册一个工具。调用参数为 `{ instance?, path?, query?, headers?, body?, truncate? }`，其中 `path`、`query`、`headers` 是以声明参数名为键的对象。
+传统工具模式保留 `instances`，不提供 `search` 与 `execute`，改为提供 `artifacts_read`，并为所有实例已成功发现且已授权的操作去重后各注册一个工具。操作参数为 `{ instance?, path?, query?, headers?, body?, truncate?, requestApproval? }`，其中 `path`、`query`、`headers` 是以声明参数名为键的对象。
 
 ---
 
@@ -252,8 +252,8 @@ npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443 --codemode=false
 ### 请求与结果语义
 
 - Code Mode 的 `safeline.request()` 成功时仍返回 `{ data: <上游正文> }`；传统工具仍以 `value` 保存上游正文。空数组、`null`、零、`false`、`201`、`204` 与 `206` 都保持成功结果，不推测为业务失败。
-- `requestCount` 是 Code Mode 脚本对宿主请求 API 的调用次数（传统模式每次工具调用为 1）；`httpAttempts` 才是 transport 实际观察到的 HTTP 尝试次数。本地校验或权限拒绝不产生 dispatch，也不发出 HTTP 请求。自动重试仅保留原有只读 GET 传输策略，失败不会更换实例或提升权限。
-- 错误包含有界的 `source`、`stage`、`dispatch`（`not-dispatched`、`dispatched`、`unknown`）、`outcome` 和 `retry` 事实，以及实际观察到的 HTTP 状态和选定上游诊断。`outcome: "unknown"` 不代表写入失败或已回滚；`retry.replay: "unsafe"` 表示不得盲目重放。重试建议本身不会执行请求。
+- `requestCount` 是 Code Mode 脚本对宿主请求 API 的调用次数（传统模式每次 API 操作为 1）；`httpAttempts` 是传输层实际观察到的 HTTP 尝试次数。读取资源不增加这两项计数。本地校验或权限拒绝不产生 dispatch，也不发出 HTTP 请求。自动重试仅保留原有只读 GET 传输策略，失败不会更换实例或提升权限。
+- 错误包含有界的 `source`、`stage`、`dispatch`（`not-dispatched`、`dispatched`、`unknown`）、`outcome` 和 `retry` 事实，以及实际观察到的 HTTP 状态和选定上游诊断。`outcome: "unknown"` 不代表写入失败或已回滚。若 `retry.replay` 为 `"unsafe"` 或 `"unknown"`，请先核实上游状态，再决定是否重新写入。重试建议本身不会执行请求。
 - Code Mode 捕获到的请求错误提供脱敏后的 `error.detail`；未捕获的宿主错误在 MCP 外层保留同样事实。脚本自行创建或修改的异常仍是不可信脚本错误。原始错误正文、HTML、stack、调用方 URL、凭据及未列入白名单的响应头不会透传。
 - 每次 Code Mode 执行包含冻结的 `executionSummary`：`requested = succeeded + failed + unknown + unsettled`，且 `notDispatched = requested - dispatched - unknownDispatch`。等待统计与可选 `termination` 描述预算、超时、取消及宿主失败。这些事实不推断未来循环迭代、已确认业务副作用或安全重放。`runtime.budget()` 只是观察值，不是预留许可或上游成功保证。遇到 `429` 时可读取 `retry.afterSeconds`，显式选择有界等待或停止；不会自动重新提交请求。
 - 支持的查询序列化：OpenAPI form 的重复键或 CSV、空格/竖线/Tab 分隔、deepObject 及 JSON 参数 content；Swagger 2.0 `multi`、`csv`、`ssv`、`tsv`、`pipes`。路径支持标量/数组 `simple`、`label`、`matrix`；已声明 `simple` header 支持标量、数组及对象，使用 JSON `content` 的 header 按 JSON 发送。`allowReserved` 保留普通查询保留字符；包含 `&`、`=`、`?`、`#` 的值仍编码，不能制造查询参数或 fragment 结构。
@@ -285,6 +285,8 @@ const response = await safeline.request({
 return response.data;
 ```
 
+操作失败时也要检查结果中的 `approvalUnavailable` 或 `approvalIgnored`。两者都不代表用户已批准。
+
 传统工具把 `requestApproval: true` 放在顶层，与 `instance`、`path`、`query`、`headers`、
 `body` 并列。宿主字段不会传给上游，也不覆盖这些分组内的业务同名字段。模型提供的是申请意图；
 聊天中的“同意”、业务 body 的布尔值、annotation，或仅有 `accept` 而没有明确肯定内容，均不能授权。
@@ -304,11 +306,11 @@ EOF 和连接清理约束；活跃 handler 使用当前请求的取消信号。�
 状态丢失后，旧 state 不能恢复授权。
 
 表单显示真实实例、操作及有效参数。关键决策信息被脱敏、裁剪、不安全或超限时，拒绝盲批。
-单次审批最多等待 30 秒，逻辑调用总时限仍为 60 秒，包含等待。每调用累计最多 16 次审批、
+单次审批最多等待 30 秒。逻辑调用的 60 秒总时限包含各轮等待，续接时不会重新计时。每调用累计最多 16 次审批、
 同时待批 4 项；每连接待批最多 8 项、进程最多 16 项。不可变快照单项最多 4 MiB，待批快照合计
 最多 16 MiB。现有 Worker、HTTP、内存、请求和输出限制继续生效，资源读取不申请审批。
 
-批准仅允许尝试这一个操作，不代表上游成功或可回滚。派发后取消仍可能保留既有
+批准仅允许尝试这一个操作，不代表上游成功或可回滚。派发后超时或取消仍可能保留既有
 `dispatched_unknown` / `response_discarded` 不确定性，不能盲目重放写入。审批事件只保留固定的
 生命周期事实，不记录表单、参数或 state；不会增加远程服务传输。协议夹具不等于真实人类 UI，
 也不能证明响应一定来自真人；Codex/PI/Zed 的实际交互兼容仍未验证。需要强制保证时使用 `required`。
@@ -320,10 +322,9 @@ EOF 和连接清理约束；活跃 handler 使用当前请求的取消信号。�
 `/value` 快照可恢复裁剪预览背后的安全文本或 JSON。小结果保持原有结构。
 `truncate: false` 仍受 120,000 字符 / 262,144 字节硬上限约束。
 
-在同一连接、同一实例中按需读取：
+用返回的 URI 在**同一连接、同一实例**中按需读取。Code Mode 下在 `execute` 中运行：
 
 ```js
-// Code Mode 保持三个 MCP 工具，通过 execute 内的接口读取。
 return await artifact.read({ uri: "<resources 中的 uri>", offset: 0, length: 1024 });
 ```
 
@@ -331,7 +332,9 @@ return await artifact.read({ uri: "<resources 中的 uri>", offset: 0, length: 1
 `encoding: "base64"`、`data`、`offset`、`nextOffset`、`total`、`eof`。每块独立解码后拼接字节，
 最后再按 UTF-8 解码或解析 JSON。游标计量保存的字节；即使块边界位于 Unicode 字符中间，也能精确重组。
 以实际返回的 `nextOffset` 前进；每次最多读取 1,024 字节，不会重新请求上游。
-Code Mode 读取消耗宿主调用及累计响应预算，不计为业务 API 请求。
+Code Mode 读取消耗宿主调用及累计响应预算，不计为业务 API 请求。成功读取后，本次执行不能再发布新资源。
+如果批量结果会被截断，或混入了需要单独处理的媒体，服务会返回 `resource_read_output_limit`，
+请改为返回更小且不含媒体的结果。按需读取即可，读回所有分块可能比原始数据占用更多上下文。
 
 `truncated` 表示本地损失或不完整预览；`recovery: "complete"` 表示预览与资源合计可恢复完整安全表示，
 `partial`、`unavailable` 明确表示仍有损失。
@@ -340,15 +343,17 @@ Code Mode 读取消耗宿主调用及累计响应预算，不计为业务 API �
 
 资源仅驻留内存，最长 15 分钟，并随连接、实例或进程关闭失效。单资源 4 MiB、每连接 16 MiB、
 进程 32 MiB / 256 项，元数据和预留也计入配额。容量不足拒绝新准入，不为新资源淘汰有效旧引用。
-有效期从预留时起算，默认提交至少剩余 14 分钟。没有持久化文件、远程资源服务或 URL 抓取。未知、过期、无权读取统一返回不可用；资源读取失败不会重放
-业务操作，是否重新查询由模型或用户显式决定。
+有效期从预留时起算。不持久化文件，不提供远程资源服务，也不抓取 URL。未知、过期、无权读取的引用
+统一返回不可用；资源读取失败不会重放业务操作。
 
-媒体识别仅依据完整值的编码和结构。支持的文本 data URL 经完整解码、脱敏后保存；HTML/XML/SVG
-作为惰性纯文本。PNG 支持保守子集：有界、非交错、检查 chunk/CRC/解压、不含附加元数据或尾随数据，
+媒体识别只检查至少 2,048 个 UTF-8 字节的完整字符串。支持的文本 data URL 经完整解码、脱敏后保存。
+`application/json` 类型的 data URL 还会按结构脱敏，存储的 JSON 可能经过重新序列化；无效或超出预算的文档会被省略。
+HTML/XML/SVG 仅作为纯文本处理。PNG 支持保守子集：有界、非交错、检查 chunk/CRC/解压、不含附加元数据或尾随数据，
 并检查完整压缩内容及还原像素中的秘密。不支持或不安全媒体明确省略。签名不是渲染安全认证，也不能发现
 未知密文或隐写秘密；默认不发送原生 image 内容。
 
-原生 MCP Resources 复用同一存储和授权，不枚举动态私有资源。标准 `resources/read` 仅完整返回不超过
+原生 MCP Resources 复用同一存储和授权，不枚举动态私有资源。协商版本为 `2025-06-18` 及以上时，
+结果中还会附带 `resource_link` 块。标准 `resources/read` 仅完整返回不超过
 1,024 字节的资源；较大资源明确引导使用分块读取工具，不扩展标准 range 参数。SDK/wire 兼容不代表
 真实助手会跟随引用或渲染媒体；Codex/PI/Zed 资源 UI 与模型主动读取尚未验证。
 
@@ -387,10 +392,14 @@ SafeLine MCP 保留一组有界、最小化的运行时事件用于本地排障�
 - **`--log=file`**：同时把事件以 JSONL 追加到 `~/.local/state/safeline-mcp`（Linux）、`~/Library/Logs/SafeLine-MCP`（macOS）或 `%LOCALAPPDATA%/SafeLine-MCP/Logs`（Windows），或 `--log-dir` 指定目录。文件仅当前用户可读写（POSIX 上文件 `0600`、目录 `0700`），单段 `4 MiB` 轮转、每进程最多 `2` 段、保留 `7` 天，并以 `64 MiB` 作为尽力而为的目录容量目标（每进程上限是硬限制；多进程并发时目录总量可能暂时超过目标）。若目录缺失、不安全或不可写，服务会降级为仅内存诊断并输出一条有界 `stderr` 警告。
 - **`--log=off`**：不保留可选事件。安全脱敏、权限检查和关键 `stderr` 诊断不受影响。
 
+单独的协议探测不计为会话。客户端探测后回退到旧协议并完成初始化时，只记录一次会话。传统模式下，调用未注册的工具只记为 `unknown`，不记录客户端传入的工具名。
+
 事件只包含宿主控制的元数据：进程/会话/调用/操作/尝试标识、HTTP 状态、字节数、耗时、有界错误类别、dispatch/resolution 事实和截断标记。请求路径、查询串、请求头、请求体、脚本、沙箱控制台输出、堆栈、实例地址和凭据永远不会被记录。事件使用宿主生成的显式 ID 和进程内单调序号关联；序号缺口表示事件被丢弃。`dispatch: "dispatched"` 仅表示观察到响应字节或请求 `finish` 事件，不代表上游已接收或已执行；本地 `write` 成功也不代表客户端或模型已读取结果。每个返回结果的工具调用（包括错误结果）都恰好记录一条
 `output.end`；GET 重试的各次尝试依次编号为 `1`、`2`。最后一条 `process.end` 事件只记录关闭时观察到的
 持久化状态（`off`、`memory`、`file` 或 `degraded`）；由于该事件写于最后一次刷盘之前，刷盘是否成功
 会输出到 `stderr`。
+stdin EOF 或关闭信号到来时，会先取消并等待发现流程和在途工具调用结束，再记录 `process.end`
+并执行最终刷盘。已返回的沙箱错误不计为输出丢弃；调用事件保留宿主观察到的终止分类，不采信脚本伪造的值。
 
 脱敏在数据跨越信任边界（QuickJS 宿主桥、工具结果、协议错误）前执行，并在每个输出边界再次防御性处理。它会遮蔽已知实例 Token（含常见 Base64、hex、JSON 转义和 URL 编码变体）以及凭据形态内容，例如 `Authorization`、`Cookie`、`Bearer`、JWT、PEM 私钥和 password/token 键值对。合法的 WAF 数据——攻击源 IP、域名、规则、统计信息以及形如 `token=rule-037` 的占位文本——会被保留。未知的 opaque 秘密、跨字段拆分的值、任意多层编码和加密值不在检测范围内；因此诊断策略从根本上不记录原始值。
 

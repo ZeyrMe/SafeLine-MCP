@@ -322,7 +322,9 @@ export function getApiOperation(
   if (permission === "readonly" && operation.tier !== "readonly") {
     return null;
   }
-  return redactSecretsInValue(toApiOperation(operation), secrets, redactSchemaText) as ApiOperation;
+  return redactSecretsInValue(toApiOperation(operation), secrets, redactSchemaText, {
+    schemaMetadata: true,
+  }) as ApiOperation;
 }
 
 export function toSanitizedSchemaDocument(
@@ -342,6 +344,7 @@ export function toSanitizedSchemaDocument(
     },
     secrets,
     redactSchemaText,
+    { schemaMetadata: true },
   ) as SanitizedSchemaDocument;
 }
 

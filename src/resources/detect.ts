@@ -1,5 +1,11 @@
+import { isDeepStrictEqual } from "node:util";
 import { deflateSync, inflateSync } from "node:zlib";
-import { redactTextDetailed, type SecretRef } from "../security/redaction-policy.js";
+import {
+  DEFAULT_REDACTION_BUDGET,
+  redactTextDetailed,
+  redactValueDetailed,
+  type SecretRef,
+} from "../security/redaction-policy.js";
 import type { ResourceDetection } from "./contracts.js";
 
 const MIN_CANDIDATE_BYTES = 2_048;
@@ -12,6 +18,7 @@ const MAX_PNG_CHUNKS = 256;
 const REDACTION_BUDGET = { maxTextChars: MAX_DECODED_BYTES } as const;
 
 type OmitReason = Extract<ResourceDetection, { readonly decision: "omit" }>["reason"];
+type ChargeInflate = (bytes: number) => boolean;
 
 const KEEP: ResourceDetection = Object.freeze({ decision: "keep" });
 
@@ -257,19 +264,82 @@ function parseDataUrlHeader(header: string): ParsedDataUrlHeader | RejectedDataU
   return { ok: true, mediaType, base64 };
 }
 
+function boundedJsonCommaCount(text: string): number | undefined {
+  let quoted = false;
+  let firstEntry = false;
+  let depth = 0;
+  let nodes = 1;
+  let commas = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index];
+    if (quoted) {
+      if (character === "\\") index += 1;
+      else if (character === '"') quoted = false;
+      continue;
+    }
+    if (text.charCodeAt(index) <= 0x20) continue;
+    if (character === "]" || character === "}") {
+      firstEntry = false;
+      depth -= 1;
+      continue;
+    }
+    if (firstEntry || character === ",") {
+      nodes += 1;
+      if (nodes > DEFAULT_REDACTION_BUDGET.maxNodes || depth > DEFAULT_REDACTION_BUDGET.maxDepth) {
+        return undefined;
+      }
+    }
+    if (character === ",") commas += 1;
+    quoted = character === '"';
+    firstEntry = character === "[" || character === "{";
+    if (firstEntry) depth += 1;
+  }
+  return commas;
+}
+
 function classifyText(
   bytes: Uint8Array,
   mimeType: string,
   secrets: readonly SecretRef[],
 ): ResourceDetection {
   if (bytes.length > MAX_DECODED_BYTES) return omit("media_budget");
-  const text = decodeUtf8(bytes);
+  let text = decodeUtf8(bytes);
   if (text === undefined) return omit("invalid_media");
+  if (mimeType === "application/json") {
+    const commas = boundedJsonCommaCount(text);
+    if (commas === undefined) return omit("media_budget");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return omit("invalid_media");
+    }
+    const report = { truncated: false };
+    const safe = redactValueDetailed(parsed, "business", {
+      secrets,
+      budget: REDACTION_BUDGET,
+      report,
+    });
+    if (report.truncated || safe.truncated) return omit("media_budget");
+    const serialized = JSON.stringify(safe.value);
+    if (serialized !== text) {
+      const shadowedFields = boundedJsonCommaCount(serialized) !== commas;
+      if (shadowedFields || !isDeepStrictEqual(parsed, safe.value)) text = serialized;
+    }
+  }
   const redacted = redactTextDetailed(text, "business", {
     secrets,
     budget: REDACTION_BUDGET,
   });
   if (redacted.truncated) return omit("media_budget");
+  if (mimeType === "application/json" && redacted.text !== text) {
+    if (boundedJsonCommaCount(redacted.text) === undefined) return omit("media_budget");
+    try {
+      JSON.parse(redacted.text);
+    } catch {
+      return omit("unsafe_media");
+    }
+  }
   const sanitized = UTF8_ENCODER.encode(redacted.text);
   if (sanitized.length > MAX_DECODED_BYTES) return omit("media_budget");
   return { decision: "offload", kind: "text", mimeType, bytes: sanitized };
@@ -446,7 +516,7 @@ function strictInflateAvailable(): boolean {
   return strictInflateState;
 }
 
-function parseStrictPng(bytes: Uint8Array): ParsedPng | RejectedPng {
+function parseStrictPng(bytes: Uint8Array, chargeInflate?: ChargeInflate): ParsedPng | RejectedPng {
   if (bytes.length > MAX_DECODED_BYTES) return failPng("media_budget");
   if (!startsWith(bytes, PNG_SIGNATURE)) return failPng("invalid_media");
   if (!strictInflateAvailable()) return failPng("unsupported_media");
@@ -499,6 +569,7 @@ function parseStrictPng(bytes: Uint8Array): ParsedPng | RejectedPng {
   }
 
   if (header === undefined || !sawIdat || !sawIend) return failPng("invalid_media");
+  if (chargeInflate?.(header.inflatedBytes) === false) return failPng("media_budget");
 
   const compressed =
     idatParts.length === 1 && idatParts[0] !== undefined
@@ -507,7 +578,7 @@ function parseStrictPng(bytes: Uint8Array): ParsedPng | RejectedPng {
   let raw: Uint8Array;
   try {
     const inflated = inflateWithInfo(compressed, {
-      maxOutputLength: header.inflatedBytes + 1,
+      maxOutputLength: header.inflatedBytes,
       rejectGarbageAfterEnd: true,
     });
     if (inflated.engine.bytesWritten !== compressed.length) {
@@ -540,8 +611,12 @@ function concatParts(parts: readonly Uint8Array[], length: number): Uint8Array {
   return result;
 }
 
-function classifyPng(bytes: Uint8Array, secrets: readonly SecretRef[]): ResourceDetection {
-  const parsed = parseStrictPng(bytes);
+function classifyPng(
+  bytes: Uint8Array,
+  secrets: readonly SecretRef[],
+  chargeInflate?: ChargeInflate,
+): ResourceDetection {
+  const parsed = parseStrictPng(bytes, chargeInflate);
   if (!parsed.ok) return omit(parsed.reason);
   const unsafe = scanBinaryViews([bytes, parsed.compressed, parsed.pixels], secrets);
   if (unsafe !== undefined) return omit(unsafe);
@@ -553,7 +628,11 @@ function classifyPng(bytes: Uint8Array, secrets: readonly SecretRef[]): Resource
   };
 }
 
-function detectDataUrl(text: string, secrets: readonly SecretRef[]): ResourceDetection {
+function detectDataUrl(
+  text: string,
+  secrets: readonly SecretRef[],
+  chargeInflate?: ChargeInflate,
+): ResourceDetection {
   if (encodedByteLength(text) > MAX_ENCODED_BYTES) return omit("media_budget");
   const comma = text.indexOf(",");
   if (comma < 0) return omit("invalid_media");
@@ -569,7 +648,7 @@ function detectDataUrl(text: string, secrets: readonly SecretRef[]): ResourceDet
     if (decoded === undefined) return omit("invalid_media");
     if (decoded.length > MAX_DECODED_BYTES) return omit("media_budget");
     if (!startsWith(decoded, PNG_SIGNATURE)) return omit("invalid_media");
-    return classifyPng(decoded, secrets);
+    return classifyPng(decoded, secrets, chargeInflate);
   }
 
   const mediaType = textMediaType(header.mediaType);
@@ -584,7 +663,11 @@ function detectDataUrl(text: string, secrets: readonly SecretRef[]): ResourceDet
   return classifyText(decoded, mediaType, secrets);
 }
 
-function detectRawBase64(text: string, secrets: readonly SecretRef[]): ResourceDetection {
+function detectRawBase64(
+  text: string,
+  secrets: readonly SecretRef[],
+  chargeInflate?: ChargeInflate,
+): ResourceDetection {
   // Inspect only a fixed prefix before allocating a full decoded candidate.
   if (!encodedPrefixHasSignature(text)) return KEEP;
   if (encodedByteLength(text) > MAX_ENCODED_BYTES) {
@@ -596,11 +679,11 @@ function detectRawBase64(text: string, secrets: readonly SecretRef[]): ResourceD
   const signature = signatureOf(decoded);
   if (signature === undefined) return KEEP;
   if (signature !== "png") return omit("unsupported_media");
-  return classifyPng(decoded, secrets);
+  return classifyPng(decoded, secrets, chargeInflate);
 }
 
 /** URI schemes are case insensitive; payload and media syntax remain untouched. */
-export function isDataUrl(text: string): boolean {
+function isDataUrl(text: string): boolean {
   return /^[dD][aA][tT][aA]:/u.test(text);
 }
 
@@ -608,22 +691,24 @@ export function isDataUrl(text: string): boolean {
  * Bounded prefix check for admission planning after the per-output decode quota is used.
  * It does not allocate a complete decoded payload or certify its format.
  */
-export function isResourceStringCandidate(text: string): boolean {
-  return (
-    encodedByteLength(text) >= MIN_CANDIDATE_BYTES &&
-    (isDataUrl(text) || encodedPrefixHasSignature(text))
-  );
+export function estimateResourceDecodeBytes(text: string): number | undefined {
+  if (encodedByteLength(text) < MIN_CANDIDATE_BYTES) return undefined;
+  if (!isDataUrl(text)) {
+    return encodedPrefixHasSignature(text) ? Math.ceil((text.length * 3) / 4) : undefined;
+  }
+  const comma = text.slice(0, 5 + MAX_HEADER_CHARS + 1).indexOf(",");
+  if (comma < 0) return 0;
+  const header = text.slice(5, comma).toLowerCase();
+  const payload = text.length - comma - 1;
+  return header.split(";").includes("base64") ? Math.ceil((payload * 3) / 4) : payload;
 }
 
-/**
- * Classifies one complete output string. This is a pure, synchronous, bounded
- * classifier: it performs no I/O and does not walk structured values.
- */
 export function detectResourceString(
   text: string,
   secrets: readonly SecretRef[],
+  chargeInflate?: ChargeInflate,
 ): ResourceDetection {
   if (encodedByteLength(text) < MIN_CANDIDATE_BYTES) return KEEP;
-  if (isDataUrl(text)) return detectDataUrl(text, secrets);
-  return detectRawBase64(text, secrets);
+  if (isDataUrl(text)) return detectDataUrl(text, secrets, chargeInflate);
+  return detectRawBase64(text, secrets, chargeInflate);
 }

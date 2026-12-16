@@ -131,12 +131,15 @@ async function connectConventional(
   configs: readonly InstanceConfig[],
   control: MockControl = {},
   options: {
+    readonly approval?: InstanceManager["approvalMode"];
     readonly maxConcurrentCalls?: number;
     readonly maxQueuedCalls?: number;
     readonly queueWaitTimeoutMs?: number;
   } = {},
 ) {
+  const { approval, ...serverOptions } = options;
   const manager = new InstanceManager(configs, {
+    ...(approval === undefined ? {} : { approval }),
     clientFactory: (config) => ({
       async fetchText(path) {
         if (control.fetchText !== undefined) {
@@ -178,7 +181,7 @@ async function connectConventional(
   const server = createSafeLineMcpServer(manager, {
     version: "1.0.0",
     codemode: false,
-    ...options,
+    ...serverOptions,
   });
   const client = new Client({ name: "conventional-test-client", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -243,6 +246,23 @@ function errorMessage(result: unknown): string {
 }
 
 describe("conventional MCP server", () => {
+  it("enforces the tool argument byte limit before reading a resource", async () => {
+    const ctx = await connectConventional([makeInstance()]);
+    try {
+      const result = await ctx.client.callTool({
+        name: "artifacts_read",
+        arguments: {
+          uri: `safeline-resource://${"0".repeat(48)}`,
+          offset: "0".repeat(4 * 1024 * 1024),
+        },
+      });
+      expect(result.isError).toBe(true);
+      expect(errorMessage(result)).toContain("maximum is 4194304 bytes");
+    } finally {
+      await ctx.cleanup();
+    }
+  });
+
   it("publishes and invokes path placeholders omitted from Swagger parameter declarations", async () => {
     const ctx = await connectConventional([makeInstance()], {
       fetchText: async (_config, path) => ({
@@ -626,6 +646,62 @@ describe("conventional MCP server", () => {
       expect(mutation?.allowRetry).toBe(false);
       const read = calls.find((call) => call.method === "GET");
       expect(read?.allowRetry).toBe(true);
+    } finally {
+      await ctx.cleanup();
+    }
+  });
+
+  it.each([
+    { approval: "auto", notice: "approvalUnavailable", source: "upstream" },
+    { approval: "off", notice: "approvalIgnored", source: "transport" },
+  ] as const)("retains $notice and $source failure facts", async ({ approval, notice, source }) => {
+    const instance = makeInstance({ name: "b", permission: "full" });
+    let requests = 0;
+    const ctx = await connectConventional(
+      [instance],
+      {
+        async request(config, request) {
+          requests += 1;
+          if (source === "transport") throw new Error(`Disconnected ${config.token}`);
+          throw new ApiExecutionError({
+            kind: "http-status",
+            source,
+            stage: "response",
+            method: request.method,
+            dispatch: "dispatched",
+            outcome: "unknown",
+            status: 503,
+            message: `Service unavailable ${config.token}`,
+            retry: { later: true, replay: "unsafe" },
+          });
+        },
+      },
+      { approval },
+    );
+    try {
+      const name = await ctx.operationName("POST /api/open/site");
+      const result = await ctx.client.callTool({
+        name,
+        arguments: { body: { domain: "example.com" }, requestApproval: true },
+      });
+      expect(requests).toBe(1);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        ok: false,
+        [notice]: true,
+        error: {
+          detail: {
+            source,
+            method: "POST",
+            outcome: "unknown",
+            ...(source === "upstream"
+              ? { status: 503, dispatch: "dispatched", retry: { replay: "unsafe" } }
+              : { dispatch: "unknown", retry: { replay: "unknown" } }),
+          },
+        },
+      });
+      expect(JSON.parse(textOf(result))).toEqual(result.structuredContent);
+      expect(JSON.stringify(result)).not.toContain(instance.token);
     } finally {
       await ctx.cleanup();
     }

@@ -3,18 +3,25 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 import {
   type CallToolResult,
-  inputRequired,
   type InputRequiredResult,
+  inputRequired,
   type Server,
   type ServerContext,
 } from "@modelcontextprotocol/server";
 
 import type { ApprovalChannel, ApprovalForm } from "../approval/contracts.js";
 import {
-  type ApiExecutionError,
+  ApiExecutionError,
   isApiExecutionError,
   localExecutionError,
 } from "../execution/results.js";
+import { ToolCallTracker } from "./tool-call-tracker.js";
+
+class AbandonedApproval extends ApiExecutionError {}
+
+export function isAbandonedApproval(error: unknown): boolean {
+  return error instanceof AbandonedApproval;
+}
 
 export interface ApprovalWork {
   readonly result: CallToolResult;
@@ -23,6 +30,7 @@ export interface ApprovalWork {
 }
 
 export interface ApprovalConnectionOptions {
+  readonly callTracker?: ToolCallTracker;
   /** Test-only logical-call lifetime. Production uses the fixed 60 s default. */
   readonly testLogicalTimeoutMs?: number;
   /** Maximum retained jobs, including held executions awaiting another round. */
@@ -30,6 +38,7 @@ export interface ApprovalConnectionOptions {
 }
 
 const DEFAULT_LOGICAL_TIMEOUT_MS = 60_000;
+const ABORT_CLEANUP_MS = 250;
 const DEFAULT_MAX_JOBS = 36;
 const MAX_PENDING_PER_CALL = 4;
 const MAX_ARGUMENT_BYTES = 4 * 1024 * 1024;
@@ -63,22 +72,18 @@ interface Round {
 
 interface Job {
   readonly id: string;
-  readonly channel: ApprovalChannel;
   readonly controller: AbortController;
   readonly toolName: string;
   readonly argumentsFingerprint: string;
   readonly sessionBinding: string;
-  readonly createdAt: number;
   readonly expiresAt: number;
   readonly queue: PendingPrompt[];
   readonly timer: ReturnType<typeof setTimeout>;
-  workPromise: Promise<ApprovalWork> | undefined;
   work: ApprovalWork | undefined;
   wake: (() => void) | undefined;
   presented: PendingPrompt | undefined;
   roundToken: string | undefined;
   terminalError: ApiExecutionError | undefined;
-  workError: unknown;
   settled: boolean;
   delivered: boolean;
   abandoned: boolean;
@@ -100,6 +105,7 @@ interface ApprovalFormResult {
  * connection's resources.
  */
 export class ApprovalConnection {
+  readonly #callTracker: ToolCallTracker;
   readonly #logicalTimeoutMs: number;
   readonly #maxJobs: number;
   readonly #connectionId = randomUUID();
@@ -108,6 +114,7 @@ export class ApprovalConnection {
   #closed = false;
 
   constructor(options: ApprovalConnectionOptions = {}) {
+    this.#callTracker = options.callTracker ?? new ToolCallTracker();
     const timeout = options.testLogicalTimeoutMs ?? DEFAULT_LOGICAL_TIMEOUT_MS;
     if (!Number.isInteger(timeout) || timeout < 1) {
       throw new RangeError("Approval logical timeout must be a positive integer");
@@ -185,11 +192,7 @@ export class ApprovalConnection {
     }
     this.#closed = true;
     for (const job of [...this.#jobs.values()]) {
-      this.#terminateJob(
-        job,
-        approvalError("approval_cancelled", "Approval connection closed"),
-        "abandon",
-      );
+      this.#terminateJob(job, cancelledExecution(), "abandon");
     }
   }
 
@@ -200,6 +203,9 @@ export class ApprovalConnection {
     argumentsFingerprint: string,
     start: (channel: ApprovalChannel, signal: AbortSignal) => Promise<ApprovalWork>,
   ): Promise<CallToolResult | InputRequiredResult> {
+    if (ctx.mcpReq.signal.aborted) {
+      throw approvalError("approval_cancelled", "Request was cancelled before execution");
+    }
     if (
       ctx.mcpReq.inputResponses !== undefined ||
       ctx.mcpReq.droppedInputResponseKeys !== undefined
@@ -213,8 +219,7 @@ export class ApprovalConnection {
       throw approvalError("approval_capacity", "Approval job limit reached");
     }
 
-    const createdAt = Date.now();
-    const expiresAt = createdAt + this.#logicalTimeoutMs;
+    const expiresAt = Date.now() + this.#logicalTimeoutMs;
     const controller = new AbortController();
     let job: Job;
     const timer = setTimeout(() => {
@@ -225,51 +230,34 @@ export class ApprovalConnection {
     const channel = this.#createChannel(() => job);
     job = {
       id: randomUUID(),
-      channel,
       controller,
       toolName: identity.name,
       argumentsFingerprint,
       sessionBinding: this.#sessionBinding(ctx),
-      createdAt,
       expiresAt,
       queue: [],
       timer,
-      workPromise: undefined,
       work: undefined,
       wake: undefined,
       presented: undefined,
       roundToken: undefined,
       terminalError: undefined,
-      workError: undefined,
       settled: false,
       delivered: false,
       abandoned: false,
       abandonOnSettle: false,
       closed: false,
       formAvailable: this.#formAvailable(server, ctx),
-      activeRuns: 0,
+      activeRuns: 1,
       currentContext: ctx,
     };
     this.#jobs.set(job.id, job);
-    job.activeRuns = 1;
-
-    try {
-      job.workPromise = start(channel, controller.signal);
-    } catch (error) {
-      job.activeRuns = 0;
-      this.#onWorkRejected(job, error);
-      throw (
-        job.terminalError ?? approvalError("approval_client_error", "Approval execution failed")
-      );
-    }
-    void job.workPromise.then(
-      (work) => {
+    void this.#callTracker
+      .run(async () => {
+        const work = await start(channel, controller.signal);
         this.#onWorkResolved(job, work);
-      },
-      (error: unknown) => {
-        this.#onWorkRejected(job, error);
-      },
-    );
+      })
+      .catch((error: unknown) => this.#onWorkRejected(job, error));
 
     return await this.#drive(ctx, job, ctx.mcpReq.signal);
   }
@@ -303,6 +291,11 @@ export class ApprovalConnection {
     }
     if (job.activeRuns !== 0) {
       throw invalidStateRunError();
+    }
+    if (ctx.mcpReq.signal.aborted) {
+      const error = cancelledExecution();
+      this.#terminateJob(job, error, "abandon");
+      throw new AbandonedApproval(error.detail);
     }
 
     const responses = ctx.mcpReq.inputResponses;
@@ -379,11 +372,7 @@ export class ApprovalConnection {
   ): Promise<CallToolResult | InputRequiredResult> {
     const modern = ctx.mcpReq.envelope !== undefined;
     const onAbort = (): void => {
-      this.#terminateJob(
-        job,
-        approvalError("approval_cancelled", "Approval request was cancelled"),
-        "abandon",
-      );
+      this.#terminateJob(job, cancelledExecution(), "abandon");
     };
     if (requestSignal.aborted) {
       onAbort();
@@ -394,14 +383,12 @@ export class ApprovalConnection {
     try {
       while (true) {
         if (job.terminalError !== undefined) {
-          if (job.abandonOnSettle) {
-            this.#abandonWhenSettled(job);
-            throw job.terminalError;
+          if (!job.abandonOnSettle) {
+            await this.#waitForSettlement(job, requestSignal);
           }
-          await this.#waitForSettlement(job, requestSignal);
-          if (job.work === undefined) {
+          if (job.abandonOnSettle || job.work === undefined) {
             this.#abandonWhenSettled(job);
-            throw job.terminalError;
+            throw new AbandonedApproval(job.terminalError.detail);
           }
           return this.#deliver(job);
         }
@@ -608,7 +595,7 @@ export class ApprovalConnection {
     return new Promise<unknown>((resolve, reject) => {
       let prompt: PendingPrompt;
       const onAbort = (): void => {
-        if (prompt.settled) {
+        if (prompt.settled || job.closed) {
           return;
         }
         const error = approvalError("approval_cancelled", "Approval request was cancelled");
@@ -653,6 +640,10 @@ export class ApprovalConnection {
 
   #terminateJob(job: Job, error: ApiExecutionError, delivery: "deliver" | "abandon"): void {
     if (job.closed) {
+      if (delivery === "abandon") {
+        this.#abandonWhenSettled(job);
+        this.#wake(job);
+      }
       return;
     }
     job.closed = true;
@@ -683,7 +674,12 @@ export class ApprovalConnection {
     if (job.closed || job.settled || job.delivered || job.abandoned) {
       return;
     }
-    const error = approvalError("approval_timeout", "Approval job expired");
+    const error = localExecutionError("timeout", "Logical execution timed out", {
+      source: "sandbox",
+      stage: "request",
+      dispatch: "unknown",
+      outcome: "unknown",
+    });
     this.#terminateJob(job, error, job.activeRuns > 0 ? "deliver" : "abandon");
   }
 
@@ -706,7 +702,6 @@ export class ApprovalConnection {
   }
 
   #onWorkRejected(job: Job, error: unknown): void {
-    job.workError = error;
     job.settled = true;
     clearTimeout(job.timer);
     this.#removeRound(job);
@@ -734,7 +729,7 @@ export class ApprovalConnection {
     }
     if (job.abandoned) {
       this.#deleteJob(job);
-      throw approvalError("approval_cancelled", "Approval job was abandoned");
+      throw new AbandonedApproval(cancelledExecution().detail);
     }
     if (job.delivered) {
       throw approvalError("approval_invalid_state", "Approval result was already delivered");
@@ -825,7 +820,7 @@ export class ApprovalConnection {
       };
       job.wake = finish;
       requestSignal.addEventListener("abort", finish, { once: true });
-      timer = setTimeout(finish, Math.max(1, job.expiresAt - Date.now()));
+      timer = setTimeout(finish, Math.max(ABORT_CLEANUP_MS, job.expiresAt - Date.now()));
       timer.unref?.();
       if (job.settled || requestSignal.aborted) {
         finish();
@@ -836,6 +831,15 @@ export class ApprovalConnection {
   #sessionBinding(ctx: ServerContext): string {
     return ctx.sessionId ?? `connection:${this.#connectionId}`;
   }
+}
+
+function cancelledExecution(): ApiExecutionError {
+  return localExecutionError("approval_cancelled", "Logical execution was cancelled", {
+    source: "cancellation",
+    stage: "request",
+    dispatch: "unknown",
+    outcome: "unknown",
+  });
 }
 
 function approvalError(kind: string, message: string): ApiExecutionError {
