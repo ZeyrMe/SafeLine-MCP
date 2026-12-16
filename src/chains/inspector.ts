@@ -174,8 +174,7 @@ function operationSortKey(op: ChainOperation): string {
 function canonicalOperationHash(op: ChainOperation): string | undefined {
   const startHash = op.start?.operationKeyHash;
   const endHash = op.end?.operationKeyHash;
-  if (startHash !== undefined && endHash !== undefined && startHash !== endHash) return;
-  return startHash ?? endHash;
+  return endHash ?? startHash;
 }
 function isAuthorizedOperation(
   op: ChainOperation,

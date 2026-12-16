@@ -14,6 +14,12 @@ const SWAGGER = JSON.stringify({
   paths: {
     "/open/events": { get: { responses: { 200: { description: "OK" } } } },
     "/open/site": { post: { responses: { 200: { description: "OK" } } } },
+    "/open/site/{id}": {
+      get: {
+        parameters: [{ name: "id", in: "path", required: true, type: "string" }],
+        responses: { 200: { description: "OK" } },
+      },
+    },
   },
 });
 async function fixture(maxEvents = 2048, permission: "readonly" | "full" = "full") {
@@ -81,6 +87,25 @@ async function fixture(maxEvents = 2048, permission: "readonly" | "full" = "full
     endCall(scope, { tool: "execute", outcome: "success", isError: false, startedAtMs: 0 });
     return scope.callId;
   }
+  async function callRaw(path: string) {
+    const { scope } = startCall(
+      session,
+      "execute",
+      manager.getCallInstanceId({ instance: "prod" }),
+    );
+    const result = await manager.executeRequest(
+      "prod",
+      { method: "GET", path },
+      undefined,
+      undefined,
+      undefined,
+      scope,
+    );
+    result.observeDelivery?.("bridge_submitted");
+    recordOutput(scope, { truncated: false, dropped: false, outputBytes: 10 });
+    endCall(scope, { tool: "execute", outcome: "success", isError: false, startedAtMs: 0 });
+    return scope.callId;
+  }
   return {
     memory,
     recorder,
@@ -89,6 +114,7 @@ async function fixture(maxEvents = 2048, permission: "readonly" | "full" = "full
     reader,
     inspector,
     call,
+    callRaw,
     requests: () => requests,
     discoveries: () => discoveries,
     cleanup: async () => {
@@ -233,6 +259,22 @@ describe("connection-owned chain inspector", () => {
           "status"
         ],
       ).toBe("unavailable");
+    } finally {
+      await f.cleanup();
+    }
+  });
+  it("authorizes parameterized Code Mode operations by their canonical terminal hash", async () => {
+    const f = await fixture();
+    try {
+      const callId = await f.callRaw("/api/open/site/42");
+      const result = await f.inspector.query({ action: "read", callId }, undefined, "prod");
+      expect(result["status"]).toBe("available");
+      expect(items(result)).toHaveLength(1);
+      expect(items(result)[0]).toMatchObject({
+        operation: { method: "GET", path: "/api/open/site/{id}" },
+        dispatch: "dispatched",
+        serviceOutcome: "success",
+      });
     } finally {
       await f.cleanup();
     }
