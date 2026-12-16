@@ -3,3 +3,7 @@
 
 # Intentionally invalid PEM fixture asserted by the private-key redaction test.
 3f420f00bfee10eb3422cc53ae4d5bcc5f04a307:tests/security/redact.test.ts:private-key:49
+
+# Synthetic credential markers in the shared redaction test exercise JWT and private-key matching.
+ef45f2e2a5ec031f1f87d653d0b852313934e49c:tests/security/redaction-policy.test.ts:jwt:123
+ef45f2e2a5ec031f1f87d653d0b852313934e49c:tests/security/redaction-policy.test.ts:private-key:145
