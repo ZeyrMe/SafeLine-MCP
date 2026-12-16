@@ -17,11 +17,7 @@ import {
 import { type FormattedOutput, formatAndTruncateOutput } from "../codemode/output.js";
 import { buildConventionalTools, type ConventionalToolDefinition } from "../conventional/tools.js";
 import { executionFailurePayload } from "../execution/results.js";
-import {
-  FEEDBACK_DESCRIPTION,
-  FEEDBACK_SCHEMA,
-  FeedbackDrafts,
-} from "../feedback/draft.js";
+import { FEEDBACK_DESCRIPTION, FEEDBACK_SCHEMA, FeedbackDrafts } from "../feedback/draft.js";
 import type { InstanceManager } from "../instances/manager.js";
 import {
   type CallScope,
