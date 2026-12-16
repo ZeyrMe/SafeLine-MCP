@@ -234,7 +234,9 @@ describe("local diagnostics JSONL", () => {
               expect(names.at(-1)).toBe("process.end");
               expect(names.filter((name) => name === "process.end")).toHaveLength(1);
               if (duringDiscovery) {
-                expect(names).toContain("discovery.end");
+                const ends = events.filter((event) => event["eventName"] === "discovery.end");
+                expect(ends).toMatchObject([{ outcome: "cancelled" }]);
+                expect(names.indexOf("discovery.end")).toBeLessThan(names.indexOf("process.end"));
               } else {
                 expect(names).toContain("http.attempt.end");
                 expect(names).toContain("operation.end");

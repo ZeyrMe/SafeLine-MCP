@@ -155,12 +155,13 @@ export class WorkerReservation {
 
   /** Claims the slot for the sandbox creating its worker, returning the release callback. */
   public claim(): () => void {
-    this.#workerAcquired = true;
-    if (this.#settled) {
-      return this.release.bind(this);
+    if (this.#released || !this.#claimed || this.#workerAcquired) {
+      throw new Error("Worker reservation is unavailable");
     }
-    this.#claimed = true;
-    this.#clearQueueState();
+    if (this.#signal?.aborted === true) {
+      throw new Error("Worker reservation aborted before launch");
+    }
+    this.#workerAcquired = true;
     return this.release.bind(this);
   }
 
@@ -177,6 +178,7 @@ export class WorkerReservation {
     }
     this.#pool = undefined;
     pool.releaseOne(this);
+    this.#claimed = false;
   }
 
   #clearQueueState(): void {
@@ -254,7 +256,7 @@ export class WorkerPool {
       return Promise.reject(new Error("Worker reservation aborted before queueing"));
     }
     if (this.#active < this.#maxWorkers) {
-      return Promise.resolve(this.#reserveImmediate());
+      return Promise.resolve(this.#reserveImmediate(signal));
     }
     if (this.#queue.length >= this.#maxQueueLength) {
       return Promise.reject(
@@ -334,9 +336,9 @@ export class WorkerPool {
     return this.#waitTimeoutMs;
   }
 
-  #reserveImmediate(): WorkerReservation {
+  #reserveImmediate(signal: AbortSignal | undefined): WorkerReservation {
     this.#active += 1;
-    return new WorkerReservation(this, undefined, undefined, undefined, undefined, true, true);
+    return new WorkerReservation(this, undefined, undefined, undefined, signal, true, true);
   }
 
   releaseOne(reservation: WorkerReservation): void {

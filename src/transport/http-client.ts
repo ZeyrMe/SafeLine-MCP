@@ -11,14 +11,15 @@ import type { TLSSocket } from "node:tls";
 import { connect as tlsConnect } from "node:tls";
 import { createGunzip } from "node:zlib";
 import type { ClientChannel } from "ssh2";
-import type {
-  ApiExecutionFailure,
-  DispatchState,
-  ExecutionOutcome,
-  ExecutionSource,
-  ExecutionStage,
-  RetryGuidance,
-  UpstreamDiagnostics,
+import {
+  type ApiExecutionFailure,
+  type DispatchState,
+  type ExecutionOutcome,
+  type ExecutionSource,
+  type ExecutionStage,
+  replayGuidance,
+  type RetryGuidance,
+  type UpstreamDiagnostics,
 } from "../execution/results.js";
 import { redactObjectFields, redactSecrets } from "../security/redact.js";
 import type {
@@ -1481,16 +1482,6 @@ function resolveDispatchState(tracker: DispatchTracker, error: Error): DispatchS
     return "not-dispatched";
   }
   return tracker.socketAssigned ? "unknown" : "not-dispatched";
-}
-
-function replayGuidance(method: HttpMethod, dispatch: DispatchState): RetryGuidance["replay"] {
-  if (dispatch === "not-dispatched" || method === "GET") {
-    return "safe";
-  }
-  if (dispatch === "dispatched" && (method === "POST" || method === "PATCH")) {
-    return "unsafe";
-  }
-  return "unknown";
 }
 
 function transportOutcome(dispatch: DispatchState): ExecutionOutcome {

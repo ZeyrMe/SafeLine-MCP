@@ -66,6 +66,15 @@ export class ApiExecutionError extends Error {
   }
 }
 
+export function replayGuidance(
+  method: HttpMethod | undefined,
+  dispatch: DispatchState,
+): RetryGuidance["replay"] {
+  if (dispatch === "not-dispatched" || method === "GET") return "safe";
+  if (dispatch === "dispatched" && (method === "POST" || method === "PATCH")) return "unsafe";
+  return "unknown";
+}
+
 export function localExecutionError(
   kind: string,
   message: string,
@@ -79,6 +88,8 @@ export function localExecutionError(
     readonly outcome?: ExecutionOutcome;
   } = {},
 ): ApiExecutionError {
+  const dispatch =
+    options.dispatch ?? (options.outcome === "unknown" ? "unknown" : "not-dispatched");
   return new ApiExecutionError({
     kind,
     source: options.source ?? "local",
@@ -86,10 +97,10 @@ export function localExecutionError(
     ...(options.instance === undefined ? {} : { instance: options.instance }),
     ...(options.method === undefined ? {} : { method: options.method }),
     ...(options.path === undefined ? {} : { path: options.path }),
-    dispatch: options.dispatch ?? "not-dispatched",
+    dispatch,
     outcome: options.outcome ?? "failure",
     message,
-    retry: { later: false, replay: "safe" },
+    retry: { later: false, replay: replayGuidance(options.method, dispatch) },
   });
 }
 
@@ -115,18 +126,11 @@ export function asApiExecutionError(
       ...(options.path === undefined ? {} : { path: options.path }),
     });
   }
-  return new ApiExecutionError({
-    kind: errorCode(error),
-    source: options.source ?? "local",
-    stage: options.stage ?? "validation",
-    ...(options.instance === undefined ? {} : { instance: options.instance }),
-    ...(options.method === undefined ? {} : { method: options.method }),
-    ...(options.path === undefined ? {} : { path: options.path }),
-    dispatch: options.dispatch ?? "not-dispatched",
-    outcome: options.outcome ?? "failure",
-    message: sanitizeExecutionText(errorMessage(error), options.secrets),
-    retry: { later: false, replay: "safe" },
-  });
+  return localExecutionError(
+    errorCode(error),
+    sanitizeExecutionText(errorMessage(error), options.secrets),
+    options,
+  );
 }
 
 function executionKind(code: string): string {

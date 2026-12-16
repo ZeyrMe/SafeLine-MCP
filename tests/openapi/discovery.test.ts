@@ -54,6 +54,19 @@ function createClient(
 }
 
 describe("discoverSwaggerDocument", () => {
+  it("stops probing when the last caller leaves even if the fetch ignores cancellation", async () => {
+    const controller = new AbortController();
+    const calls: string[] = [];
+    const client = createClient({}, calls);
+    const pending = discoverSwaggerDocument(client, ORIGIN, undefined, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toBe(controller.signal.reason);
+    await expect(
+      discoverSwaggerDocument(client, ORIGIN, undefined, controller.signal),
+    ).rejects.toBe(controller.signal.reason);
+    expect(calls).toEqual(["/swagger/doc.json"]);
+  });
+
   it("uses /swagger/doc.json directly when it is valid", async () => {
     const calls: string[] = [];
     const client = createClient({ "/swagger/doc.json": JSON.stringify(SWAGGER_DOCUMENT) }, calls);

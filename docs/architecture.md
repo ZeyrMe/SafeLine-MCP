@@ -125,6 +125,11 @@ per-attempt records always agree with `operation.end.httpAttempts`. Every call t
 result, including error results, records exactly one `output.end` whose byte count is the text
 actually delivered.
 Discovery traffic is counted only as `discovery.*`, never as an operation or attempt.
+Callers sharing one instance's discovery can cancel independently. The last cancellation or
+manager shutdown ends that discovery immediately with one `discovery.end: cancelled`, even if
+the client ignores the abort. Late results cannot publish an index, overwrite a retry, or emit
+another end event.
+
 `session.negotiated` is parented to `process.start`. Each SDK instance reserves an opaque ID, but
 only records the session once the SDK reports a negotiated revision at legacy `oninitialized` or
 the first observed non-probe request. Repeated `server/discover` probes alone produce no session;
@@ -176,6 +181,7 @@ OpenTelemetry remains disabled.
 4. **QuickJS WASM Sandbox (`src/codemode/`)**
    - Model-supplied JS runs inside `@earendil-works/pi-codemode` (`quickjs-wasi` inside a Node `worker_threads` Worker), never via host `eval`, `new Function`, or `node:vm`.
    - Each call spawns a fresh stateless sandbox (`store` is never persisted) and closes it in `finally`.
+   - A Worker reservation can be claimed only once. Cancellation or release before launch prevents a delayed WASM load from starting a Worker with a reassigned slot. After launch the slot stays occupied until the Worker exits.
    - Code Mode host errors use pi-codemode 1.7.0's public `start()` / `deliver()` `properties` to expose sanitized `Error.detail` to caught guest requests. Host responses are applied in call order using sequence/`onIdle()` bookkeeping, while HTTP requests execute concurrently; slower leading calls can delay later result delivery without changing observed request outcomes. Uncaught failures are attributed only when the current host Error's name/message and sequence match; script-created values cannot manufacture trusted execution details.
    - Execute-only `runtime.sleep()` uses cancellable host Node timers and `runtime.budget()` returns a read-only snapshot. Monotonic host time controls deadlines and wait accounting; the deterministic guest clock advances only through ordered result delivery. Parallel waits reserve their requested duration against the shared wait budget, then charge observed monotonic elapsed time. Completion, timeout, cancellation, or termination aborts pending waits and requests, removes bridge listeners, and releases queue/Worker resources without enabling guest timers or background execution.
    - `catalog()`, `operation()`, and `schema()` recursively redact configured secrets and credential patterns before discovery metadata reaches the guest. Catalog filtering uses the same redacted catalog entries, so match counts cannot confirm a redacted value. Execution continues to use the authoritative index.
