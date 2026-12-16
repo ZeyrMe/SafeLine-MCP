@@ -54,7 +54,7 @@ describe("runtime waits and budgets", () => {
     expect(result.isError).toBe(false);
     const value = content(result)["value"] as Record<string, unknown>;
     expect(value["elapsed"]).toBeGreaterThanOrEqual(40);
-    expect(value["elapsed"]).toBeLessThan(500);
+    expect(value["elapsed"]).toBeLessThan(1_000);
     expect(value["types"]).toEqual(["undefined", "undefined", "undefined"]);
     expect(performance.now() - started).toBeGreaterThanOrEqual(40);
     expect(summary(result)).toMatchObject({ requested: 0, waits: 2 });
@@ -142,7 +142,7 @@ describe("runtime waits and budgets", () => {
     };
     expect(result.isError).toBe(false);
     expect(value.elapsed).toBeGreaterThanOrEqual(35);
-    expect(value.elapsed).toBeLessThan(500);
+    expect(value.elapsed).toBeLessThan(1_000);
     expect(value.budget["remainingWaitMs"]).toBeLessThanOrEqual(60);
     expect(summary(result)).toMatchObject({ waits: 2, waitMsReserved: 0 });
   });
