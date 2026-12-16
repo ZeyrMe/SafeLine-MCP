@@ -358,6 +358,7 @@ describe("server call events", () => {
           "http.attempt.start",
           "http.attempt.end",
           "operation.end",
+          "operation.delivery",
         ]);
         for (const event of operations) {
           expect(event).toMatchObject({ instanceId, callId: start?.callId });

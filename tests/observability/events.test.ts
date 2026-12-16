@@ -46,6 +46,7 @@ const PAYLOADS: Readonly<Record<EventName, Readonly<Record<string, unknown>>>> =
     durationUs: 99,
     termination: { kind: "timeout", source: "sandbox", stage: "request" },
   },
+  "operation.delivery": { operationId: "op01", delivery: "response_discarded" },
   "operation.start": { operationId: "op01", method: "GET", operationKeyHash: "a1b2c3" },
   "approval.start": {
     operationId: "op01",

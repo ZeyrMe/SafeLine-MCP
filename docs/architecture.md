@@ -244,7 +244,7 @@ sink, and platform log-directory resolution. The recorder and buffers are proces
 operation and attempt scopes are passed explicitly through host code, and no correlation id is
 accepted from a model, script, or client `_meta`. Events are validated against fixed shapes with
 closed enums and bounded tokens, then frozen before any sink sees them. Sequence numbers are
-assigned before filtering so drops are observable gaps.
+assigned before filtering. Gaps may reflect filtering, selection, eviction, truncation or loss; a gap alone identifies neither a lost event nor an affected operation.
 
 `dispatch`, `outcome`, and `termination` reuse the #22/#23 execution facts. `http.attempt.start`
 means the host began an attempt (socket allocation is not proven); a `dispatched` attempt end means
@@ -287,8 +287,104 @@ The default `--log=memory` keeps a bounded in-process buffer. `--log=file` adds 
 sink with exclusive segment creation, private file modes, rotation, retention, and a best-effort
 directory target; `--log=off` disables optional retention. File writing is asynchronous and
 best-effort: sink failures degrade to memory with bounded stderr warnings and never block or replay
-business work. No exporter, collector, remote endpoint, or diagnostic MCP tool exists, and
-OpenTelemetry remains disabled.
+business work. No exporter, collector or remote endpoint exists. The local operation-chain inspector below is distinct from future diagnostic extraction; OpenTelemetry remains disabled.
+
+### Local Event Reader and Operation Chains (#15)
+
+`src/observability/event-reader.ts` is the shared internal read boundary for #15 and future #16.
+`LocalEventReader.readLocalEvents(EventReadScope, EventSelector, signal?)` returns version 1
+`LocalEventSnapshot`: validated events, source (`off`, `memory`, `file`, `mixed`), status,
+cutoff, conflicts, bounded issues, coverage and work counters. Scope is host-created process/session;
+selectors are callId, since/until and sequence cutoff. The MCP adapters never accept a caller's
+process/session/owner or filesystem path. Ordinary diagnostic selection can use this reader directly
+without reconstructing chains. Public exports live in `src/observability/index.ts`.
+
+Memory is preferred. Only enabled file logging and an evicted prefix permit current-session disk
+supplementation. The writer provides at most two trusted segment identities captured from its open
+creation handles, plus directory identity; filenames/header namespace are not event process identity.
+The reader never enumerates other files or invokes cleanup. POSIX checks private owner/modes, link
+count, lstat type/identity, NOFOLLOW/NONBLOCK open, opened fstat and directory identity. Replacement,
+symlink, FIFO/device and permission anomalies fail closed. Windows currently disables disk
+supplementation because this code cannot establish equivalent reparse-point authority; memory
+continues to work. Local files remain mutable evidence, not tamper-proof audit records.
+
+An offline **trusted internal caller**, not an MCP client, can supply an independently authorized
+`EventFileSource`, a recorder with the authorized historical processId and an explicit
+`historicalCutoff`. This does not discover or authenticate old files for the caller, nor grant any
+current connection access to prior sessions. Unknown schemas are rejected, while additive v1 fields
+are optional and old missing facts stay unknown. File content must pass the fixed event validator;
+unknown fields/prototype keys, malformed/oversized records, numeric overflow and partial tails
+produce bounded diagnostics. No raw line/path/context is exposed to model output.
+
+Reader limits are 2 files, 8 MiB total bytes, 16,384 source events, 4,096 bytes per line and 64 issues.
+It streams 16 KiB chunks. Two active I/O reservations and four waiters bound concurrent reads;
+a 500 ms caller deadline does not release the reservation until outstanding I/O settles and handles
+close. Closed/aborted queries return unavailable. Processing uses a cooperative 100 ms process-CPU budget (including concurrent process work) and
+bounded phases (file processing yields every 32 records); inspection also has a 500 ms wall cutoff. This is not preemption of synchronous
+JavaScript or a process RSS ceiling. Coverage reports evictions, sink state, observed sequence
+intervals, source truncation and selection independently. EOF never establishes complete history.
+
+`src/chains/reconstruct.ts` is pure: it validates, canonicalizes and deduplicates observations,
+then joins call → operation → attempt/approval only by explicit host identity and typed parents
+within process/session/instance boundaries. Iterative traversal has depth 8 and the reader's node
+bound. Reordering input does not change results. Conflicting IDs/sequence, contradictory ownership,
+cycles and orphan parents are quarantined/marked; no source priority or last-write-wins creates
+success. Process sequence gives observed record order, not cross-process order or business data
+dependence. Identical API parameters are distinct operations; attempt ordinals alone express retries.
+Discovery/resource/query events never become business operations or attempts.
+
+Dispatch/outcome/termination reuse existing execution fields. Derived `serviceOutcome` separates
+success, failure, business_error and unknown. Approvals retain policy/capability/decision/consume,
+without forms/state/nonces. Accepted approval never proves dispatch. Missing terminal, ambiguous
+socket or an absent log never establishes not-dispatched; a start alone is unknown, not a claim of
+live execution. Calls aggregate observed_success/failed/partial/unknown while preserving each
+operation's own facts. Counts are explicitly observed; unseen operations may exist. Completeness
+(`observed-complete`, `partial`, `conflicted`) concerns available lifecycle evidence, not durable WAF
+state. An observed business error does not prove rollback; success does not independently verify
+remote effects. No request/response body or before/after state is retained, so no diff is generated
+and no extra fetch is performed.
+
+Minimal additive v1 emitters provide canonical authorized operation key hashes, failure source/stage,
+optional host-bound call instance and `operation.delivery`. Delivery observers belong to the exact
+host result, are once-only, never serialized to the guest, and cannot alter execution if they throw.
+`bridge_submitted` and `output_submitted` report host handoff; `response_discarded` preserves
+upstream facts after bridge/budget abandonment. None proves model receipt. A later script/output
+failure never rewrites an earlier successful operation. Resource events have no operation provenance
+unless their actual explicit relationship supports it; no resource URI/body is retained.
+
+`src/chains/inspector.ts` is connection-owned. `ChainInspector.query(unknown, signal?, defaultInstance?)`
+strictly validates list/read queries, repeatedly checks passive current manager authority, and filters
+instances/authorized canonical operations **before** counts, summaries, evidence references, times
+or pagination. Passive authority covers at most 64 instances / 16,384 index entries; above this
+bound queries are unavailable, without discovering or contacting an instance. Missing/denied/closed/
+expired/other-session queries share unavailable. Call lifecycle/termination/output metadata appears
+only for a provably single-instance host-bound call; other views use `unattributed_scoped`.
+No filtered instance name, ID, count, parent edge or file metadata is rendered. `observationBoundary` reports the last selected visible event before the internal reader cutoff (not wall-clock completeness); lists also return the selected time window. Explicit valid call-owned resource activity is counted separately as auxiliary records only when its single-instance ownership is provable, otherwise that count is omitted. Descriptors resolve
+only through the current authorized index. Output is minimized and passed through business redaction.
+
+Code `chain.list/read` and conventional `operation_chain` use this inspector and shared formatter.
+Code keeps three MCP tools. Conventional adds one reserved fixed tool, using strict list/read input
+union and existing execution limiter; generated names reserve it. Default list/read size is 5,
+maximum 20 calls / 10 operations, list window 24 hours / maximum 7 days. Details prioritize unknown
+and failed operations; per operation output caps attempts 8, approvals 4 and evidence 12 and reports
+omitted counts. Results cap at 48 KiB (40,000-byte page target). These pages never create #13 resources;
+Code executions querying chains skip final resource admission to avoid assigning a multi-instance
+view to a single resource owner. Existing artifact behavior is otherwise unchanged.
+
+Cursors use a per-connection AES-GCM key, expire in 60 seconds, bind query/authority, normalized
+visible membership, cutoff, offset and complete ordering key. They have no stored cache. New events
+above cutoff do not alter a page; changed evidence below cutoff, retention or permission changes
+invalidate it. A truncated scan offers no continuation. Pagination/display limits remain separate
+from evidence completeness. Code queries cap at 8 / execution, 2 pending and 256 KiB cumulative
+responses within existing host-call/time/response budgets. Querying reads no credentials, sends no
+business HTTP, asks no approval and creates no business operation; query calls without operations
+are excluded from lists. Repeated reads do not append to the chain being inspected.
+
+For #16, reuse reader scope/source/coverage/issues/work and validator contracts first; reconstruct
+and inspector are optional enrichment. Approval/operation/attempt association and dispatch uncertainty
+must survive any later diagnostic selection. Public feedback would require a separate stricter
+minimization boundary; no diagnostic selector, feedback tool, telemetry, durable index, replay,
+rollback, cross-session CLI or arbitrary-file interface is implemented here.
 
 1. **CLI & Environment Boundary (`src/cli/config.ts`)**
    - Tokens are resolved exclusively from `process.env[tokenEnv]` (default `SAFELINE_TOKEN`).

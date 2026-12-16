@@ -227,7 +227,7 @@ return {
 
 Within `execute`, `await runtime.sleep(ms)` provides a cancellable host-controlled wait for bounded sampling, and `await runtime.budget()` returns a read-only snapshot of remaining execution time, API requests, response bytes, waits, request slots, and host calls. Sleeps accept integer `0`–`30000` ms, with at most `100` waits and `15000` ms of wait budget per execution. The existing `50` API requests, `60s` timeout, and `16 MiB` cumulative response limits remain unchanged. Up to four requests hold HTTP slots; additional admitted requests use a bounded per-execution FIFO queue. Host calls are capped at `256` total and `64` pending. No Node timers, background work, cross-call scheduling, automatic pacing, or write replay are exposed.
 
-Conventional mode replaces `search` and `execute` with `artifacts_read` and one tool per distinct operation discovered and authorized on at least one instance. `instances` remains available. Operation arguments are `{ instance?, path?, query?, headers?, body?, truncate?, requestApproval? }`; `path`, `query`, and `headers` are nested objects keyed by declared parameter names.
+Conventional mode replaces `search` and `execute` with `artifacts_read`, the local `operation_chain` inspector, and one tool per distinct operation discovered and authorized on at least one instance. `instances` remains available. Operation arguments are `{ instance?, path?, query?, headers?, body?, truncate?, requestApproval? }`; `path`, `query`, and `headers` are nested objects keyed by declared parameter names.
 
 ---
 
@@ -410,6 +410,52 @@ real Codex/PI/Zed resource UI and model-driven retrieval have not been verified.
 
 Pass `--instance <json>` repeatedly (mutually exclusive with single-instance flags). Supports keys: `name`, `url`, `tokenEnv`, `permission`, `ssh`, `sshKey`, `sshFingerprint`, `insecure`, `swaggerUrl`. Unknown properties, duplicate names, and missing env tokens fail fast at startup.
 
+### Operation Chain Inspection (#15)
+
+Use local chain inspection after multi-step work to check observed operations, approvals, HTTP
+attempts and missing evidence. Code Mode keeps its three MCP tools; inside `execute`, use:
+
+```javascript
+return await chain.list({ limit: 5 });
+// Then, in another execute call:
+return await chain.read({ callId: "<callId from list>", limit: 5 });
+```
+
+Conventional mode exposes one fixed `operation_chain` tool with the equivalent input
+`{ action: "list", instance?, since?, until?, outcome?, limit?, cursor? }` or
+`{ action: "read", callId, instance?, limit?, cursor? }`. Code Mode's `chain.list` / `chain.read`
+accept the same fields except `action`. Code defaults to the execution's selected instance;
+explicit `instance` selects another currently authorized instance. Conventional queries without
+an instance include all currently authorized instances of this connection. IDs locate evidence;
+they grant no access to other connections, earlier runs, removed instances or revoked operations.
+
+Lists default to 5 calls in the last 24 hours (maximum 20 calls and a 7-day window). Details default
+to 5 operations (maximum 10), prioritize failure/unknown evidence, and bound attempts, approvals
+and evidence references per operation; `omitted` reports those limits. Supply the same query and
+`nextCursor` to continue. Cursors expire after 60 seconds, pin observed membership and cutoff,
+and become unavailable if retained evidence or authority changes. `hasMore`, `display` and
+`continuation` describe pagination separately from missing evidence. Results are capped at
+48 KiB. Each execution allows 8 chain queries, 2 pending and 256 KiB cumulative query responses,
+within its existing host-call, cancellation, time and response budgets. Chain results use bounded
+pages, without resource offload; a Code execution that queries chains also skips final resource admission.
+
+`observedCounts` separates operations, HTTP attempts, approvals and dispatch states. An accepted
+approval proves permission only. `dispatch: "unknown"` or a missing terminal never proves no
+request was sent. Successful responses are observations, not independent verification of remote
+state. `bridge_submitted` / `output_submitted` prove host handoff, not model receipt;
+`response_discarded` can coexist with upstream success. Successful operations survive later script
+failure; the scoped call may be `partial`. Parallel operations have explicit ownership and observed
+order, without inferred data dependencies. Call-level output/termination is shown only when its
+single-instance ownership is provable; otherwise `unattributed_scoped` withholds that metadata.
+
+Evidence is best effort: `available`, `partial` and `unavailable` describe the selected snapshot,
+not a durable audit guarantee. Missing records may hide additional operations. Memory does not
+survive restart; `--log=off` makes inspection unavailable. File mode can supplement evicted current
+session evidence from the writer's trusted segments on POSIX; Windows currently retains the memory
+view without disk supplementation. It never scans arbitrary logs or grants cross-session history.
+Inspection sends no business HTTP, requests no approval, and never retries, resumes or rolls back
+work. Bodies and before/after configurations are not captured; no diff or extra GET is performed.
+
 ### Local Diagnostics (#9 / #12)
 
 SafeLine MCP keeps a bounded, minimized set of runtime events for local troubleshooting. It is
@@ -438,7 +484,7 @@ HTTP status, byte counts, durations, bounded error categories, dispatch/resoluti
 truncation flags. Request paths, query strings, headers, bodies, scripts, sandbox console
 output, stack traces, instance addresses, and credentials are never recorded. Events are
 correlated with explicit host-generated IDs and per-process sequence numbers; sequence gaps
-show dropped events. `dispatch: "dispatched"` means response bytes or a request `finish` event
+can come from filtering, selection, eviction, truncation or loss; they do not identify a lost operation. `dispatch: "dispatched"` means response bytes or a request `finish` event
 were observed and never proves upstream receipt or execution. Local `write` success never means
 the client or model read a result. Each tool call that returns a result, including an
 error result, records exactly one `output.end`; the attempts of a retried GET are

@@ -1,7 +1,8 @@
 import { Buffer } from "node:buffer";
 import { performance } from "node:perf_hooks";
-import { McpServer, type Server } from "@modelcontextprotocol/server";
+import { type CallToolResult, McpServer, type Server } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { CHAIN_QUERY_DESCRIPTION, ChainInspector } from "../chains/inspector.js";
 import {
   getExecuteDeclarations,
   getSearchDeclarations,
@@ -21,6 +22,8 @@ import {
   startCall,
   toEventTermination,
 } from "../observability/context.js";
+import type { LocalEventReader } from "../observability/event-reader.js";
+import { readEventTermination } from "../observability/events.js";
 import { PACKAGE_VERSION } from "../version.js";
 import { ApprovalConnection, type ApprovalWork, isAbandonedApproval } from "./approval.js";
 import { createConventionalMcpServer } from "./conventional-server.js";
@@ -34,6 +37,7 @@ import { observeSession } from "./session-events.js";
 import { ToolCallTracker } from "./tool-call-tracker.js";
 
 export interface CreateSafeLineMcpServerOptions {
+  readonly eventReader?: LocalEventReader;
   readonly version?: string;
   readonly workerPool?: WorkerPool;
   readonly codemode?: boolean;
@@ -64,6 +68,8 @@ function buildServerInstructions(manager: InstanceManager): string {
     "3. Call execute({ instance?, code, truncate? }) with an async JS function body calling `await safeline.request({ method, path, query?, body?, headers?, requestApproval? })`. Prefer native API query filters/pagination declared in the schema, project/aggregate in JS, and return only needed fields. Use `await runtime.sleep(ms)` for bounded in-execution sampling and `await runtime.budget()` for a read-only budget snapshot; neither is a background task or cross-call scheduler.",
     "4. Large permitted execute results can include a host-generated `resources` table. Recover retained bytes with `await artifact.read({ uri, offset?, length? })`; each Base64 chunk decodes independently and reads never repeat the upstream request.",
     "5. Empty arrays/null are successful data; `truncated: true` means local output was cut. Failures include source/stage/dispatch/outcome and retry guidance. `executionSummary` retains observed sibling success, local non-dispatch, unknown results, and unsettled requests; use text() before risky work if partial results matter. Never replay a write when outcome is unknown. A caught request Error exposes sanitized `error.detail`; inspect `safeline.operation()` before correcting parameters.",
+    CHAIN_QUERY_DESCRIPTION,
+    "Use `await chain.list({ limit: 5 })` then `await chain.read({ callId })` inside execute for local operation evidence. Queries do not repeat API requests.",
     "Readonly instances allow only audited non-mutating operations; auth/token/user/TOTP/license/private-key endpoints are denied in all modes.",
     `Approval policy: ${manager.approvalMode}. Form capability is checked for each request. required blocks every full-tier operation without confirmation. auto preserves existing permissions without explicit intent, and can continue with approvalUnavailable only when Form is known unavailable before asking. off ignores approval intent with approvalIgnored.`,
     "For an operation that warrants confirmation, set requestApproval: true inside safeline.request. This asks the user; it is never approval itself. On refusal or approval error, stop and explain the reason; never remove the field, change parameters, or quietly retry. Auto is discretionary; use required for mandatory approval.",
@@ -94,8 +100,8 @@ interface ObservedCall {
   readonly startedAtMs: number;
 }
 
-function beginCall(session: SessionScope, toolName: string): ObservedCall {
-  const started = startCall(session, toolName);
+function beginCall(session: SessionScope, toolName: string, instanceId?: string): ObservedCall {
+  const started = startCall(session, toolName, instanceId);
   return {
     scope: started.scope,
     tool: started.tool,
@@ -146,6 +152,7 @@ export function createSafeLineMcpServer(
 ): McpServer | Server {
   if (options.codemode === false) {
     return createConventionalMcpServer(manager, {
+      ...(options.eventReader === undefined ? {} : { eventReader: options.eventReader }),
       ...(options.version === undefined ? {} : { version: options.version }),
       ...(options.maxConcurrentCalls === undefined
         ? {}
@@ -191,12 +198,14 @@ export function createSafeLineMcpServer(
     "codemode",
     options.processStartEventId,
   );
+  const chains = new ChainInspector(manager, session, options.eventReader);
   const resourceSession = createResourceSession(manager);
   const previousClose = server.server.onclose;
   server.server.onclose = () => {
     try {
       previousClose?.call(server.server);
     } finally {
+      chains.close();
       approvals.close();
     }
   };
@@ -376,8 +385,45 @@ export function createSafeLineMcpServer(
             ctx,
             { name: "execute", arguments: args },
             async (channel, signal): Promise<ApprovalWork> => {
-              const call = beginCall(session, "execute");
+              const call = beginCall(session, "execute", manager.getCallInstanceId(args));
               let instance = args.instance;
+              let completed = false;
+              const work = (result: CallToolResult): ApprovalWork => ({
+                result,
+                deliver: () => {
+                  if (completed) return;
+                  completed = true;
+                  const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+                  const structured: unknown = result.structuredContent;
+                  recordOutput(call.scope, {
+                    truncated:
+                      typeof structured === "object" &&
+                      structured !== null &&
+                      "truncated" in structured &&
+                      structured["truncated"] === true,
+                    dropped: false,
+                    outputBytes: Buffer.byteLength(text, "utf8"),
+                    outputChars: text.length,
+                  });
+                  finishCall(
+                    call,
+                    result.isError === true ? "failure" : "success",
+                    result.isError === true,
+                    readEventTermination(
+                      typeof structured === "object" &&
+                        structured !== null &&
+                        "termination" in structured
+                        ? structured["termination"]
+                        : undefined,
+                    ),
+                  );
+                },
+                abandon: () => {
+                  if (completed) return;
+                  completed = true;
+                  finishCall(call, "cancelled", true);
+                },
+              });
               try {
                 const resolvedInstance = manager.resolveInstanceName(instance);
                 instance = resolvedInstance;
@@ -391,6 +437,8 @@ export function createSafeLineMcpServer(
                 };
                 const result = await runExecuteSandbox({
                   instanceName: resolvedInstance,
+                  chainQuery: (input, readSignal) =>
+                    chains.query(input, readSignal, resolvedInstance),
                   code: args.code,
                   executeRequest: (request, requestSignal, onResponseBytes, onHttpAttempt) =>
                     manager.executeRequest(
@@ -410,42 +458,16 @@ export function createSafeLineMcpServer(
                   resourceRead: resources,
                   ...(options.outputResources === false ? {} : { outputResources: resources }),
                 });
-                return {
-                  result: {
-                    isError: result.isError,
-                    content: [
-                      { type: "text", text: result.text },
-                      ...resourceLinkBlocks(server.server, result.structuredContent),
-                    ],
-                    structuredContent: result.structuredContent,
-                  },
-                  deliver: () => {
-                    recordOutput(call.scope, {
-                      truncated: result.structuredContent["truncated"] === true,
-                      dropped: false,
-                      outputBytes: Buffer.byteLength(result.text, "utf8"),
-                      outputChars: result.text.length,
-                    });
-                    finishCall(
-                      call,
-                      result.termination?.source === "cancellation"
-                        ? "cancelled"
-                        : result.isError
-                          ? "failure"
-                          : "success",
-                      result.isError,
-                      result.termination,
-                    );
-                  },
-                  abandon: () => finishCall(call, "cancelled", true, result.termination),
-                };
+                return work({
+                  isError: result.isError,
+                  content: [
+                    { type: "text", text: result.text },
+                    ...resourceLinkBlocks(server.server, result.structuredContent),
+                  ],
+                  structuredContent: result.structuredContent,
+                });
               } catch (error) {
-                const result = buildToolErrorResult(instance, error, manager);
-                return {
-                  result,
-                  deliver: () => failCall(call, signal.aborted ? "cancelled" : "failure", result),
-                  abandon: () => finishCall(call, "cancelled", true),
-                };
+                return work(buildToolErrorResult(instance, error, manager));
               }
             },
           );

@@ -1,6 +1,8 @@
 import process from "node:process";
 import type { LogConfig } from "../types/contracts.js";
 import type { SinkState } from "./events.js";
+import { captureEventDirectory } from "./event-source.js";
+import { LocalEventReader } from "./event-reader.js";
 import { JsonlSink, type SinkGap } from "./jsonl-sink.js";
 import { resolveLogDirectory } from "./log-paths.js";
 import { MemoryEventBuffer } from "./memory.js";
@@ -8,6 +10,7 @@ import { EventRecorder, type Sink } from "./record.js";
 
 export interface ObservabilitySetup {
   readonly recorder: EventRecorder;
+  readonly reader: LocalEventReader;
   readonly memory: MemoryEventBuffer;
   readonly close: () => Promise<void>;
   /**
@@ -29,10 +32,15 @@ const MAX_SINK_WARNINGS = 4;
 export async function setupObservability(config: LogConfig): Promise<ObservabilitySetup> {
   if (config.mode === "off") {
     const disabled = new EventRecorder({ enabled: false });
+    const memory = new MemoryEventBuffer();
+    const reader = new LocalEventReader({ memory, recorder: disabled, sinkState: () => "off" });
     return {
       recorder: disabled,
-      memory: new MemoryEventBuffer({ maxEvents: 0, maxBytes: 0 }),
-      close: async () => {},
+      reader,
+      memory,
+      close: async () => {
+        reader.close();
+      },
       sinkState: () => "off",
     };
   }
@@ -47,8 +55,10 @@ export async function setupObservability(config: LogConfig): Promise<Observabili
       const directory = await resolveLogDirectory(
         config.directory === undefined ? {} : { directory: config.directory },
       );
+      const directoryIdentity = await captureEventDirectory(directory);
       sink = new JsonlSink({
         directory,
+        ...(directoryIdentity === undefined ? {} : { directoryIdentity }),
         onGap: (gap) => recordGap?.(gap),
       });
       sinks.push((event) => sink?.push(event));
@@ -71,14 +81,21 @@ export async function setupObservability(config: LogConfig): Promise<Observabili
     }
   };
 
+  const sinkState = (): SinkState =>
+    sink === undefined ? "memory" : sink.hasLostEvents ? "degraded" : "file";
+  const reader = new LocalEventReader({
+    memory,
+    recorder,
+    sinkState,
+    files: () => sink?.readSource,
+  });
   return {
     recorder,
     memory,
-    sinkState: () => {
-      if (sink === undefined) return "memory";
-      return sink.hasLostEvents ? "degraded" : "file";
-    },
+    reader,
+    sinkState,
     close: async () => {
+      reader.close();
       await sink?.close();
     },
   };

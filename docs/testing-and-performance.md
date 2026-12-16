@@ -91,6 +91,20 @@ The JSONL must contain zero sessions for
 probes alone, one for the selected revision, and no unregistered conventional tool name.
 The default `memory` and `off` modes are asserted to create no log directory.
 
+Operation chains (#15) have independent pure reconstruction fixtures in `tests/chains/`, covering
+explicit parent attribution, overlap, approval-only evidence, absent terminals, retries, conflicts,
+cycles, malformed/truncated input and scoped ownership. Reader tests exercise actual emitted JSONL,
+creation-handle identity, replacement/symlink/private modes, tail corruption and retained I/O slots.
+Inspector tests cover passive authority, cross-instance filtering, strict queries, cursor membership,
+output bounds and zero query HTTP; delivery tests run real WASM bridge handoff/discard paths.
+`tests/e2e/operation-chain.e2e.test.ts` drives both modes across all five STDIO revisions, modern
+multi-round continuation, log off, partial script execution and query budgets using synthetic loopback
+request/effect counts. Protocol tests establish wire behavior, not human UI or real-model usability.
+Windows disk supplementation intentionally remains disabled pending an equivalent identity boundary;
+POSIX-only filesystem assertions are skipped there. See [reader/chain limits](architecture.md#local-event-reader-and-operation-chains-15).
+
+`corepack pnpm run check` also runs `test:performance` after the coverage suite exits. This builds the CLI and runs `scripts/benchmark-output.mjs` and `scripts/benchmark-conventional-tools.mjs` in separate Node processes against compiled output, without coverage instrumentation or concurrent Vitest workers. The three truncation fixtures retain the P95 `< 20 ms` gate and the linear-scaling check (four times the input must take less than six times the median plus 1 ms), using 40 samples after 10 warmups. The conventional benchmark checks union deduplication, unique stable names, lower union payload than duplicated per-instance registration, and a generation median below 250 ms. Run `corepack pnpm run test:performance` to repeat these gates independently.
+
 File-logging fixtures create unique scratch directories beneath the host user's home and remove
 them after each test. The log-path safety checks reject temporary directories and symlink
 components. Pure path-resolution tests inject each platform and use its path semantics

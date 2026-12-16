@@ -3,19 +3,20 @@ import { performance } from "node:perf_hooks";
 import type { ApprovalDecision, ApprovalMode } from "../approval/contracts.js";
 import type { ResourceFact } from "../resources/contracts.js";
 import type { HttpMethod } from "../types/contracts.js";
-import { isTool } from "./events.js";
 import type {
   CallOutcome,
   DiscoveryEndEvent,
   EventLevel,
   EventTermination,
-  HttpAttemptEndEvent,
   HostDiagnosticEvent,
+  HttpAttemptEndEvent,
+  OperationDelivery,
   OperationEndEvent,
   OperationOutcome,
   OutputEndEvent,
   RuntimeEventInput,
 } from "./events.js";
+import { isTool } from "./events.js";
 import type { EventRecorder } from "./record.js";
 
 /**
@@ -27,6 +28,7 @@ import type { EventRecorder } from "./record.js";
  */
 
 export interface CallScope {
+  readonly instanceId?: string;
   readonly recorder: EventRecorder;
   readonly callId: string;
   readonly sessionId: string | undefined;
@@ -208,6 +210,7 @@ export function startSession(
 export function startCall(
   session: SessionScope,
   toolName: string,
+  instanceId?: string,
 ): { readonly scope: CallScope; readonly tool: string } {
   const tool = safeToolName(toolName) ?? "unknown";
   const callId = session.recorder.newId();
@@ -217,10 +220,12 @@ export function startCall(
     sessionId: session.sessionId,
     ...(session.sessionEventId === undefined ? {} : { parentId: session.sessionEventId }),
     tool,
+    ...(instanceId === undefined ? {} : { instanceId }),
   });
   return {
     tool,
     scope: {
+      ...(instanceId === undefined ? {} : { instanceId }),
       recorder: session.recorder,
       callId,
       sessionId: session.sessionId,
@@ -243,6 +248,7 @@ export function endCall(
   scope.recorder.record({
     eventName: "call.end",
     callId: scope.callId,
+    ...(scope.instanceId === undefined ? {} : { instanceId: scope.instanceId }),
     ...(scope.sessionId === undefined ? {} : { sessionId: scope.sessionId }),
     ...(scope.callStartEventId === undefined ? {} : { parentId: scope.callStartEventId }),
     tool: safeToolName(fields.tool) ?? "unknown",
@@ -287,6 +293,9 @@ export function startOperation(
 export function endOperation(
   scope: OperationScope,
   fields: {
+    readonly operationKey?: string;
+    readonly source?: OperationEndEvent["source"];
+    readonly stage?: OperationEndEvent["stage"];
     readonly dispatch: OperationEndEvent["dispatch"];
     readonly outcome?: OperationOutcome;
     readonly status?: number;
@@ -307,6 +316,11 @@ export function endOperation(
     operationId: scope.operationId,
     method: scope.method,
     dispatch: fields.dispatch,
+    ...(fields.operationKey === undefined
+      ? {}
+      : { operationKeyHash: operationKeyHash(fields.operationKey) }),
+    ...(fields.source === undefined ? {} : { source: fields.source }),
+    ...(fields.stage === undefined ? {} : { stage: fields.stage }),
     durationUs: durationUsSince(scope.startedAtMonotonicMs),
     httpAttempts: Math.max(0, Math.min(1_000, Math.trunc(fields.httpAttempts))),
     ...(fields.outcome === undefined ? {} : { outcome: fields.outcome }),
@@ -375,6 +389,7 @@ export function recordOutput(
   scope.recorder.record({
     eventName: "output.end",
     callId: scope.callId,
+    ...(scope.instanceId === undefined ? {} : { instanceId: scope.instanceId }),
     ...(scope.sessionId === undefined ? {} : { sessionId: scope.sessionId }),
     ...(scope.callStartEventId === undefined ? {} : { parentId: scope.callStartEventId }),
     ...fields,
@@ -386,6 +401,7 @@ export function recordResource(scope: CallScope, fact: ResourceFact): void {
   scope.recorder.record({
     eventName: "resource.activity",
     callId: scope.callId,
+    ...(scope.instanceId === undefined ? {} : { instanceId: scope.instanceId }),
     ...(scope.sessionId === undefined ? {} : { sessionId: scope.sessionId }),
     ...(scope.callStartEventId === undefined ? {} : { parentId: scope.callStartEventId }),
     action: fact.action,
@@ -448,4 +464,21 @@ export function recordHostDiagnostic(
     ...(scope.callId === undefined ? {} : { callId: scope.callId }),
     ...(scope.parentId === undefined ? {} : { parentId: scope.parentId }),
   } satisfies RuntimeEventInput);
+}
+
+const DELIVERED_OPERATIONS = new WeakSet<OperationScope>();
+
+/** Observes a host handoff only, never projection or consumption by the model. */
+export function recordOperationDelivery(scope: OperationScope, delivery: OperationDelivery): void {
+  if (DELIVERED_OPERATIONS.has(scope)) return;
+  DELIVERED_OPERATIONS.add(scope);
+  scope.call.recorder.record({
+    eventName: "operation.delivery",
+    operationId: scope.operationId,
+    delivery,
+    callId: scope.call.callId,
+    ...(scope.call.sessionId === undefined ? {} : { sessionId: scope.call.sessionId }),
+    ...(scope.instanceId === undefined ? {} : { instanceId: scope.instanceId }),
+    ...(scope.operationStartEventId === undefined ? {} : { parentId: scope.operationStartEventId }),
+  });
 }

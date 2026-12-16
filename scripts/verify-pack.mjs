@@ -198,9 +198,10 @@ async function verifyMcpStdioHandshake(binPath, mockUrl, conventional = false, m
     const operation = tools.find((tool) => tool.description?.includes("GET /api/open/events"));
     if (
       conventional
-        ? tools.length !== 3 ||
+        ? tools.length !== 4 ||
           !toolNames.includes("instances") ||
           !toolNames.includes("artifacts_read") ||
+          !toolNames.includes("operation_chain") ||
           !operation
         : JSON.stringify(toolNames) !== JSON.stringify(["execute", "instances", "search"])
     ) {
@@ -250,6 +251,27 @@ async function verifyMcpStdioHandshake(binPath, mockUrl, conventional = false, m
       if (execute.value !== 1)
         throw new Error("Packed QuickJS execute returned the wrong response");
     }
+    const recent = await call(
+      5,
+      conventional ? "operation_chain" : "execute",
+      conventional ? { action: "list" } : { code: "return await chain.list({});" },
+    );
+    const callId = recent.value?.items?.[0]?.callId;
+    if (typeof callId !== "string")
+      throw new Error("Packed chain list did not locate business call");
+    const detail = await call(
+      6,
+      conventional ? "operation_chain" : "execute",
+      conventional
+        ? { action: "read", callId }
+        : { code: `return await chain.read({callId:${JSON.stringify(callId)}});` },
+    );
+    if (
+      detail.value?.observedCounts?.operations !== 1 ||
+      detail.value?.observedCounts?.httpAttempts !== 1 ||
+      detail.value?.items?.[0]?.serviceOutcome !== "success"
+    )
+      throw new Error("Packed chain detail changed observed facts");
   } finally {
     child.stdin.end();
     await new Promise((resolve, reject) => {

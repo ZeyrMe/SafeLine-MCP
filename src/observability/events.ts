@@ -39,6 +39,7 @@ export const EVENT_NAMES = [
   "call.end",
   "operation.start",
   "operation.end",
+  "operation.delivery",
   "approval.start",
   "approval.end",
   "http.attempt.start",
@@ -132,7 +133,17 @@ export interface OperationStartEvent extends EventEnvelope {
   readonly operationKeyHash?: string;
 }
 
+export type OperationDelivery = "bridge_submitted" | "output_submitted" | "response_discarded";
+export interface OperationDeliveryEvent extends EventEnvelope {
+  readonly eventName: "operation.delivery";
+  readonly operationId: string;
+  readonly delivery: OperationDelivery;
+}
+
 export interface OperationEndEvent extends EventEnvelope {
+  readonly operationKeyHash?: string;
+  readonly source?: ExecutionSource;
+  readonly stage?: ExecutionStage;
   readonly eventName: "operation.end";
   readonly operationId: string;
   readonly method: HttpMethod;
@@ -219,6 +230,7 @@ export type RuntimeEvent =
   | CallEndEvent
   | OperationStartEvent
   | OperationEndEvent
+  | OperationDeliveryEvent
   | ApprovalStartEvent
   | ApprovalEndEvent
   | HttpAttemptStartEvent
@@ -256,6 +268,7 @@ export const CORE_EVENT_NAMES: ReadonlySet<EventName> = new Set<EventName>([
   "approval.start",
   "approval.end",
   "operation.end",
+  "operation.delivery",
   "http.attempt.start",
   "http.attempt.end",
   "output.end",
@@ -372,6 +385,7 @@ const isBoolean: FieldValidator = (value) => typeof value === "boolean";
 export function isTool(value: unknown): value is string {
   if (typeof value !== "string" || value.length > 120) return false;
   if (
+    value === "operation_chain" ||
     value === "instances" ||
     value === "search" ||
     value === "execute" ||
@@ -510,6 +524,13 @@ const EVENT_SHAPES: Readonly<Record<EventName, EventShape>> = {
     required: { operationId: isOpaqueId, method: isMethod },
     optional: { operationKeyHash: isOperationHash },
   },
+  "operation.delivery": {
+    required: {
+      operationId: isOpaqueId,
+      delivery: isEnumOf(new Set(["bridge_submitted", "output_submitted", "response_discarded"])),
+    },
+    optional: {},
+  },
   "operation.end": {
     required: {
       operationId: isOpaqueId,
@@ -519,6 +540,9 @@ const EVENT_SHAPES: Readonly<Record<EventName, EventShape>> = {
       durationUs: isDurationUs,
     },
     optional: {
+      operationKeyHash: isOperationHash,
+      source: isSource,
+      stage: isStage,
       outcome: isOperationOutcome,
       status: isHttpStatus,
       errorKind: isToken,
@@ -733,4 +757,16 @@ export function validateRuntimeEvent(value: unknown): RuntimeEvent | null {
 
 export function isRuntimeEvent(value: unknown): value is RuntimeEvent {
   return validateRuntimeEvent(value) !== null;
+}
+
+/** Projects host result termination; ignores message/body and accepts only existing enums. */
+export function readEventTermination(value: unknown): EventTermination | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  return (
+    copyTermination({
+      kind: readDataField(value, "kind").value,
+      source: readDataField(value, "source").value,
+      stage: readDataField(value, "stage").value,
+    }) ?? undefined
+  );
 }
