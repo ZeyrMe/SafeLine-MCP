@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import http from "node:http";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/client";
@@ -55,7 +55,7 @@ describe("local diagnostics JSONL", () => {
     process.env["OBS_E2E_TOKEN"] = token;
     const port = await startMockSafeLine();
     const isolated = await createIsolatedChildEnv("observability-jsonl");
-    const logRoot = await mkdtemp(path.join(tmpdir(), "safeline-diag-"));
+    const logRoot = await mkdtemp(path.join(homedir(), ".safeline-diag-"));
     const logDir = path.join(logRoot, "logs");
     const transport = new StdioClientTransport({
       command: process.execPath,

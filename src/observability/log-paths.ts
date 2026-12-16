@@ -1,14 +1,6 @@
 import { promises as fsPromises, realpathSync } from "node:fs";
 import { homedir, tmpdir as osTmpdir } from "node:os";
-import {
-  isAbsolute,
-  join as joinPath,
-  parse as parsePath,
-  relative,
-  resolve,
-  sep,
-  win32,
-} from "node:path";
+import { posix, win32 } from "node:path";
 
 /**
  * The subset of `node:path` used by this module. One instance is chosen per
@@ -24,17 +16,8 @@ interface PathApi {
   readonly sep: string;
 }
 
-const posixPath: PathApi = {
-  isAbsolute,
-  join: joinPath,
-  parse: parsePath,
-  relative,
-  resolve,
-  sep,
-};
-
 function pathApiFor(platform: NodeJS.Platform): PathApi {
-  return platform === "win32" ? win32 : posixPath;
+  return platform === "win32" ? win32 : posix;
 }
 
 export interface LogPathFileSystemPort {

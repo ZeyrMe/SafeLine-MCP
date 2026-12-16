@@ -162,15 +162,18 @@ describe("ensureLogDirectory", () => {
     ).rejects.toBeInstanceOf(LogDirectoryError);
   });
 
-  it("rejects a group/world-accessible directory", async () => {
-    const base = await scratchDirectory();
-    const target = join(base, "insecure");
-    await mkdir(target, { mode: 0o700 });
-    await chmod(target, 0o777);
-    await expect(
-      resolveLogDirectory({ directory: target, home: base, env: { HOME: base } }),
-    ).rejects.toBeInstanceOf(LogDirectoryError);
-  });
+  it.skipIf(process.platform === "win32")(
+    "rejects a group/world-accessible directory",
+    async () => {
+      const base = await scratchDirectory();
+      const target = join(base, "insecure");
+      await mkdir(target, { mode: 0o700 });
+      await chmod(target, 0o777);
+      await expect(
+        resolveLogDirectory({ directory: target, home: base, env: { HOME: base } }),
+      ).rejects.toBeInstanceOf(LogDirectoryError);
+    },
+  );
 
   it("keeps the error message fixed and path-free", async () => {
     const error = await resolveLogDirectory({
