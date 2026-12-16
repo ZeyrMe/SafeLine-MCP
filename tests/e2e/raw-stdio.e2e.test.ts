@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -216,7 +217,7 @@ describe("raw STDIO fixture isolation", () => {
           "PATH",
           SYNTHETIC_TOKEN_ENV,
           "TMPDIR",
-          ...(process.platform === "win32" ? ["USERPROFILE"] : []),
+          ...(process.platform === "win32" ? ["USERPROFILE", "SystemRoot"] : []),
         ].sort(),
       );
       expect(
@@ -234,7 +235,7 @@ describe("raw STDIO fixture isolation", () => {
       }
       expect(probeEnv).toEqual(isolated.env);
       expect(probe.home).toBe(isolated.homeDir);
-      expect(probe.cwd).toBe(isolated.homeDir);
+      expect(await realpath(probe.cwd)).toBe(await realpath(isolated.homeDir));
       expect(probe.env[SYNTHETIC_TOKEN_ENV]).toBe(isolated.token);
       for (const key of [
         "ALL_PROXY",

@@ -10,6 +10,7 @@ export const EVIDENCE_ROOT = tmpdir();
 export const SYNTHETIC_TOKEN_ENV = "SAFELINE_TOKEN";
 
 const ALLOWED_ENV_KEYS = ["HOME", "PATH", SYNTHETIC_TOKEN_ENV, "TMPDIR"] as const;
+const WINDOWS_SYSTEM_ENV_KEY = "SystemRoot";
 const FORBIDDEN_ENV_KEYS = [
   "ALL_PROXY",
   "HTTP_PROXY",
@@ -217,12 +218,17 @@ export async function createIsolatedChildEnv(label: string): Promise<IsolatedChi
   const tmpDir = path.join(homeDir, "tmp");
   await mkdir(tmpDir, { recursive: true });
   const token = `raw-stdio-synthetic-${randomUUID()}`;
+  const systemRoot = process.platform === "win32" ? process.env[WINDOWS_SYSTEM_ENV_KEY] : undefined;
+  if (process.platform === "win32" && systemRoot === undefined) {
+    throw new Error(`Windows child environment requires ${WINDOWS_SYSTEM_ENV_KEY}`);
+  }
   const env: Record<string, string> = {
     HOME: homeDir,
     PATH: path.dirname(process.execPath),
     [SYNTHETIC_TOKEN_ENV]: token,
     TMPDIR: tmpDir,
     ...(process.platform === "win32" ? { USERPROFILE: homeDir } : {}),
+    ...(systemRoot === undefined ? {} : { [WINDOWS_SYSTEM_ENV_KEY]: systemRoot }),
   };
   assertIsolatedEnv(env);
   return {
@@ -239,7 +245,7 @@ export async function createIsolatedChildEnv(label: string): Promise<IsolatedChi
 export function assertIsolatedEnv(env: Readonly<Record<string, string>>): void {
   const keys = Object.keys(env).sort();
   const expected: string[] = [...ALLOWED_ENV_KEYS];
-  if (process.platform === "win32") expected.push("USERPROFILE");
+  if (process.platform === "win32") expected.push("USERPROFILE", WINDOWS_SYSTEM_ENV_KEY);
   expected.sort();
   if (keys.join("\u0000") !== expected.join("\u0000")) {
     throw new Error(
