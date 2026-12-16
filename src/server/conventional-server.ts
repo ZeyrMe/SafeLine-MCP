@@ -106,6 +106,7 @@ function operationWork(
   observeDelivery?: (
     delivery: "bridge_submitted" | "output_submitted" | "response_discarded",
   ) => void,
+  termination?: Parameters<typeof toEventTermination>[0],
 ): ApprovalWork {
   let completed = false;
   return {
@@ -126,11 +127,12 @@ function operationWork(
             ? "failure"
             : "success",
         failed,
-        readEventTermination(
-          typeof structured === "object" && structured !== null && "termination" in structured
-            ? structured["termination"]
-            : formatted?.termination,
-        ),
+        termination ??
+          readEventTermination(
+            typeof structured === "object" && structured !== null && "termination" in structured
+              ? structured["termination"]
+              : formatted?.termination,
+          ),
       );
     },
     abandon() {
@@ -440,8 +442,19 @@ export function createConventionalMcpServer(
               manager.getCallInstanceId(request.params.arguments),
             );
             let resolvedInstance: string | undefined;
+            let args: ParsedToolArguments;
             try {
-              const args = parseToolArguments(raw);
+              args = parseToolArguments(raw);
+            } catch (error) {
+              return operationWork(
+                call,
+                buildToolErrorResult(undefined, error, manager.secrets),
+                undefined,
+                undefined,
+                { kind: "invalid_tool_arguments", source: "local", stage: "validation" },
+              );
+            }
+            try {
               resolvedInstance = manager.resolveInstanceName(args.instance);
               const result = await limiter.run(signal, () =>
                 manager.executeOperation(

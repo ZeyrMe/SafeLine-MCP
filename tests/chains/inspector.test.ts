@@ -16,7 +16,7 @@ const SWAGGER = JSON.stringify({
     "/open/site": { post: { responses: { 200: { description: "OK" } } } },
   },
 });
-async function fixture(maxEvents = 2048) {
+async function fixture(maxEvents = 2048, permission: "readonly" | "full" = "full") {
   let requests = 0;
   let discoveries = 0;
   const memory = new MemoryEventBuffer({ maxEvents });
@@ -28,7 +28,7 @@ async function fixture(maxEvents = 2048) {
       origin: "http://127.0.0.1:1",
       token: SECRET,
       tokenEnv: "SYNTHETIC",
-      permission: "full",
+      permission,
       insecure: false,
     })),
     {
@@ -203,6 +203,35 @@ describe("connection-owned chain inspector", () => {
             "prod",
           )
         )["status"],
+      ).toBe("unavailable");
+    } finally {
+      await f.cleanup();
+    }
+  });
+  it("requires canonical terminal authorization before exposing rejected operations", async () => {
+    const f = await fixture(2048, "readonly");
+    try {
+      const { scope } = startCall(
+        f.session,
+        "execute",
+        f.manager.getCallInstanceId({ instance: "prod" }),
+      );
+      await expect(
+        f.manager.executeOperation(
+          "prod",
+          "POST /api/open/site",
+          { bodyProvided: false },
+          undefined,
+          undefined,
+          scope,
+        ),
+      ).rejects.toThrow();
+      recordOutput(scope, { truncated: false, dropped: false, outputBytes: 0 });
+      endCall(scope, { tool: "execute", outcome: "failure", isError: true, startedAtMs: 0 });
+      expect(
+        (await f.inspector.query({ action: "read", callId: scope.callId }, undefined, "prod"))[
+          "status"
+        ],
       ).toBe("unavailable");
     } finally {
       await f.cleanup();

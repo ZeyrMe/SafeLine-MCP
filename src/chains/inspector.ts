@@ -171,6 +171,26 @@ function operationSortKey(op: ChainOperation): string {
     op.operationId,
   ]);
 }
+function canonicalOperationHash(op: ChainOperation): string | undefined {
+  const startHash = op.start?.operationKeyHash;
+  const endHash = op.end?.operationKeyHash;
+  if (startHash !== undefined && endHash !== undefined && startHash !== endHash) return;
+  return startHash ?? endHash;
+}
+function isAuthorizedOperation(
+  op: ChainOperation,
+  authority:
+    | {
+        readonly operations: ReadonlyMap<
+          string,
+          { readonly method: string; readonly path: string }
+        >;
+      }
+    | undefined,
+): boolean {
+  const hash = canonicalOperationHash(op);
+  return hash !== undefined && authority?.operations.has(hash) === true;
+}
 /** Connection-owned capability. All authorization lookups are passive and repeated per query. */
 export class ChainInspector {
   readonly #manager: InstanceManager;
@@ -257,8 +277,7 @@ export class ChainInspector {
           (op) =>
             op.instanceId !== undefined &&
             byInstance.has(op.instanceId) &&
-            (op.end?.operationKeyHash === undefined ||
-              byInstance.get(op.instanceId)?.operations.has(op.end.operationKeyHash) === true),
+            isAuthorizedOperation(op, byInstance.get(op.instanceId)),
         );
         const bound =
           chain.start?.instanceId !== undefined &&
@@ -538,10 +557,7 @@ function renderOperation(
   >,
 ): Record<string, unknown> {
   const authority = op.instanceId === undefined ? undefined : authorities.get(op.instanceId);
-  const descriptor =
-    op.end?.operationKeyHash === undefined
-      ? undefined
-      : authority?.operations.get(op.end.operationKeyHash);
+  const descriptor = authority?.operations.get(canonicalOperationHash(op) ?? "");
   const refs = new Map(op.evidence.map((event, index) => [event.eventId, `e${index + 1}`]));
   const attempts = op.attempts.slice(0, 8).map((attempt) => ({
     ordinal: attempt.ordinal,

@@ -23,7 +23,7 @@ import {
   toEventTermination,
 } from "../observability/context.js";
 import type { LocalEventReader } from "../observability/event-reader.js";
-import { readEventTermination } from "../observability/events.js";
+import { type EventTermination, readEventTermination } from "../observability/events.js";
 import { PACKAGE_VERSION } from "../version.js";
 import { ApprovalConnection, type ApprovalWork, isAbandonedApproval } from "./approval.js";
 import { createConventionalMcpServer } from "./conventional-server.js";
@@ -122,6 +122,14 @@ function finishCall(
     startedAtMs: call.startedAtMs,
     ...(termination === undefined ? {} : { termination: toEventTermination(termination) }),
   });
+}
+
+function scriptTermination(error: unknown): EventTermination | undefined {
+  if (typeof error !== "object" || error === null || !("kind" in error)) return;
+  if (error.kind === "script" || error.kind === "timeout")
+    return { kind: error.kind, source: "sandbox", stage: "script" };
+  if (error.kind === "aborted") return { kind: "aborted", source: "cancellation", stage: "script" };
+  return undefined;
 }
 
 /** An error result is a real delivered output: record it before ending the call. */
@@ -295,7 +303,7 @@ export function createSafeLineMcpServer(
     },
     async (args, ctx) =>
       calls.run(async () => {
-        const call = beginCall(session, "search");
+        const call = beginCall(session, "search", manager.getCallInstanceId(args));
         try {
           approvals.rejectUnexpectedInput(ctx);
           const searchContext = await manager.getSearchContext(args.instance, ctx.mcpReq.signal);
@@ -324,7 +332,14 @@ export function createSafeLineMcpServer(
                 ? "failure"
                 : "success",
             result.isError,
-            result.termination,
+            result.termination ??
+              scriptTermination(
+                typeof result.structuredContent === "object" &&
+                  result.structuredContent !== null &&
+                  "error" in result.structuredContent
+                  ? result.structuredContent["error"]
+                  : undefined,
+              ),
           );
           return {
             isError: result.isError,
@@ -415,7 +430,14 @@ export function createSafeLineMcpServer(
                         "termination" in structured
                         ? structured["termination"]
                         : undefined,
-                    ),
+                    ) ??
+                      scriptTermination(
+                        typeof structured === "object" &&
+                          structured !== null &&
+                          "error" in structured
+                          ? structured.error
+                          : undefined,
+                      ),
                   );
                 },
                 abandon: () => {
