@@ -92,12 +92,10 @@ claude mcp add safeline \
 {
   "context_servers": {
     "safeline": {
-      "command": {
-        "path": "npx",
-        "args": ["-y", "@zeyrme/safeline-mcp", "--url", "https://waf.example.com:9443"],
-        "env": {
-          "SAFELINE_TOKEN": "<your-safeline-api-token>"
-        }
+      "command": "npx",
+      "args": ["-y", "@zeyrme/safeline-mcp", "--url", "https://waf.example.com:9443"],
+      "env": {
+        "SAFELINE_TOKEN": "<your-safeline-api-token>"
       }
     }
   }
@@ -332,9 +330,11 @@ request and output budgets remain in force. Resource reads do not request approv
 Approval means permission to attempt that one operation, not remote success or rollback.
 Timeout or cancellation after dispatch can leave the existing `dispatched_unknown` / `response_discarded`
 uncertainty; never blindly replay a write. Local approval events contain fixed lifecycle facts,
-not forms, arguments or state. No additional remote service is contacted. Protocol fixtures do
-not establish a human UI or prove that a client response came from a human; actual Codex/PI/Zed
-interactive compatibility remains unverified. Use `required` when confirmation is mandatory.
+not forms, arguments or state. No additional remote service is contacted. Use `required` when
+confirmation is mandatory. Without Form support, `required` blocks
+full-tier operations with `approval_unavailable`, not a human refusal. An automated Form response
+does not establish human consent. [Test your client offline](docs/client-acceptance.md) before
+relying on the UI.
 
 ## Bounded Output Resources
 
@@ -387,8 +387,8 @@ MCP Resources uses the same store and authorization. Private dynamic resources a
 Negotiated revisions from `2025-06-18` onward also receive `resource_link` blocks.
 Native `resources/read` serves only a complete resource of at most 1,024 bytes; larger values return
 an explicit instruction to use the chunk reader. There is no custom range parameter on the standard
-method. SDK/wire compatibility does not prove that an assistant follows links or renders media;
-real Codex/PI/Zed resource UI and model-driven retrieval have not been verified.
+method. A model can use the resources table and chunk reader even if the client never renders
+`resource_link`. [Test retrieval and UI presentation separately](docs/client-acceptance.md).
 
 ---
 

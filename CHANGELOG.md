@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Offline client acceptance**: Adds a loopback-only fixture and paired task guide for checking both tool modes, resource recovery, failure inspection, opt-in drafts and Form decisions without a live instance.
+
 - **Local GitHub issue drafts** for bugs, compatibility problems and enhancements via `feedback.draft` in Code Mode and `feedback` in conventional mode. Diagnostics are opt-in. Users review and submit the title and Markdown body manually. Refs #17.
 
 - **Local diagnostic extraction** selects bounded startup, discovery and failure evidence from the current process and connection. Reports separate observations, gaps and hints, preserve uncertain writes and check current instance permissions without rediscovery. Refs #16.
@@ -31,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Zed configuration**: Use the documented flat command, arguments and environment settings in both setup guides.
 - **Code Mode parameter guidance**: The generated declarations and QuickJS binding now describe typed header values and single host-side encoding. Credential and override headers remain forbidden.
 - **Long-session inspection**: Return explicitly partial recent pages and avoid full JSONL scans for retained calls. Keep validated operation templates on approval refusals and mark conflicting approval ownership as unknown on both sides.
 - **Diagnostic file writes**: Batch complete JSONL lines within the existing queue and segment limits. Coalesce overload losses before shutdown and warn without logging paths or replaying work.

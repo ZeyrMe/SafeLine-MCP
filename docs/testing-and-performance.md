@@ -117,6 +117,13 @@ admission, accounting and output isolation. `tests/e2e/feedback.e2e.test.ts` exe
 modes with memory logging over all five STDIO revisions and repeats the modern revision with logging
 off. It covers unavailable discovery, absent evidence and upstream request counts.
 
+For real client, model and UI checks use the [offline acceptance guide](client-acceptance.md).
+`tests/e2e/client-fixture.e2e.test.ts` drives the same launcher with raw STDIO, separately checking
+accept, decline and unavailable Form behavior in both modes. It also checks the resource tail,
+business failure, operation chain, public draft and exact final request counters. This regression
+requires no external client, account, model or live SafeLine instance. Record actual client versions,
+model settings, observed limits and any untested UI separately in the handoff.
+
 ### Performance gates
 
 `check` runs `corepack pnpm run test:performance` after coverage exits. This rebuilds the CLI and

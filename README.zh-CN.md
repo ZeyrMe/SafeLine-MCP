@@ -89,12 +89,10 @@ claude mcp add safeline \
 {
   "context_servers": {
     "safeline": {
-      "command": {
-        "path": "npx",
-        "args": ["-y", "@zeyrme/safeline-mcp", "--url", "https://waf.example.com:9443"],
-        "env": {
-          "SAFELINE_TOKEN": "<your-safeline-api-token>"
-        }
+      "command": "npx",
+      "args": ["-y", "@zeyrme/safeline-mcp", "--url", "https://waf.example.com:9443"],
+      "env": {
+        "SAFELINE_TOKEN": "<your-safeline-api-token>"
       }
     }
   }
@@ -318,8 +316,10 @@ EOF 和连接清理约束；活跃 handler 使用当前请求的取消信号。�
 
 批准仅允许尝试这一个操作，不代表上游成功或可回滚。派发后超时或取消仍可能保留既有
 `dispatched_unknown` / `response_discarded` 不确定性，不能盲目重放写入。审批事件只保留固定的
-生命周期事实，不记录表单、参数或 state；不会增加远程服务传输。协议夹具不等于真实人类 UI，
-也不能证明响应一定来自真人；Codex/PI/Zed 的实际交互兼容仍未验证。需要强制保证时使用 `required`。
+生命周期事实，不记录表单、参数或 state；不会增加远程服务传输。必须确认时使用 `required`。
+客户端没有声明 Form 能力时，`required` 会以 `approval_unavailable` 阻断
+`full` 级操作，这不代表真人拒绝。自动响应也不证明真人同意。依赖客户端界面前，请先做
+[离线验收](docs/client-acceptance.md)。
 
 ## 有界输出资源
 
@@ -360,8 +360,8 @@ HTML/XML/SVG 仅作为纯文本处理。PNG 支持保守子集：有界、非交
 
 原生 MCP Resources 复用同一存储和授权，不枚举动态私有资源。协商版本为 `2025-06-18` 及以上时，
 结果中还会附带 `resource_link` 块。标准 `resources/read` 仅完整返回不超过
-1,024 字节的资源；较大资源明确引导使用分块读取工具，不扩展标准 range 参数。SDK/wire 兼容不代表
-真实助手会跟随引用或渲染媒体；Codex/PI/Zed 资源 UI 与模型主动读取尚未验证。
+1,024 字节的资源；较大资源明确引导使用分块读取工具，不扩展标准 range 参数。即使客户端不展示
+`resource_link`，模型也可以使用资源表和分块读取工具。请[分别验证读取能力和界面呈现](docs/client-acceptance.md)。
 
 ---
 
