@@ -256,6 +256,7 @@ npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443 --codemode=false
 
 ### 请求与结果语义
 
+- 两种模式都按声明类型传入 `query` 和 `headers`。例如，**仅当接口分别声明了整数数组和 JSON 对象时**，可传 `query: { ids: [1, 2] }, headers: { "X-Options": { enabled: true } }`。宿主负责校验并编码一次，不要预编码、对对象先做 `JSON.stringify`，也不要传入凭据或覆盖请求行为的 Header。
 - Code Mode 的 `safeline.request()` 成功时仍返回 `{ data: <上游正文> }`；传统工具仍以 `value` 保存上游正文。空数组、`null`、零、`false`、`201`、`204` 与 `206` 都保持成功结果，不推测为业务失败。
 - Code Mode 的 `requestCount` 统计获准进入执行队列的 `safeline.request()` 调用。传统模式的业务操作成功时该值为 `1`，`feedback` 等本地工具省略该字段。`httpAttempts` 统计实际 HTTP 尝试次数，包含重试。本地校验或权限检查拒绝时不派发业务请求。只有符合条件的 GET 请求会在同一实例、相同权限下自动重试。
 - 错误包含有界的 `source`、`stage`、`dispatch`（`not-dispatched`、`dispatched`、`unknown`）、`outcome` 和 `retry` 事实，以及实际观察到的 HTTP 状态和选定上游诊断。`outcome: "unknown"` 不代表写入失败或已回滚；`retry.replay: "unsafe"` 表示不得盲目重放。重试建议本身不会执行请求。

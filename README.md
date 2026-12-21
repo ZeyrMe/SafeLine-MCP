@@ -260,6 +260,7 @@ Shared schemas can accept arguments that only some instances support, so a call 
 
 ### Request & Result Semantics
 
+- Pass `query` and `headers` as typed values in both modes. For instance, **only if declared** as an integer array and a JSON object respectively, use `query: { ids: [1, 2] }, headers: { "X-Options": { enabled: true } }`. The host validates and encodes them once. Do not pre-encode, `JSON.stringify` the object or supply credentials or override headers.
 - Code Mode preserves `safeline.request()` success as `{ data: <upstream body> }`; conventional tools preserve it as `value`. Empty arrays, `null`, zero, `false`, `201`, `204`, and `206` remain successful results rather than inferred business failures.
 - `requestCount` counts admitted `safeline.request()` calls in Code Mode. A successful conventional API operation reports `1`. Local tools such as `feedback` omit the field. `httpAttempts` counts actual HTTP attempts, including retries. Local validation and permission rejections dispatch no business request. Only eligible GET requests can retry automatically, on the same instance with the same permissions.
 - Failures expose bounded `source`, `stage`, `dispatch` (`not-dispatched`, `dispatched`, or `unknown`), `outcome`, and `retry` facts, plus HTTP status and selected upstream diagnostics when observed. `outcome: "unknown"` does not prove a write failed or was rolled back; `retry.replay: "unsafe"` means do not blindly repeat it. Retry guidance never performs another request by itself.

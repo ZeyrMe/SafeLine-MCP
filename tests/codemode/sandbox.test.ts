@@ -11,7 +11,10 @@ import {
   WorkerPool,
 } from "../../src/codemode/sandbox.js";
 import { localExecutionError } from "../../src/execution/results.js";
+import { buildOpenApiIndex } from "../../src/openapi/converter.js";
 import { ResourceStore } from "../../src/resources/store.js";
+import { RequestGuardError, validateAndPrepareRequest } from "../../src/security/request-guard.js";
+import { resolveWhitelistTier } from "../../src/security/whitelist.js";
 import type {
   ApiCatalog,
   ApiOperation,
@@ -628,10 +631,81 @@ describe("execute sandbox", () => {
     const declarations = getExecuteDeclarations();
     expect(declarations).toContain("safeline");
     expect(declarations).toContain("request");
+    expect(declarations).toContain("headers?: Record<string, unknown>");
+    expect(declarations).toContain("query?: Record<string, unknown>");
+    expect(declarations).toContain("Do not JSON.stringify");
     expect(declarations).toContain("runtime");
     expect(declarations).toContain("sleep");
     expect(declarations).toContain("budget");
     expect(declarations).not.toContain("schema");
+  });
+
+  it("passes typed guest headers to the guard for validation and single encoding", async () => {
+    const parameters = [
+      { in: "query", name: "filter", schema: { type: "string" } },
+      { in: "header", name: "X-Count", schema: { type: "integer" } },
+      { in: "header", name: "X-Ids", schema: { type: "array", items: { type: "integer" } } },
+      { in: "header", name: "X-Flags", explode: true, schema: { type: "object" } },
+      {
+        in: "header",
+        name: "X-Options",
+        content: { "application/json": { schema: { type: "object" } } },
+      },
+    ];
+    const index = await buildOpenApiIndex(
+      { openapi: "3.1.0", paths: { "/api/open/site": { get: { parameters } } } },
+      { resolveTier: resolveWhitelistTier },
+    );
+    const rejected: string[] = [];
+    const result = await runExecuteSandbox({
+      instanceName: "test",
+      code: `
+        const send = headers => safeline.request({
+          method: "GET", path: "/api/open/site", query: { filter: "a&b" }, headers
+        });
+        const options = { ids: [1, 2] };
+        const response = await send({
+          "X-Count": 2, "X-Ids": [1, 2], "X-Flags": { active: true }, "X-Options": options
+        });
+        for (const headers of [
+          { "X-Options": JSON.stringify(options) }, { "X-Unknown": true },
+          { "X-SLCE-API-TOKEN": "dummy" }, { Authorization: "dummy" }
+        ]) {
+          try { await send(headers); } catch { continue; }
+          throw new Error("Unexpectedly accepted header");
+        }
+        return response.data;
+      `,
+      executeRequest: async (request) => {
+        try {
+          const { query, headers } = validateAndPrepareRequest({
+            request,
+            index,
+            permission: "readonly",
+            allowedTierCheck: resolveWhitelistTier,
+          });
+          return { data: { query, headers } };
+        } catch (error) {
+          if (error instanceof RequestGuardError) rejected.push(error.code);
+          throw error;
+        }
+      },
+    });
+    expect(contentOf(result)["value"]).toEqual({
+      query: { filter: ["a%26b"] },
+      headers: {
+        "X-Count": "2",
+        "X-Ids": "1,2",
+        "X-Flags": "active=true",
+        "X-Options": '{"ids":[1,2]}',
+      },
+    });
+    expect(rejected).toEqual([
+      "SCHEMA_VALIDATION_FAILED",
+      "SCHEMA_VALIDATION_FAILED",
+      "FORBIDDEN_HEADER",
+      "FORBIDDEN_HEADER",
+    ]);
   });
 
   it("aborts a late-settling host request and releases the slot", async () => {

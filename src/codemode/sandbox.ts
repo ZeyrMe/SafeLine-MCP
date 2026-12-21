@@ -64,8 +64,10 @@ const CATALOG_SIGNATURE =
   '(filter?: { query?: string; path?: string; category?: string; tag?: string; method?: string; tier?: "readonly" | "full"; offset?: number; limit?: number }): Promise<ApiCatalog>';
 const OPERATION_SIGNATURE = "(method: string, path: string): Promise<ApiOperation | null>";
 const SCHEMA_SIGNATURE = "(): Promise<SanitizedSchemaDocument>";
+const EXECUTE_DESCRIPTION =
+  "Use a search-verified method and concrete path. Pass declared query and header values as typed JS (scalars, arrays, objects); the host encodes them. Do not JSON.stringify JSON parameters or supply credentials/override headers. Omit body for GET.";
 const EXECUTE_SIGNATURE =
-  "(request: { method: string; path: string; query?: Record<string, unknown>; body?: unknown; headers?: Record<string, string>; requestApproval?: boolean }): Promise<{ data: unknown }>; // requestApproval asks the user; it never proves approval. Stop on refusal/error, never remove intent and retry. Calls above four wait in a bounded FIFO queue. Rejected requests throw Error with a sanitized `detail` object: kind/source/stage/dispatch/outcome/retry, plus HTTP/upstream facts when observed.";
+  "(request: { method: string; path: string; query?: Record<string, unknown>; body?: unknown; headers?: Record<string, unknown>; requestApproval?: boolean }): Promise<{ data: unknown }>; // requestApproval asks the user; it never proves approval. Stop on refusal/error, never remove intent and retry. Calls above four wait in a bounded FIFO queue. Rejected requests throw Error with a sanitized `detail` object: kind/source/stage/dispatch/outcome/retry, plus HTTP/upstream facts when observed.";
 const SLEEP_SIGNATURE = `(ms: number): Promise<void>; // Non-negative integer, 0-${MAX_WAIT_MS} ms. Bounded, cancellable host wait; not a background task.`;
 const BUDGET_SIGNATURE =
   "(): Promise<{ remainingTimeMs: number; remainingRequests: number; remainingResponseBytes: number; remainingWaitMs: number; remainingWaitCalls: number; maxConcurrentRequests: number; availableRequestSlots: number; remainingHostCalls: number }>; // Read-only snapshot, not a reservation or guarantee of upstream success.";
@@ -655,11 +657,7 @@ export function getExecuteDeclarations(): string {
     renderDeclarations({
       tools: [],
       globals: [
-        declarationTool(
-          EXECUTE_GLOBAL_NAME,
-          "Send one authorized SafeLine API request through the host client. Use a method/path verified by search, optionally with query, body, and headers.",
-          EXECUTE_SIGNATURE,
-        ),
+        declarationTool(EXECUTE_GLOBAL_NAME, EXECUTE_DESCRIPTION, EXECUTE_SIGNATURE),
         declarationTool(
           SLEEP_GLOBAL_NAME,
           "Wait between bounded samples without Node timers. Reservations count against the execution and wait budgets; parallel waits share that budget.",
@@ -758,8 +756,7 @@ function createExecuteGlobal(
   const queue = new RequestQueue(maxConcurrency, runtime);
   return {
     name: EXECUTE_GLOBAL_NAME,
-    description:
-      "Send one authorized SafeLine API request through the host client. Use a method/path verified by search, optionally with query, body, and headers.",
+    description: EXECUTE_DESCRIPTION,
     signature: EXECUTE_SIGNATURE,
     execute: async (request, context) => {
       const facts = runtime.admitRequest();
