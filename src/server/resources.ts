@@ -1,5 +1,4 @@
 import { Buffer } from "node:buffer";
-import { performance } from "node:perf_hooks";
 
 import {
   type ContentBlock,
@@ -9,17 +8,11 @@ import {
 } from "@modelcontextprotocol/server";
 
 import type { InstanceManager } from "../instances/manager.js";
-import {
-  endCall,
-  recordOutput,
-  recordResource,
-  startCall,
-  type CallScope,
-  type SessionScope,
-} from "../observability/context.js";
+import { recordResource, type SessionScope } from "../observability/context.js";
 import type { ResourceChunk, ResourceReference } from "../resources/contracts.js";
 import type { ResourceSession } from "../resources/store.js";
 import { redactTextDetailed, type SecretRef } from "../security/redaction-policy.js";
+import { beginCall, finishCall, recordTextOutput } from "./call-lifecycle.js";
 
 /** `resource_link` became normative in this revision; earlier revisions have no such content. */
 const RESOURCE_LINK_MIN_REVISION = "2025-06-18";
@@ -34,16 +27,6 @@ type ResourceErrorCode =
 export interface ResourceErrorInfo {
   readonly code: ResourceErrorCode;
   readonly message: string;
-}
-
-interface ObservedResourceCall {
-  readonly scope: CallScope;
-  readonly startedAtMs: number;
-}
-
-function beginResourceCall(session: SessionScope, toolName: string): ObservedResourceCall {
-  const started = startCall(session, toolName);
-  return { scope: started.scope, startedAtMs: performance.now() };
 }
 
 function isAbortError(error: unknown): boolean {
@@ -201,21 +184,6 @@ function nativeContents(chunk: ResourceChunk): readonly NativeResourceContents[]
   }
 }
 
-/**
- * `output.end` measures the logical MCP payload (resources result or protocol
- * error object), not the JSON-RPC envelope or any content invented after a
- * failure. Callers must pass exactly what the handler will deliver.
- */
-function recordResourceOutput(call: ObservedResourceCall, payload: unknown): void {
-  const text = JSON.stringify(payload);
-  recordOutput(call.scope, {
-    truncated: false,
-    dropped: false,
-    outputBytes: Buffer.byteLength(text, "utf8"),
-    outputChars: text.length,
-  });
-}
-
 function resourceUnavailable(): Error {
   const error = new Error("Resource unavailable");
   Object.defineProperty(error, "code", { value: "resource_unavailable" });
@@ -235,18 +203,6 @@ export function assertSafeChunkData(chunk: ResourceChunk, secrets: readonly Secr
   }
 }
 
-function finishResourceCall(
-  call: ObservedResourceCall,
-  outcome: "success" | "failure" | "cancelled",
-): void {
-  endCall(call.scope, {
-    tool: "resources_read",
-    outcome,
-    isError: outcome !== "success",
-    startedAtMs: call.startedAtMs,
-  });
-}
-
 /**
  * Native resources are private and dynamic: enumeration is intentionally empty,
  * and reads accept only the base URI with no range extension. Reads larger than
@@ -264,7 +220,7 @@ export function installResourceHandlers(
     resourceTemplates: [],
   }));
   server.setRequestHandler("resources/read", async (request, ctx) => {
-    const call = beginResourceCall(sessionScope, "resources_read");
+    const call = beginCall(sessionScope, "resources_read");
     try {
       const chunk = session.readNative(request.params.uri, ctx.mcpReq.signal, (fact) =>
         recordResource(call.scope, fact),
@@ -272,8 +228,8 @@ export function installResourceHandlers(
       assertSafeChunkData(chunk, secrets);
       const contents = nativeContents(chunk);
       const result = { contents: [...contents] };
-      recordResourceOutput(call, result);
-      finishResourceCall(call, "success");
+      recordTextOutput(call, JSON.stringify(result), false);
+      finishCall(call, "success", false);
       return result;
     } catch (error) {
       const info = describeResourceError(error);
@@ -282,8 +238,8 @@ export function installResourceHandlers(
         message: info.message,
         data: { code: info.code },
       };
-      recordResourceOutput(call, payload);
-      finishResourceCall(call, info.code === "aborted" ? "cancelled" : "failure");
+      recordTextOutput(call, JSON.stringify(payload), false);
+      finishCall(call, info.code === "aborted" ? "cancelled" : "failure", true);
       throw new ProtocolError(ProtocolErrorCode.InvalidParams, info.message, {
         code: info.code,
       });

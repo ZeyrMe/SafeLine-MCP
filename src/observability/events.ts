@@ -1,4 +1,4 @@
-import type { ApprovalDecision, ApprovalMode } from "../approval/contracts.js";
+import type { ApprovalDecision, ApprovalMode } from "../approval/policy-types.js";
 import type { DispatchState, ExecutionSource, ExecutionStage } from "../execution/results.js";
 import type { ResourceFact } from "../resources/contracts.js";
 import type { HttpMethod } from "../types/contracts.js";

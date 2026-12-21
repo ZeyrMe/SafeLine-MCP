@@ -16,7 +16,7 @@ import {
   isApiExecutionError,
   localExecutionError,
 } from "../execution/results.js";
-import type { OperationDelivery } from "../observability/events.js";
+import { type DeliveryObserver, notifyDelivery } from "../observability/context.js";
 import type { ResourceChunk, ResourceObserver } from "../resources/contracts.js";
 import type { ResourceSession } from "../resources/store.js";
 import {
@@ -384,15 +384,6 @@ export class WorkerPool {
 }
 
 const globalWorkerPool = new WorkerPool(MAX_GLOBAL_WORKERS);
-
-type DeliveryObserver = (delivery: OperationDelivery) => void;
-function notifyDelivery(observer: DeliveryObserver | undefined, delivery: OperationDelivery): void {
-  try {
-    observer?.(delivery);
-  } catch {
-    /* Observability cannot change execution. */
-  }
-}
 
 interface ExecuteRequestResponse {
   readonly observeDelivery?: DeliveryObserver;

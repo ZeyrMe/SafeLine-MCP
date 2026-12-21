@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **MCP session ownership**: Shares connection setup, approval continuation and call accounting between adapters. Approval policy types no longer depend on execution or request contracts. Tool names, permission defaults and dependencies are unchanged.
 - **Code Mode Runtime**: Updates `@earendil-works/pi-codemode` to 1.8.0. Guest scripts can declare local `tools` and `console` bindings without colliding with wrapper parameters.
 - **Split MCP SDK Packages**: Replaces the production v1 SDK with `@modelcontextprotocol/server@2.5.0`, uses `@modelcontextprotocol/client@2.5.0` for tests, and removes the obsolete HeadersInit shim. Code Mode schemas use Zod objects; dynamic conventional schemas and host validation remain authoritative. SDK protocol errors retain their error codes and pass through existing secret redaction. Refs #11.
 - **Lossless Parameter Validation**: Unknown query/header names and scalar/array mismatches are rejected consistently in both modes. Ambiguous numeric strings, arbitrary object coercion, unsupported collection/media forms, and non-JSON values no longer silently change representation. Existing legal request forms, default-deny authorization, pinned origins, whitelists, and output budgets remain in place. See the README compatibility notes. Refs #22.

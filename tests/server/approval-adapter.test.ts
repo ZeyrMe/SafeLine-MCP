@@ -13,8 +13,14 @@ import {
 } from "@modelcontextprotocol/server";
 import { describe, expect, it } from "vitest";
 import type { ApprovalChannel, ApprovalForm } from "../../src/approval/contracts.js";
+import { parseCliArgs } from "../../src/cli/config.js";
 import { isApiExecutionError, localExecutionError } from "../../src/execution/results.js";
+import { InstanceManager } from "../../src/instances/manager.js";
+import type { RuntimeEvent } from "../../src/observability/events.js";
+import { EventRecorder } from "../../src/observability/record.js";
 import { ApprovalConnection, type ApprovalWork } from "../../src/server/approval.js";
+import { operationWork } from "../../src/server/call-lifecycle.js";
+import { prepareConnection } from "../../src/server/connection.js";
 import { ToolCallTracker } from "../../src/server/tool-call-tracker.js";
 
 const FORM: ApprovalForm = {
@@ -674,6 +680,94 @@ function createDirect(options: { readonly testLogicalTimeoutMs?: number } = {}):
 }
 
 describe("ApprovalConnection modern requestState lifecycle", () => {
+  it("isolates probes and records each call once even when the delivery observer throws", async () => {
+    const events: RuntimeEvent[] = [];
+    const recorder = new EventRecorder({ sinks: [(event) => void events.push(event)] });
+    const config = parseCliArgs(["--url", "https://fixture.invalid"], {
+      SAFELINE_TOKEN: "fixture",
+    });
+    const manager = new InstanceManager(config.instances, { recorder });
+    const callTracker = new ToolCallTracker();
+    const deliveries: string[] = [];
+    const works: ApprovalWork[] = [];
+    function open(mode: "codemode" | "conventional") {
+      const connection = prepareConnection(manager, { callTracker }, mode);
+      const server = new Server(connection.identity, connection.settings);
+      const host = connection.attach(server);
+      const run = (ctx: ServerContext) =>
+        host.calls.run(() =>
+          host.runOperation(
+            ctx,
+            { name: "execute", arguments: {} },
+            () => failure("rejected"),
+            async (call, channel, signal) => {
+              const accepted = await channel
+                .request("first", FORM, signal)
+                .then(isAccepted, () => false);
+              const result = accepted ? success({ ok: true }) : failure("closed");
+              const work = operationWork(call, result, {
+                observeDelivery: (delivery) => {
+                  deliveries.push(delivery);
+                  throw new Error("Delivery observer failed");
+                },
+              });
+              works.push(work);
+              return work;
+            },
+          ),
+        );
+      return { server, run, verify: connection.settings.requestState.verify };
+    }
+    const probe = open("codemode");
+    const live = open("conventional");
+    try {
+      const first = requireRound(await probe.run(directContext()));
+      const second = requireRound(await live.run(directContext()));
+      expect(events.map((event) => event.eventName)).toEqual(["call.start", "call.start"]);
+      expect(() => live.verify(first.requestState, directContext())).toThrow(/Invalid or expired/);
+      probe.server.onclose?.();
+      expect(() => probe.verify(first.requestState, directContext())).toThrow(/Invalid or expired/);
+      expect(live.verify(second.requestState, directContext())).toBe(second.requestState);
+      await waitFor(() => deliveries.length === 1, "probe abandonment");
+      const answer = directContext({
+        state: second.requestState,
+        responses: { [second.approvalId]: ACCEPT },
+      });
+      await expect(live.run(answer)).resolves.toEqual(success({ ok: true }));
+      for (const work of works) {
+        work.deliver();
+        work.abandon();
+      }
+      expect(deliveries).toEqual(["response_discarded", "output_submitted"]);
+      expect(events).toMatchObject([
+        { eventName: "call.start" },
+        { eventName: "call.start" },
+        { eventName: "call.end", callId: events[0]?.callId, outcome: "cancelled" },
+        { eventName: "output.end", callId: events[1]?.callId },
+        { eventName: "call.end", callId: events[1]?.callId, outcome: "success" },
+      ]);
+
+      const pending = requireRound(await live.run(directContext()));
+      const cancelled = directContext({
+        state: pending.requestState,
+        responses: { [pending.approvalId]: ACCEPT },
+        signal: AbortSignal.abort(),
+      });
+      await expect(live.run(cancelled)).resolves.toEqual(failure("rejected"));
+      await waitFor(() => deliveries.length === 3, "cancelled continuation");
+      expect(deliveries[2]).toBe("response_discarded");
+      expect(events.slice(5)).toMatchObject([
+        { eventName: "call.start" },
+        { eventName: "call.end", callId: events[5]?.callId, outcome: "cancelled" },
+      ]);
+    } finally {
+      probe.server.onclose?.();
+      live.server.onclose?.();
+      await callTracker.close();
+      await manager.close();
+    }
+  });
+
   it("never starts a cancelled call or accepts a cancelled continuation", async () => {
     const direct = createDirect();
     try {

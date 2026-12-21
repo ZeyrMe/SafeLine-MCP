@@ -1,5 +1,4 @@
 import { Buffer } from "node:buffer";
-import { performance } from "node:perf_hooks";
 
 import {
   type CallToolResult,
@@ -9,39 +8,23 @@ import {
 } from "@modelcontextprotocol/server";
 
 import type { ApprovalNotices } from "../approval/contracts.js";
-import {
-  CHAIN_QUERY_DESCRIPTION,
-  CHAIN_QUERY_SCHEMA,
-  ChainInspector,
-} from "../chains/inspector.js";
-import { type FormattedOutput, formatAndTruncateOutput } from "../codemode/output.js";
+import { CHAIN_QUERY_DESCRIPTION, CHAIN_QUERY_SCHEMA } from "../chains/inspector.js";
+import { formatAndTruncateOutput } from "../codemode/output.js";
 import { buildConventionalTools, type ConventionalToolDefinition } from "../conventional/tools.js";
 import { executionFailurePayload } from "../execution/results.js";
-import { FEEDBACK_DESCRIPTION, FEEDBACK_SCHEMA, FeedbackDrafts } from "../feedback/draft.js";
+import { FEEDBACK_DESCRIPTION, FEEDBACK_SCHEMA } from "../feedback/draft.js";
 import type { InstanceManager } from "../instances/manager.js";
+import { recordResource } from "../observability/context.js";
+import { readEventTermination } from "../observability/events.js";
 import {
-  type CallScope,
-  endCall,
-  recordOutput,
-  recordResource,
-  type SessionScope,
-  startCall,
-  toEventTermination,
-} from "../observability/context.js";
-import type { LocalEventReader } from "../observability/event-reader.js";
-import { type EventTermination, readEventTermination } from "../observability/events.js";
-import { PACKAGE_VERSION } from "../version.js";
-import { ApprovalConnection, type ApprovalWork, isAbandonedApproval } from "./approval.js";
-import {
-  assertSafeChunkData,
-  attachResourceLifecycle,
-  createResourceSession,
-  describeResourceError,
-  installResourceHandlers,
-  resourceLinkBlocks,
-} from "./resources.js";
-import { observeSession } from "./session-events.js";
-import { ToolCallTracker } from "./tool-call-tracker.js";
+  beginCall,
+  failCall,
+  finishCall,
+  operationWork,
+  recordTextOutput,
+} from "./call-lifecycle.js";
+import { type ConnectionOptions, prepareConnection } from "./connection.js";
+import { assertSafeChunkData, describeResourceError, resourceLinkBlocks } from "./resources.js";
 
 const MAX_CONCURRENT_TOOL_CALLS = 4;
 const MAX_QUEUED_TOOL_CALLS = 32;
@@ -49,113 +32,12 @@ const TOOL_QUEUE_WAIT_TIMEOUT_MS = 30_000;
 const MAX_TOOL_ARGUMENT_BYTES = 4 * 1024 * 1024;
 const MAX_TOOL_ERROR_CHARS = 4_000;
 
-interface ObservedCall {
-  readonly scope: CallScope;
-  readonly tool: string;
-  readonly startedAtMs: number;
-}
-
-function beginCall(session: SessionScope, toolName: string, instanceId?: string): ObservedCall {
-  const started = startCall(session, toolName, instanceId);
-  return {
-    scope: started.scope,
-    tool: started.tool,
-    startedAtMs: performance.now(),
-  };
-}
-
-function finishCall(
-  call: ObservedCall,
-  outcome: "success" | "failure" | "cancelled",
-  isError: boolean,
-  termination?: EventTermination,
-): void {
-  endCall(call.scope, {
-    tool: call.tool,
-    outcome,
-    isError,
-    startedAtMs: call.startedAtMs,
-    ...(termination === undefined ? {} : { termination: toEventTermination(termination) }),
-  });
-}
-
-function recordTextOutput(call: ObservedCall, text: string, truncated: boolean): void {
-  recordOutput(call.scope, {
-    truncated,
-    dropped: false,
-    outputBytes: Buffer.byteLength(text, "utf8"),
-    outputChars: text.length,
-  });
-}
-
-/** An error result is a real delivered output: record it before ending the call. */
-function failCall(
-  call: ObservedCall,
-  outcome: "failure" | "cancelled",
-  result: CallToolResult,
-): CallToolResult {
-  const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-  recordTextOutput(call, text, false);
-  finishCall(call, outcome, true);
-  return result;
-}
-
-function operationWork(
-  call: ObservedCall,
-  result: CallToolResult,
-  formatted?: FormattedOutput,
-  observeDelivery?: (
-    delivery: "bridge_submitted" | "output_submitted" | "response_discarded",
-  ) => void,
-  termination?: Parameters<typeof toEventTermination>[0],
-): ApprovalWork {
-  let completed = false;
-  return {
-    result,
-    deliver() {
-      if (completed) return;
-      completed = true;
-      observeDelivery?.(result.isError === true ? "response_discarded" : "output_submitted");
-      const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-      recordTextOutput(call, text, formatted?.structuredContent["truncated"] === true);
-      const failed = result.isError === true;
-      const structured = result.structuredContent;
-      finishCall(
-        call,
-        formatted?.termination?.source === "cancellation"
-          ? "cancelled"
-          : failed
-            ? "failure"
-            : "success",
-        failed,
-        termination ??
-          readEventTermination(
-            typeof structured === "object" && structured !== null && "termination" in structured
-              ? structured["termination"]
-              : formatted?.termination,
-          ),
-      );
-    },
-    abandon() {
-      if (completed) return;
-      completed = true;
-      observeDelivery?.("response_discarded");
-      finishCall(call, "cancelled", true);
-    },
-  };
-}
-
-export interface CreateConventionalMcpServerOptions {
-  readonly eventReader?: LocalEventReader;
-  readonly version?: string;
+export interface CreateConventionalMcpServerOptions extends ConnectionOptions {
   readonly maxConcurrentCalls?: number;
   readonly maxQueuedCalls?: number;
   readonly queueWaitTimeoutMs?: number;
   /** When false, operation tool results are not offloaded into resources. */
   readonly outputResources?: boolean;
-  readonly callTracker?: ToolCallTracker;
-  /** Event id of this process's `process.start`, used as the session's causal parent. */
-  readonly processStartEventId?: string;
 }
 
 interface ParsedToolArguments {
@@ -258,23 +140,14 @@ export function createConventionalMcpServer(
   manager: InstanceManager,
   options: CreateConventionalMcpServerOptions = {},
 ): Server {
-  const calls = options.callTracker ?? new ToolCallTracker();
   const tools = buildConventionalTools(manager.getOperationSnapshots(), manager.secrets);
-  if (tools.some((definition) => definition.name === ARTIFACTS_READ_TOOL.name)) {
-    throw new Error(`Conventional tool name collision: ${ARTIFACTS_READ_TOOL.name}`);
-  }
-  for (const fixed of [INSTANCES_TOOL, ARTIFACTS_READ_TOOL, CHAIN_TOOL, FEEDBACK_TOOL]) {
+  const fixedTools = [INSTANCES_TOOL, ARTIFACTS_READ_TOOL, CHAIN_TOOL, FEEDBACK_TOOL];
+  for (const fixed of fixedTools) {
     if (tools.some((definition) => definition.name === fixed.name)) {
       throw new Error(`Conventional tool name collision: ${fixed.name}`);
     }
   }
-  const publishedTools = [
-    INSTANCES_TOOL,
-    ARTIFACTS_READ_TOOL,
-    CHAIN_TOOL,
-    FEEDBACK_TOOL,
-    ...tools.map(toMcpTool),
-  ];
+  const publishedTools = [...fixedTools, ...tools.map(toMcpTool)];
   const toolDefinitions = new Map<string, ConventionalToolDefinition>();
   for (const definition of tools) {
     toolDefinitions.set(definition.name, definition);
@@ -285,59 +158,31 @@ export function createConventionalMcpServer(
     waitTimeoutMs: options.queueWaitTimeoutMs ?? TOOL_QUEUE_WAIT_TIMEOUT_MS,
   });
 
-  const approvals = new ApprovalConnection({ callTracker: calls });
-  const server = new Server(
-    {
-      name: "safeline-mcp",
-      version: options.version ?? PACKAGE_VERSION,
-    },
-    {
-      openTelemetry: false,
-      inputRequired: { legacyShim: false },
-      requestState: { verify: (state, ctx) => approvals.verifyState(state, ctx) },
-      capabilities: {
-        tools: {},
-      },
-      instructions: buildConventionalInstructions(manager, tools.length),
-    },
-  );
-  const session = observeSession(
-    server,
-    manager.recorder,
-    "conventional",
-    options.processStartEventId,
-  );
-  const chains = new ChainInspector(manager, session, options.eventReader);
-  const drafts = new FeedbackDrafts(manager, session, options.eventReader);
-  const resourceSession = createResourceSession(manager);
-  const previousClose = server.onclose;
-  server.onclose = () => {
-    try {
-      previousClose?.call(server);
-    } finally {
-      chains.close();
-      drafts.close();
-      approvals.close();
-    }
-  };
-  attachResourceLifecycle(server, resourceSession);
-  installResourceHandlers(server, resourceSession, session, manager.secretRefs);
+  const connection = prepareConnection(manager, options, "conventional");
+  const server = new Server(connection.identity, {
+    ...connection.settings,
+    capabilities: { tools: {} },
+    instructions: buildConventionalInstructions(manager, tools.length),
+  });
+  const host = connection.attach(server);
 
   server.setRequestHandler("tools/list", async () => ({
     tools: publishedTools,
   }));
 
   server.setRequestHandler("tools/call", async (request, ctx) =>
-    calls.run(async () => {
+    host.calls.run(async () => {
       const name = request.params.name;
-      if (name === FEEDBACK_TOOL.name) {
-        const call = beginCall(session, name);
+      if (name === FEEDBACK_TOOL.name || name === CHAIN_TOOL.name) {
+        const call = beginCall(host.session, name);
         try {
-          approvals.rejectUnexpectedInput(ctx);
+          host.rejectUnexpectedInput(ctx);
           const args = request.params.arguments ?? {};
           checkArgumentSize(args);
           const value = await limiter.run(ctx.mcpReq.signal, () =>
-            drafts.draft(args, ctx.mcpReq.signal),
+            name === FEEDBACK_TOOL.name
+              ? host.drafts.draft(args, ctx.mcpReq.signal)
+              : host.chains.query(args, ctx.mcpReq.signal),
           );
           const formatted = formatAndTruncateOutput({
             instance: "local",
@@ -361,54 +206,18 @@ export function createConventionalMcpServer(
           );
         }
       }
-      if (name === CHAIN_TOOL.name) {
-        const call = beginCall(session, name);
-        try {
-          approvals.rejectUnexpectedInput(ctx);
-          const value = await limiter.run(ctx.mcpReq.signal, () =>
-            chains.query(request.params.arguments ?? {}, ctx.mcpReq.signal),
-          );
-          const formatted = formatAndTruncateOutput({
-            instance: "local",
-            mode: "tool",
-            ok: true,
-            value,
-            logs: [],
-            secrets: manager.secrets,
-          });
-          recordTextOutput(call, formatted.text, formatted.structuredContent["truncated"] === true);
-          finishCall(call, "success", false);
-          return {
-            content: [{ type: "text", text: formatted.text }],
-            structuredContent: formatted.structuredContent,
-          };
-        } catch (error) {
-          return failCall(call, "failure", buildToolErrorResult(undefined, error, manager.secrets));
-        }
-      }
       if (name === "instances") {
-        const call = beginCall(session, "instances");
-        try {
-          approvals.rejectUnexpectedInput(ctx);
-        } catch (error) {
-          return failCall(call, "failure", buildToolErrorResult(undefined, error, manager.secrets));
-        }
-        const structured = { instances: manager.getStatuses() };
-        const text = JSON.stringify(structured);
-        recordTextOutput(call, text, false);
-        finishCall(call, "success", false);
-        return {
-          content: [{ type: "text", text }],
-          structuredContent: structured,
-        };
+        return host.listInstances(ctx, (error) =>
+          buildToolErrorResult(undefined, error, manager.secrets),
+        );
       }
 
       if (name === ARTIFACTS_READ_TOOL.name) {
-        const call = beginCall(session, ARTIFACTS_READ_TOOL.name);
+        const call = beginCall(host.session, ARTIFACTS_READ_TOOL.name);
         let resolvedInstance: string;
         let args: ParsedArtifactsReadArguments;
         try {
-          approvals.rejectUnexpectedInput(ctx);
+          host.rejectUnexpectedInput(ctx);
           args = parseArtifactsReadArguments(request.params.arguments);
           resolvedInstance = manager.resolveInstanceName(args.instance);
         } catch (error) {
@@ -420,7 +229,7 @@ export function createConventionalMcpServer(
         }
         try {
           const chunk = await limiter.run(ctx.mcpReq.signal, async () =>
-            resourceSession.read(
+            host.resourceSession.read(
               resolvedInstance,
               args.uri,
               args.offset,
@@ -469,7 +278,7 @@ export function createConventionalMcpServer(
 
       const definition = toolDefinitions.get(name);
       if (definition === undefined) {
-        const call = beginCall(session, "unknown");
+        const call = beginCall(host.session, "unknown");
         return failCall(
           call,
           "failure",
@@ -478,104 +287,92 @@ export function createConventionalMcpServer(
       }
 
       const raw = request.params.arguments;
-      try {
-        return await approvals.run(
-          server,
-          ctx,
-          { name: definition.name, arguments: raw === undefined ? {} : raw },
-          async (channel, signal) => {
-            const call = beginCall(
-              session,
-              definition.name,
-              manager.getCallInstanceId(request.params.arguments),
-            );
-            let resolvedInstance: string | undefined;
-            let args: ParsedToolArguments;
-            try {
-              args = parseToolArguments(raw);
-            } catch (error) {
-              return operationWork(
-                call,
-                buildToolErrorResult(undefined, error, manager.secrets),
-                undefined,
-                undefined,
-                { kind: "invalid_tool_arguments", source: "local", stage: "validation" },
-              );
-            }
-            try {
-              resolvedInstance = manager.resolveInstanceName(args.instance);
-              const result = await limiter.run(signal, () =>
-                manager.executeOperation(
-                  resolvedInstance,
-                  definition.operationKey,
-                  {
-                    ...(args.path === undefined ? {} : { path: args.path }),
-                    ...(args.query === undefined ? {} : { query: args.query }),
-                    ...(args.headers === undefined ? {} : { headers: args.headers }),
-                    bodyProvided: args.bodyProvided,
-                    ...(args.bodyProvided ? { body: args.body } : {}),
-                    ...(args.requestApproval === undefined
-                      ? {}
-                      : { requestApproval: args.requestApproval }),
-                  },
-                  signal,
-                  undefined,
-                  call.scope,
-                  channel,
-                ),
-              );
-              const formatted = formatAndTruncateOutput({
-                instance: resolvedInstance,
-                mode: "tool",
-                ok: true,
-                value: result.data,
-                logs: [],
-                requestCount: 1,
-                httpAttempts: result.httpAttempts,
-                ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
-                secrets: manager.secrets,
-                ...channel.notices(),
-                ...(options.outputResources === false
-                  ? {}
-                  : {
-                      resources: {
-                        session: resourceSession,
-                        instance: resolvedInstance,
-                        signal,
-                        observe: (fact: Parameters<typeof recordResource>[1]) =>
-                          recordResource(call.scope, fact),
-                      },
-                    }),
-              });
-              return operationWork(
-                call,
+      return host.runOperation(
+        ctx,
+        { name: definition.name, arguments: raw === undefined ? {} : raw },
+        (error) => buildToolErrorResult(undefined, error, manager.secrets),
+        async (call, channel, signal) => {
+          let resolvedInstance: string | undefined;
+          let args: ParsedToolArguments;
+          try {
+            args = parseToolArguments(raw);
+          } catch (error) {
+            return operationWork(call, buildToolErrorResult(undefined, error, manager.secrets), {
+              termination: { kind: "invalid_tool_arguments", source: "local", stage: "validation" },
+            });
+          }
+          try {
+            resolvedInstance = manager.resolveInstanceName(args.instance);
+            const result = await limiter.run(signal, () =>
+              manager.executeOperation(
+                resolvedInstance,
+                definition.operationKey,
                 {
-                  content: [
-                    { type: "text", text: formatted.text },
-                    ...resourceLinkBlocks(server, formatted.structuredContent),
-                  ],
-                  structuredContent: formatted.structuredContent,
+                  ...(args.path === undefined ? {} : { path: args.path }),
+                  ...(args.query === undefined ? {} : { query: args.query }),
+                  ...(args.headers === undefined ? {} : { headers: args.headers }),
+                  bodyProvided: args.bodyProvided,
+                  ...(args.bodyProvided ? { body: args.body } : {}),
+                  ...(args.requestApproval === undefined
+                    ? {}
+                    : { requestApproval: args.requestApproval }),
                 },
-                formatted,
-                result.observeDelivery,
-              );
-            } catch (error) {
-              return operationWork(
-                call,
-                buildToolErrorResult(resolvedInstance, error, manager.secrets, channel.notices()),
-              );
-            }
-          },
-        );
-      } catch (error) {
-        const result = buildToolErrorResult(undefined, error, manager.secrets);
-        if (isAbandonedApproval(error)) return result;
-        return failCall(
-          beginCall(session, definition.name),
-          ctx.mcpReq.signal.aborted ? "cancelled" : "failure",
-          result,
-        );
-      }
+                signal,
+                undefined,
+                call.scope,
+                channel,
+              ),
+            );
+            const formatted = formatAndTruncateOutput({
+              instance: resolvedInstance,
+              mode: "tool",
+              ok: true,
+              value: result.data,
+              logs: [],
+              requestCount: 1,
+              httpAttempts: result.httpAttempts,
+              ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
+              secrets: manager.secrets,
+              ...channel.notices(),
+              ...(options.outputResources === false
+                ? {}
+                : {
+                    resources: {
+                      session: host.resourceSession,
+                      instance: resolvedInstance,
+                      signal,
+                      observe: (fact: Parameters<typeof recordResource>[1]) =>
+                        recordResource(call.scope, fact),
+                    },
+                  }),
+            });
+            return operationWork(
+              call,
+              {
+                content: [
+                  { type: "text", text: formatted.text },
+                  ...resourceLinkBlocks(server, formatted.structuredContent),
+                ],
+                structuredContent: formatted.structuredContent,
+              },
+              {
+                observeDelivery: result.observeDelivery,
+                cancelled: formatted.termination?.source === "cancellation",
+                termination: readEventTermination(
+                  "termination" in formatted.structuredContent
+                    ? formatted.structuredContent["termination"]
+                    : formatted.termination,
+                ),
+              },
+            );
+          } catch (error) {
+            return operationWork(
+              call,
+              buildToolErrorResult(resolvedInstance, error, manager.secrets, channel.notices()),
+            );
+          }
+        },
+      );
     }),
   );
 

@@ -830,9 +830,14 @@ describe("conventional MCP server", () => {
       });
       expect(third.isError).toBe(true);
       expect(errorMessage(third)).toContain("queue full");
-      const feedback = await ctx.client.callTool({ name: "feedback", arguments: { kind: "bug" } });
-      expect(feedback.isError).toBe(true);
-      expect(errorMessage(feedback)).toContain("queue full");
+      for (const local of [
+        { name: "feedback", arguments: { kind: "bug" } },
+        { name: "operation_chain", arguments: { action: "list" } },
+      ]) {
+        const rejected = await ctx.client.callTool(local);
+        expect(rejected.isError).toBe(true);
+        expect(errorMessage(rejected)).toContain("queue full");
+      }
 
       pending[0]?.resolve(successResponse());
       await expect.poll(() => pending.length).toBe(2);

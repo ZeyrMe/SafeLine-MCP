@@ -1,4 +1,4 @@
-import type { ApprovalMode } from "../approval/contracts.js";
+import type { ApprovalMode } from "../approval/policy-types.js";
 
 export type PermissionLevel = "readonly" | "full";
 

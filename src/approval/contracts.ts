@@ -3,7 +3,7 @@ import type { OperationScope } from "../observability/context.js";
 import type { ValidatedRequest } from "../security/request-guard.js";
 import type { SecretRef } from "../security/redaction-policy.js";
 
-export type ApprovalMode = "auto" | "required" | "off";
+export type { ApprovalDecision, ApprovalMode } from "./policy-types.js";
 
 /** Host facts; these fields are never accepted as an approval decision. */
 export interface ApprovalNotices {
@@ -62,14 +62,3 @@ export interface ApprovalLimits {
   readonly maxPendingBytes: number;
   readonly maxMessageChars: number;
 }
-
-export type ApprovalDecision =
-  | "accepted"
-  | "declined"
-  | "cancelled"
-  | "expired"
-  | "invalid_response"
-  | "client_error"
-  | "unavailable"
-  | "capacity"
-  | "display_unavailable";

@@ -34,6 +34,16 @@ These local calls and `instances` work without dispatching a business request. T
 share native MCP Resources. Only the host can read the internal [diagnostic report](#local-diagnostics-16)
 used to prepare a [public draft](#local-feedback-drafts-17).
 
+The responsibility split is the same in both modes:
+
+| Actor             | Owns                                                                                                                              | Does not establish                                                                           |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| User / operator   | Instance permissions, mandatory approval policy, Form decisions, review and submission of drafts                                  | A request succeeded remotely merely because it was approved                                  |
+| Model             | Discover schemas, choose operations and projections, interpret results, request confirmation and honor explicit diagnostic opt-in | Permission, an approval decision or safe replay of an unknown write                          |
+| MCP client        | Negotiate capabilities, present Forms and results, carry continuations                                                            | A human saw a prompt just because a protocol response exists                                 |
+| SafeLine MCP host | Validate the selected instance's contract, enforce policy, send requests, bound and redact local evidence                         | Domain-specific WAF analysis, durable audit, or independent verification of upstream effects |
+| SafeLine instance | Its live API definition and business effects                                                                                      | Permission to expose a new operation merely by declaring it                                  |
+
 ## Trust Boundaries
 
 ### STDIO Serving and Ownership
@@ -50,6 +60,15 @@ server, tool registrations, connection-scoped approvals, resource session, chain
 feedback service. Conventional mode also creates a call limiter. Repeated discovery reuses the probe.
 Fallback to `initialize` disposes of the probe and calls the factory again. Closing the probe releases
 its connection state while the process keeps the shared clients open.
+
+[Connection setup](../src/server/connection.ts) binds SDK options and continuation verification
+to one approval connection before registration. Attaching the SDK server installs session
+observation, native resources and the close chain. The two adapters keep their own registration,
+argument handling, public error shapes and scheduling. [Call lifecycle](../src/server/call-lifecycle.ts)
+shares start, logical payload accounting (including native resource reads) and terminal events.
+Work resumed after a Form reuses the original call. Delivery and abandonment are mutually exclusive;
+only final delivery records an output, never an intermediate approval response.
+
 The process observes the public wire transport's `close()` method, stdin EOF and signals, aborts
 initialization and requests, and awaits one cleanup promise for serving, clients and initialization.
 During initialization, the CLI stages opaque stdin bytes up to the SDK's default 10 MiB input
@@ -82,6 +101,9 @@ entry points retain their original guard and conventional operation-key check. T
 runs after those checks and before the final abort check and transport call. The manager owns
 `auto|required|off`; neither a guest intent nor a protocol adapter can relax required policy or
 add a whitelist entry. Tier is the actual validated operation tier, independent of HTTP method.
+The dependency-free [policy types](../src/approval/policy-types.ts) define modes and decisions.
+Configuration and event types import those directly, not the approval channel's execution,
+observation and prepared-request contracts. The original approval module re-exports both types.
 
 The frozen snapshot contains the exact prepared method, resolved path, encoded query values,
 headers and body. Descriptor-based bounded traversal rejects accessors, proxies, non-JSON values,

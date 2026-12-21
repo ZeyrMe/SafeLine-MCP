@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import type { ApprovalDecision, ApprovalMode } from "../approval/contracts.js";
+import type { ApprovalDecision, ApprovalMode } from "../approval/policy-types.js";
 import type { ResourceFact } from "../resources/contracts.js";
 import type { HttpMethod } from "../types/contracts.js";
 import type {
@@ -467,6 +467,17 @@ export function recordHostDiagnostic(
 }
 
 const DELIVERED_OPERATIONS = new WeakSet<OperationScope>();
+
+export type DeliveryObserver = (delivery: OperationDelivery) => void;
+
+export function notifyDelivery(
+  observer: DeliveryObserver | undefined,
+  delivery: OperationDelivery,
+): void {
+  try {
+    observer?.(delivery);
+  } catch {}
+}
 
 /** Observes a host handoff only, never projection or consumption by the model. */
 export function recordOperationDelivery(scope: OperationScope, delivery: OperationDelivery): void {
