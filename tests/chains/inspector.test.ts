@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { ChainInspector, parseChainQuery } from "../../src/chains/inspector.js";
 import { InstanceManager } from "../../src/instances/manager.js";
-import { startSession, startCall, endCall, recordOutput } from "../../src/observability/context.js";
+import {
+  endApproval,
+  endCall,
+  endOperation,
+  recordOutput,
+  startApproval,
+  startCall,
+  startOperation,
+  startSession,
+} from "../../src/observability/context.js";
 import { LocalEventReader } from "../../src/observability/event-reader.js";
 import { MemoryEventBuffer } from "../../src/observability/memory.js";
 import { EventRecorder } from "../../src/observability/record.js";
@@ -357,6 +366,182 @@ describe("connection-owned chain inspector", () => {
       ).toBe("unavailable");
     } finally {
       await f.cleanup();
+    }
+  });
+  it("pins recent authorized pages across eviction without discarding older explicit queries", async () => {
+    const state = await fixture();
+    try {
+      for (let index = 0; index < 2100; index++) {
+        state.recorder.record({ eventName: "host.diagnostic", diagnostic: "sdk.warning" });
+      }
+      const previous = await state.call();
+      const latest = await state.call();
+      await state.call(["staging"]);
+      const query = { action: "list", instance: "prod", limit: 1 };
+      const first = await state.inspector.query(query);
+      expect(first).toMatchObject({ status: "partial", history: "recent_memory", hasMore: true });
+      expect(items(first)[0]?.["callId"]).toBe(latest);
+      expect(JSON.stringify(first)).not.toContain("staging");
+      const continuation = { ...query, cursor: first["nextCursor"] };
+      expect(typeof continuation.cursor).toBe("string");
+      startCall(state.session, "operation_chain");
+      await state.call();
+      const next = await state.inspector.query(continuation);
+      expect(items(next)[0]?.["callId"]).toBe(previous);
+      expect(next["hasMore"]).toBe(false);
+      for (const filter of [{ until: new Date().toISOString() }, { outcome: "partial" }]) {
+        const filtered = await state.inspector.query({ ...query, ...filter });
+        expect(filtered["history"]).toBeUndefined();
+        expect(filtered["status"]).toBe("partial");
+      }
+      const detail = await state.inspector.query({ action: "read", callId: latest });
+      expect(items(detail)[0]).toMatchObject({ serviceOutcome: "success", dispatch: "dispatched" });
+      const terminal = state.memory
+        .snapshot()
+        .find((event) => event.callId === latest && event.eventName === "operation.end");
+      if (terminal?.eventName !== "operation.end") throw new Error("Missing terminal");
+      state.memory.push({ ...terminal, outcome: "unknown" });
+      expect((await state.inspector.query(continuation))["status"]).toBe("unavailable");
+      const conflicted = await state.inspector.query({ action: "read", callId: latest });
+      expect(items(conflicted)[0]).toMatchObject({
+        serviceOutcome: "unknown",
+        completeness: "conflicted",
+      });
+      expect(state.requests()).toBe(4);
+    } finally {
+      await state.cleanup();
+    }
+  });
+  it("pages declined operations by their validated templates without dispatch", async () => {
+    const state = await fixture(20);
+    try {
+      for (let index = 0; index < 20; index++) {
+        state.recorder.record({ eventName: "host.diagnostic", diagnostic: "sdk.warning" });
+      }
+      const declined = [];
+      for (const path of ["/api/open/events", "/api/open/site/42"]) {
+        const { scope } = startCall(
+          state.session,
+          "execute",
+          state.manager.getCallInstanceId({ instance: "prod" }),
+        );
+        await expect(
+          state.manager.executeRequest(
+            "prod",
+            { method: "GET", path, requestApproval: true },
+            undefined,
+            undefined,
+            undefined,
+            scope,
+            {
+              sessionId: state.session.sessionId,
+              callId: scope.callId,
+              available: true,
+              failure: undefined,
+              request: async () => ({ action: "decline" }),
+              abort() {},
+              notice() {},
+              notices: () => ({}),
+            },
+          ),
+        ).rejects.toMatchObject({ detail: { kind: "approval_declined" } });
+        declined.push(scope.callId);
+      }
+      const query = { action: "list", limit: 1 };
+      const first = await state.inspector.query(query);
+      expect(first).toMatchObject({ history: "recent_memory", hasMore: true });
+      expect(items(first)[0]?.["callId"]).toBe(declined[1]);
+      const next = await state.inspector.query({ ...query, cursor: first["nextCursor"] });
+      expect(items(next)[0]?.["callId"]).toBe(declined[0]);
+      const detail = await state.inspector.query({ action: "read", callId: declined[1] });
+      expect(items(detail)[0]).toMatchObject({
+        operation: { path: "/api/open/site/{id}" },
+        dispatch: "not-dispatched",
+        approvals: [{ decision: "declined", consumed: false }],
+      });
+      expect(state.requests()).toBe(0);
+    } finally {
+      await state.cleanup();
+    }
+  });
+  it("quarantines both owners of a reused approval ID on individual lookups", async () => {
+    const state = await fixture();
+    try {
+      const instanceId = state.manager.getCallInstanceId({ instance: "prod" });
+      if (!instanceId) throw new Error("Missing fixture instance");
+      const calls = Array.from({ length: 2 }, () => {
+        const { scope } = startCall(state.session, "execute", instanceId);
+        const operation = startOperation(scope, {
+          method: "POST",
+          instanceId,
+          operationKey: "POST /api/open/site",
+        });
+        endApproval(startApproval(operation, "shared", "required", "form"), "accepted", true);
+        endOperation(operation, { dispatch: "dispatched", outcome: "success", httpAttempts: 1 });
+        return scope.callId;
+      });
+      for (const callId of calls) {
+        const result = await state.inspector.query({ action: "read", callId });
+        expect(items(result)[0]).toMatchObject({
+          completeness: "conflicted",
+          serviceOutcome: "unknown",
+          approvals: [{ decision: "unknown", consumed: "unknown", completeness: "conflicted" }],
+        });
+      }
+    } finally {
+      await state.cleanup();
+    }
+  });
+  it("keeps other owners in scope while reconstructing a single requested call", async () => {
+    const state = await fixture();
+    try {
+      const callId = await state.call();
+      const start = state.memory.snapshot().find((event) => event.eventName === "operation.start");
+      if (start?.eventName !== "operation.start") throw new Error("Missing operation");
+      const { scope } = startCall(state.session, "execute");
+      state.recorder.record({
+        eventName: "operation.start",
+        sessionId: state.session.sessionId,
+        callId: scope.callId,
+        operationId: start.operationId,
+        method: start.method,
+      });
+      const result = await state.inspector.query({ action: "read", callId });
+      expect(items(result)[0]).toMatchObject({
+        completeness: "conflicted",
+        serviceOutcome: "unknown",
+      });
+    } finally {
+      await state.cleanup();
+    }
+  });
+  it("selects whole calls even when only one attempt falls inside the requested window", async () => {
+    const state = await fixture();
+    try {
+      const selectedId = await state.call(["prod", "prod"]);
+      await state.call();
+      const events = state.memory.snapshot();
+      const attempt = events.find((event) => event.eventName === "http.attempt.end");
+      if (!attempt) throw new Error("Missing attempt end");
+      state.memory.clear();
+      for (const event of events) {
+        state.memory.push({ ...event, timestamp: new Date(event.seq * 1000).toISOString() });
+      }
+      const instant = new Date(attempt.seq * 1000).toISOString();
+      const result = await state.inspector.query({
+        action: "list",
+        since: instant,
+        until: instant,
+      });
+      expect(items(result)).toMatchObject([
+        {
+          callId: selectedId,
+          observedCounts: { operations: 2, httpAttempts: 2, observedTerminals: 2 },
+        },
+      ]);
+      expect(state.requests()).toBe(3);
+    } finally {
+      await state.cleanup();
     }
   });
   it("separates explicit auxiliary records and safe observation boundary from business counts", async () => {

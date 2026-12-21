@@ -4,6 +4,7 @@ import {
   EVENT_NAMES,
   EVENT_SCHEMA_VERSION,
   type EventName,
+  parseRuntimeEvent,
   validateRuntimeEvent,
 } from "../../src/observability/events.js";
 
@@ -101,6 +102,8 @@ describe("validateRuntimeEvent", () => {
     const validated = validateRuntimeEvent(full(name));
     expect(validated).not.toBeNull();
     expect(validated?.eventName).toBe(name);
+    expect(parseRuntimeEvent(JSON.stringify(full(name)))).toEqual(validated);
+    expect(parseRuntimeEvent(JSON.stringify(full(name, { extra: true })))).toBeNull();
   });
 
   it("accepts an event with every optional envelope field", () => {

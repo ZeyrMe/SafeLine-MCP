@@ -435,11 +435,9 @@ function isSequence(value: unknown): value is number {
 }
 
 function isTimestamp(value: unknown): value is string {
-  return (
-    isBoundedPattern(value, ISO_TIMESTAMP_PATTERN) &&
-    !Number.isNaN(Date.parse(value)) &&
-    new Date(Date.parse(value)).toISOString() === value
-  );
+  if (!isBoundedPattern(value, ISO_TIMESTAMP_PATTERN)) return false;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value;
 }
 
 function isEnumOf(values: ReadonlySet<string>): FieldValidator {
@@ -626,13 +624,16 @@ const EVENT_SHAPES: Readonly<Record<EventName, EventShape>> = {
   },
 };
 
-const ALLOWED_KEYS: ReadonlyMap<EventName, ReadonlySet<string>> = new Map(
+const EVENT_VALIDATORS = new Map(
   EVENT_NAMES.map((name) => {
     const shape = EVENT_SHAPES[name];
     const keys = new Set<string>([...ENVELOPE_REQUIRED_KEYS, ...ENVELOPE_OPTIONAL_KEYS]);
     for (const key of Object.keys(shape.required)) keys.add(key);
     for (const key of Object.keys(shape.optional)) keys.add(key);
-    return [name, keys] as const;
+    return [
+      name,
+      { keys, required: Object.entries(shape.required), optional: Object.entries(shape.optional) },
+    ] as const;
   }),
 );
 
@@ -672,24 +673,40 @@ function copyTermination(value: unknown): EventTermination | null {
  * anything that does not match the exact per-kind allow-list.
  */
 export function validateRuntimeEvent(value: unknown): RuntimeEvent | null {
+  return validateEventFields(value, readDataField);
+}
+
+function readJsonField(record: Record<string, unknown>, key: string): FieldRead {
+  return Object.hasOwn(record, key)
+    ? { found: true, value: record[key] }
+    : { found: false, value: undefined };
+}
+
+export function parseRuntimeEvent(text: string): RuntimeEvent | null {
+  return validateEventFields(JSON.parse(text), readJsonField);
+}
+
+function validateEventFields(
+  value: unknown,
+  readField: (record: Record<string, unknown>, key: string) => FieldRead,
+): RuntimeEvent | null {
   try {
     if (!isPlainRecord(value)) return null;
     if (Object.getOwnPropertySymbols(value).length !== 0) return null;
 
-    const nameRead = readDataField(value, "eventName");
+    const nameRead = readField(value, "eventName");
     if (typeof nameRead.value !== "string" || !EVENT_NAME_SET.has(nameRead.value)) return null;
     const eventName = nameRead.value as EventName;
-    const shape = EVENT_SHAPES[eventName];
-    const allowed = ALLOWED_KEYS.get(eventName);
-    if (shape === undefined || allowed === undefined) return null;
+    const shape = EVENT_VALIDATORS.get(eventName);
+    if (shape === undefined) return null;
 
     for (const key of Object.getOwnPropertyNames(value)) {
-      if (!allowed.has(key)) return null;
+      if (!shape.keys.has(key)) return null;
     }
 
     const result: Record<string, unknown> = {};
     const copyField = (key: string, validator: FieldValidator): boolean => {
-      const read = readDataField(value, key);
+      const read = readField(value, key);
       if (!read.found) return false;
       if (!validator(read.value)) return false;
       result[key] = read.value;
@@ -697,7 +714,7 @@ export function validateRuntimeEvent(value: unknown): RuntimeEvent | null {
     };
 
     for (const key of ENVELOPE_REQUIRED_KEYS) {
-      const read = readDataField(value, key);
+      const read = readField(value, key);
       if (!read.found) return null;
       const valid =
         key === "schemaVersion"
@@ -728,17 +745,17 @@ export function validateRuntimeEvent(value: unknown): RuntimeEvent | null {
     if (CORE_EVENT_NAMES.has(eventName) && result["level"] !== "info") return null;
 
     for (const key of ENVELOPE_OPTIONAL_KEYS) {
-      const read = readDataField(value, key);
+      const read = readField(value, key);
       if (!read.found) continue;
       if (!isOpaqueId(read.value)) return null;
       result[key] = read.value;
     }
 
-    for (const [key, validator] of Object.entries(shape.required)) {
+    for (const [key, validator] of shape.required) {
       if (!copyField(key, validator)) return null;
     }
-    for (const [key, validator] of Object.entries(shape.optional)) {
-      const read = readDataField(value, key);
+    for (const [key, validator] of shape.optional) {
+      const read = readField(value, key);
       if (!read.found) continue;
       if (key === "termination") {
         const termination = copyTermination(read.value);

@@ -130,6 +130,35 @@ runs each benchmark against compiled output in a separate Node process without i
   names and serialize to fewer bytes than per-instance registration. After five warmups the median
   of 20 generations must stay below 250 ms. Fixed tools and protocol framing are outside this measure.
 
+### Long-session probe
+
+Run [the optional probe](../scripts/benchmark-long-session.mjs) separately from coverage and
+other CPU-heavy work. It uses Node 24's TypeScript stripping for the independent STDIO helper;
+the server under test is the built CLI. Run from the repository root with a writable home.
+
+```sh
+corepack pnpm run build
+for mode in conventional codemode; do
+  node scripts/benchmark-long-session.mjs file 4 "$mode"
+  node scripts/benchmark-long-session.mjs file 0 "$mode"
+  node scripts/benchmark-long-session.mjs memory 0 "$mode"
+done
+```
+
+Each run uses a new session with one discovery, 1,200 loopback GETs and zero mutations. The
+second argument is the delay in milliseconds after each tool call (one GET in conventional mode,
+25 per Code Mode execution). Seven checkpoints each run four list/read pairs and a second list
+page pinned across an intervening read. Two final lookups request an old call by ID and time
+window. Expect partial historical evidence from healthy POSIX file logging and unavailable old
+evidence from memory alone. Timings include STDIO and, in Code Mode, fresh workers; they do not
+measure server CPU or assert a production latency guarantee. Broad historical reads can still
+exhaust the [shared work budget](architecture.md#local-event-reader-and-operation-chains-15).
+
+Paced file runs require complete operation counts, clean stderr and no gaps. Unpaced file runs
+also accept explicit overload, but only when the warning, `degraded` state and coalesced gap
+count agree with the missing sequence positions. The conventional workload crosses a segment
+boundary. Unit tests separately force queue saturation, short writes and stalled finalization.
+
 ### Package verification
 
 `corepack pnpm run verify:pack` packs the existing `dist` directory. Run `corepack pnpm run build`

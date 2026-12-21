@@ -4,7 +4,12 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 
 import { type EventFileSource, fileIdentity, privateMode, sameFile } from "./event-source.js";
-import { type RuntimeEvent, type SinkState, validateRuntimeEvent } from "./events.js";
+import {
+  parseRuntimeEvent,
+  type RuntimeEvent,
+  type SinkState,
+  validateRuntimeEvent,
+} from "./events.js";
 import type { MemoryEventBuffer } from "./memory.js";
 import type { EventRecorder } from "./record.js";
 
@@ -27,6 +32,8 @@ export interface EventSelector {
   readonly since?: string;
   readonly until?: string;
   readonly cutoff?: number;
+  readonly contextCallId?: string;
+  readonly preferRecent?: (events: readonly RuntimeEvent[], cutoff: number) => boolean;
 }
 export interface EventIssue {
   readonly code: string;
@@ -46,6 +53,7 @@ export interface LocalEventSnapshot {
     readonly sinkState: SinkState;
     readonly sequenceIntervals: number;
     readonly selected: boolean;
+    readonly recent?: true;
     readonly truncated: boolean;
   };
   readonly work: { readonly bytes: number; readonly files: number; readonly events: number };
@@ -55,21 +63,20 @@ export function eventCallKey(
 ): string {
   return `${event.processId}\0${event.sessionId ?? ""}\0${event.callId ?? ""}`;
 }
-/** Only called on validated, fixed-shape event copies. Object key order is immaterial. */
-export function canonicalEvent(event: RuntimeEvent): string {
-  return JSON.stringify(
-    event,
-    [...new Set([...Object.keys(event), "kind", "source", "stage"])].sort(),
-  );
+export function normalizeLocalEvents(values: readonly unknown[]) {
+  const bounded = values.slice(0, LOCAL_EVENT_LIMITS.events);
+  return mergeEvents(Array.from(bounded, validateRuntimeEvent), bounded.length < values.length);
 }
-export function normalizeLocalEvents(values: readonly unknown[]): {
+function mergeEvents(
+  values: readonly (RuntimeEvent | null)[],
+  limited = false,
+): {
   events: RuntimeEvent[];
   conflictedCalls: string[];
   conflictedOperations: string[];
   issues: EventIssue[];
 } {
   const unique = new Map<string, RuntimeEvent>();
-  const serialized = new Map<string, string>();
   const bad = new Set<string>();
   const calls = new Set<string>();
   const operations = new Set<string>();
@@ -78,15 +85,13 @@ export function normalizeLocalEvents(values: readonly unknown[]): {
     if (issues.length < LOCAL_EVENT_LIMITS.issues)
       issues.push({ code, ...(eventId === undefined ? {} : { eventId }) });
   };
-  for (const value of values.slice(0, LOCAL_EVENT_LIMITS.events)) {
-    const event = validateRuntimeEvent(value);
+  for (const event of values) {
     if (event === null) {
       note("invalid_event");
       continue;
     }
-    const text = canonicalEvent(event);
     const prior = unique.get(event.eventId);
-    if (prior !== undefined && serialized.get(event.eventId) !== text) {
+    if (prior !== undefined && JSON.stringify(prior) !== JSON.stringify(event)) {
       bad.add(event.eventId);
       calls.add(eventCallKey(prior));
       calls.add(eventCallKey(event));
@@ -95,10 +100,9 @@ export function normalizeLocalEvents(values: readonly unknown[]): {
       note("event_conflict", event.eventId);
     } else if (prior === undefined) {
       unique.set(event.eventId, event);
-      serialized.set(event.eventId, text);
     }
   }
-  if (values.length > LOCAL_EVENT_LIMITS.events) note("event_limit");
+  if (limited) note("event_limit");
   const events = [...unique.values()].filter((event) => !bad.has(event.eventId));
   events.sort((a, b) => a.processId.localeCompare(b.processId, "en") || a.seq - b.seq);
   return {
@@ -283,7 +287,7 @@ export class LocalEventReader {
       return used.user + used.system > LOCAL_EVENT_LIMITS.workMs * 1000;
     };
     const io = this.#options.fs ?? { lstat, open };
-    const raw: unknown[] = [];
+    const raw: RuntimeEvent[] = [];
     const issues: EventIssue[] = [];
     const work = { bytes: 0, files: 0, events: 0 };
     let truncated = false;
@@ -295,23 +299,42 @@ export class LocalEventReader {
     };
     const memoryDropped = this.#options.memory.stats.dropped;
     if (this.#options.sinkState() === "degraded") note("sink_degraded");
-    for (const event of this.#options.memory.snapshot()) {
+    for (const stored of this.#options.memory.snapshot()) {
       if (work.events >= LOCAL_EVENT_LIMITS.events) {
         truncated = true;
         note("read_limit");
         break;
       }
       work.events++;
-      if (event.seq <= cutoff) raw.push(event);
+      const event = validateRuntimeEvent(stored);
+      if (event === null) note("invalid_event");
+      else if (event.processId === scope.processId && event.seq <= cutoff) raw.push(event);
     }
     let source: "memory" | "file" | "mixed" = "memory";
-    const files =
-      memoryDropped === 0 && this.#options.historicalCutoff === undefined
-        ? undefined
-        : this.#options.files?.();
-    if (memoryDropped > 0 && files === undefined) note("prefix_unavailable");
+    const historical = this.#options.historicalCutoff !== undefined;
+    const sourceFiles = memoryDropped > 0 || historical ? this.#options.files?.() : undefined;
+    const livePrefix = !historical && memoryDropped > 0;
+    const target = selector.callId ?? selector.contextCallId;
+    const retainedCall =
+      livePrefix &&
+      target !== undefined &&
+      raw.some(
+        (event) =>
+          event.eventName === "call.start" &&
+          event.sessionId === scope.sessionId &&
+          event.callId === target,
+      );
+    const recent =
+      livePrefix &&
+      selector.preferRecent?.(
+        raw.filter((event) => inReadScope(event, scope)),
+        cutoff,
+      );
+    const files = recent || retainedCall ? undefined : sourceFiles;
+    if (memoryDropped > 0 && sourceFiles === undefined) note("prefix_unavailable");
     if (files !== undefined) {
       source = raw.length === 0 ? "file" : "mixed";
+      const validatedLines = new Set(raw.map((event) => JSON.stringify(event)));
       if (files.segments.length > LOCAL_EVENT_LIMITS.files) {
         truncated = true;
         note("read_limit");
@@ -396,39 +419,41 @@ export class LocalEventReader {
             offset += bytesRead;
             work.bytes += bytesRead;
             let start = 0;
-            for (let index = 0; index < bytesRead; index++) {
-              if (buffer[index] !== 10) continue;
+            const chunk = buffer.subarray(0, bytesRead);
+            for (let index = chunk.indexOf(10); index >= 0; index = chunk.indexOf(10, start)) {
               const length = line.length + index - start + 1;
               if (length > LOCAL_EVENT_LIMITS.lineBytes) throw new Error("line_limit");
-              const text = Buffer.concat([line, buffer.subarray(start, index)]).toString("utf8");
-              line = Buffer.alloc(0);
+              const text =
+                line.length === 0
+                  ? chunk.toString("utf8", start, index)
+                  : Buffer.concat([line, chunk.subarray(start, index)]).toString("utf8");
+              if (line.length > 0) line = Buffer.alloc(0);
               start = index + 1;
-              if (!header) {
-                if (work.events >= LOCAL_EVENT_LIMITS.events) {
-                  truncated = true;
-                  note("read_limit");
-                  break;
-                }
-                work.events++;
-                if (work.events % 32 === 0) {
-                  checkpoint();
-                  await new Promise<void>((resolve) => setImmediate(resolve));
-                  checkpoint();
-                }
+              if (header) {
+                if (!validHeader(JSON.parse(text), files.namespace, segment.index))
+                  throw new Error("header");
+                header = false;
+                continue;
               }
-              let value: unknown;
+              if (work.events >= LOCAL_EVENT_LIMITS.events) {
+                truncated = true;
+                note("read_limit");
+                break;
+              }
+              work.events++;
+              if (work.events % 32 === 0) {
+                checkpoint();
+                await new Promise<void>((resolve) => setImmediate(resolve));
+                checkpoint();
+              }
+              if (validatedLines.has(text)) continue;
+              let event: RuntimeEvent | null;
               try {
-                value = JSON.parse(text);
+                event = parseRuntimeEvent(text);
               } catch {
                 note("invalid_json");
                 continue;
               }
-              if (header) {
-                header = false;
-                if (!validHeader(value, files.namespace, segment.index)) throw new Error("header");
-                continue;
-              }
-              const event = validateRuntimeEvent(value);
               if (event === null) {
                 note("invalid_event");
                 continue;
@@ -450,7 +475,8 @@ export class LocalEventReader {
       }
     }
     checkpoint();
-    const normalized = normalizeLocalEvents(raw);
+    const normalized = mergeEvents(raw);
+    checkpoint();
     let previous: number | undefined;
     let intervals = 0;
     for (const event of normalized.events)
@@ -465,12 +491,8 @@ export class LocalEventReader {
         (selector.since === undefined || event.timestamp >= selector.since) &&
         (selector.until === undefined || event.timestamp <= selector.until),
     );
-    const combinedIssues = [...issues, ...normalized.issues].slice(0, LOCAL_EVENT_LIMITS.issues);
     const sinkState = this.#options.sinkState();
-    if (
-      sinkState === "degraded" &&
-      !combinedIssues.some((issue) => issue.code === "sink_degraded")
-    ) {
+    if (sinkState === "degraded" && !issues.some((issue) => issue.code === "sink_degraded")) {
       note("sink_degraded");
     }
     const finalIssues = [...issues, ...normalized.issues].slice(0, LOCAL_EVENT_LIMITS.issues);
@@ -497,6 +519,7 @@ export class LocalEventReader {
         sinkState,
         sequenceIntervals: intervals,
         selected: events.length !== eligible.length,
+        ...(recent ? { recent: true } : {}),
         truncated,
       },
       work,

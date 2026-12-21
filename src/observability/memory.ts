@@ -94,12 +94,11 @@ export class MemoryEventBuffer implements EventSink {
   }
 
   /**
-   * Frozen deep copies, oldest to newest. Callers can neither mutate the buffer
+   * Frozen ingress copies, oldest to newest. Callers can neither mutate the buffer
    * through the returned objects nor observe later buffer changes.
    */
   snapshot(): readonly RuntimeEvent[] {
-    const copied = this.#items.map(({ event }) => deepFreeze(structuredClone(event)));
-    return Object.freeze(copied);
+    return Object.freeze(this.#items.map(({ event }) => event));
   }
 
   get stats(): { size: number; bytes: number; dropped: number } {

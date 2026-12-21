@@ -3,6 +3,7 @@ import {
   LOCAL_EVENT_LIMITS,
   normalizeLocalEvents,
   type EventIssue,
+  type LocalEventSnapshot,
 } from "../observability/event-reader.js";
 import type { RuntimeEvent } from "../observability/events.js";
 import type { DispatchState } from "../execution/results.js";
@@ -108,18 +109,32 @@ export function reconstructChains(
   conflictedOperations: readonly string[] = [],
 ): { chains: readonly ReconstructedChain[]; issues: readonly EventIssue[] } {
   const normalized = normalizeLocalEvents(values);
-  const events = normalized.events;
-  const byId = new Map(events.map((event) => [event.eventId, event]));
+  return reconstructSnapshot({
+    ...normalized,
+    conflictedCalls: [...normalized.conflictedCalls, ...conflictedCalls],
+    conflictedOperations: [...normalized.conflictedOperations, ...conflictedOperations],
+  });
+}
+
+export function reconstructSnapshot(
+  normalized: Pick<
+    LocalEventSnapshot,
+    "events" | "issues" | "conflictedCalls" | "conflictedOperations"
+  >,
+  selectOperation?: (event: RuntimeEvent) => boolean,
+): { chains: readonly ReconstructedChain[]; issues: readonly EventIssue[] } {
+  const { events, conflictedCalls, conflictedOperations } = normalized;
+  const byId = new Map<string, RuntimeEvent>();
   const invalid = new Set<string>();
   const missing = new Set<string>();
-  const badCalls = new Set([...normalized.conflictedCalls, ...conflictedCalls]);
+  const badCalls = new Set(conflictedCalls);
   const specificallyConflictedCalls = new Set(
     conflictedOperations.map((key) => key.slice(0, key.lastIndexOf("\0"))),
   );
   const ambiguousCalls = new Set(
     conflictedCalls.filter((key) => !specificallyConflictedCalls.has(key)),
   );
-  const badOperations = new Set([...normalized.conflictedOperations, ...conflictedOperations]);
+  const badOperations = new Set(conflictedOperations);
   const badOperationOwners = new Set<string>();
   const issues: EventIssue[] = [...normalized.issues];
   const note = (code: string, event: RuntimeEvent): void => {
@@ -127,28 +142,42 @@ export function reconstructChains(
   };
   const operationOwners = new Map<string, string>();
   const approvalOwners = new Map<string, { operation: string; call: string }>();
+  const badApprovalOwners = new Set<string>();
+  const selected = new Set<string>();
   for (const event of events) {
+    byId.set(event.eventId, event);
     if ("operationId" in event) {
       const key = `${event.processId}\0${event.sessionId ?? ""}\0${event.operationId}`;
+      const call = eventCallKey(event);
+      if (event.callId !== undefined && selectOperation?.(event)) selected.add(event.callId);
       const owner = operationOwners.get(key);
-      if (owner !== undefined && owner !== eventCallKey(event)) {
+      if (owner !== undefined && owner !== call) {
         badOperationOwners.add(key);
         badCalls.add(owner);
-        badCalls.add(eventCallKey(event));
+        badCalls.add(call);
         invalid.add(event.eventId);
         note("conflicting_owner", event);
-      } else operationOwners.set(key, eventCallKey(event));
+      } else operationOwners.set(key, call);
     }
     if ("approvalId" in event) {
       const key = `${event.processId}\0${event.sessionId ?? ""}\0${event.approvalId}`;
       const owner = approvalOwners.get(key);
-      if (owner !== undefined && owner.operation !== event.operationId) {
+      const call = eventCallKey(event);
+      if (owner !== undefined && (owner.operation !== event.operationId || owner.call !== call)) {
+        badApprovalOwners.add(key);
         badCalls.add(owner.call);
-        badCalls.add(eventCallKey(event));
+        badCalls.add(call);
         invalid.add(event.eventId);
         note("conflicting_approval_owner", event);
-      } else approvalOwners.set(key, { operation: event.operationId, call: eventCallKey(event) });
+      } else approvalOwners.set(key, { operation: event.operationId, call });
     }
+  }
+  const candidates =
+    selectOperation === undefined
+      ? events
+      : events.filter((event) => event.callId === undefined || selected.has(event.callId));
+  const visited: string[] = [];
+  for (const event of candidates) {
     if (event.parentId === undefined) {
       if (PARENTS[event.eventName] !== undefined) missing.add(event.eventId);
       continue;
@@ -176,21 +205,22 @@ export function reconstructChains(
       badCalls.add(eventCallKey(event));
       note("invalid_parent", event);
     }
-    const visited = new Set<string>();
+    visited.length = 0;
     let cursor: RuntimeEvent | undefined = event;
     for (let depth = 0; cursor !== undefined; depth++) {
-      if (visited.has(cursor.eventId) || depth > 8) {
+      if (visited.includes(cursor.eventId) || depth > 8) {
         invalid.add(event.eventId);
         badCalls.add(eventCallKey(event));
         note(depth > 8 ? "depth_limit" : "cycle", event);
         break;
       }
-      visited.add(cursor.eventId);
+      visited.push(cursor.eventId);
       cursor = cursor.parentId === undefined ? undefined : byId.get(cursor.parentId);
     }
   }
   // Invalid ancestors never lend authority to descendants.
-  for (const event of events) {
+  for (const event of candidates) {
+    if (invalid.size === 0) break;
     let cursor: RuntimeEvent | undefined = event;
     for (let depth = 0; cursor !== undefined && depth <= 8; depth++) {
       if (invalid.has(cursor.eventId)) {
@@ -201,7 +231,7 @@ export function reconstructChains(
     }
   }
   const calls = group(
-    events.filter((event) => event.callId !== undefined && event.sessionId !== undefined),
+    candidates.filter((event) => event.callId !== undefined && event.sessionId !== undefined),
     eventCallKey,
   );
   const chains: ReconstructedChain[] = [];
@@ -267,6 +297,7 @@ export function reconstructChains(
         const start = approval.filter((event) => event.eventName === "approval.start");
         const end = approval.filter((event) => event.eventName === "approval.end");
         const conflicted =
+          badApprovalOwners.has(`${first.processId}\0${first.sessionId}\0${approvalId}`) ||
           start.length > 1 ||
           end.length > 1 ||
           approval.some((event) => invalid.has(event.eventId));

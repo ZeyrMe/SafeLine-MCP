@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Long-session inspection**: Return explicitly partial recent pages and avoid full JSONL scans for retained calls. Keep validated operation templates on approval refusals and mark conflicting approval ownership as unknown on both sides.
 - **Diagnostic file writes**: Batch complete JSONL lines within the existing queue and segment limits. Coalesce overload losses before shutdown and warn without logging paths or replaying work.
 - **Wide Redacted Results**: Avoids allocating per-group match indices and redistributing space to fixed-size scalar fields. Large objects with colliding redacted keys retain deterministic suffixes, approval notices and truncation details under the existing output limits.
 - **Output Completeness**: Depth, cycle, unsupported-value, and normalization-budget loss are explicitly marked. Resource metadata and body references are published together within output budgets. Oversized read batches return a controlled error instead of partial payloads with inconsistent cursors. Refs #13.

@@ -1,13 +1,15 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import type { InstanceManager } from "../instances/manager.js";
-import { canonicalEvent, type LocalEventReader } from "../observability/event-reader.js";
+import { LOCAL_EVENT_LIMITS, type LocalEventReader } from "../observability/event-reader.js";
+import { DEFAULT_MAX_EVENTS } from "../observability/memory.js";
+import type { RuntimeEvent } from "../observability/events.js";
 import type { SessionScope } from "../observability/context.js";
 import { redactValue } from "../security/redaction-policy.js";
-import { reconstructChains, summarizeOperations, type ChainOperation } from "./reconstruct.js";
+import { reconstructSnapshot, summarizeOperations, type ChainOperation } from "./reconstruct.js";
 
 export const CHAIN_QUERY_DESCRIPTION =
-  "Inspect observed local API operations after multi-step work. List recent logical calls or read one callId; approval, dispatch, response, delivery and missing evidence are separate. Reads only this connection's authorized instance evidence; never sends HTTP, approves or repeats work. Unknown results require investigation, not replay. Defaults: 5 items, bounded pages, 24h list window (max 7 days), best-effort retention; no bodies or cross-session history.";
+  "Inspect observed local API operations after multi-step work. List recent logical calls or read one callId; approval, dispatch, response, delivery and missing evidence are separate. Reads only this connection's authorized instance evidence; never sends HTTP, approves or repeats work. Unknown results require investigation, not replay. Defaults: 5 items, bounded pages, 24h list window (max 7 days), best-effort retention; no bodies or cross-session history. For older evidence after history: recent_memory, list with explicit since/until or read a known callId.";
 export const CHAIN_QUERY_SCHEMA = {
   type: "object" as const,
   properties: {
@@ -139,6 +141,40 @@ interface Cursor {
   readonly since: string;
   readonly until: string;
   readonly expires: number;
+  readonly recent: boolean;
+}
+function recentFloor(cutoff: number): number {
+  return cutoff - DEFAULT_MAX_EVENTS / 2 + 1;
+}
+
+function hasRecentPage(
+  events: readonly RuntimeEvent[],
+  cutoff: number,
+  since: string,
+  until: string,
+  limit: number,
+  authorities: ReadonlyMap<string, { readonly operations: ReadonlyMap<string, unknown> }>,
+): boolean {
+  const starts = new Set<string>();
+  const matches = new Set<string>();
+  const floor = recentFloor(cutoff);
+  for (const event of events) {
+    if (event.callId === undefined || event.seq < floor) continue;
+    if (event.eventName === "call.start") starts.add(event.callId);
+    if (
+      event.eventName !== "operation.end" ||
+      event.instanceId === undefined ||
+      !starts.has(event.callId) ||
+      event.timestamp < since ||
+      event.timestamp > until ||
+      !event.operationKeyHash ||
+      !authorities.get(event.instanceId)?.operations.has(event.operationKeyHash)
+    )
+      continue;
+    matches.add(event.callId);
+    if (matches.size > limit) return true;
+  }
+  return false;
 }
 function digest(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -257,18 +293,27 @@ export class ChainInspector {
       Date.parse(until) - Date.parse(since) > 7 * 86400000
     )
       throw new ChainQueryError();
-    // Do not time-filter individual events: it would silently split lifecycles.
+    const byInstance = new Map(authorities.map((authority) => [authority.instanceId, authority]));
     const snapshot = await this.#reader.readLocalEvents(
       { processId: this.#session.recorder.processId, sessionId: this.#session.sessionId },
-      { ...(cursor === undefined ? {} : { cutoff: cursor.cutoff }) },
+      {
+        ...(cursor === undefined ? {} : { cutoff: cursor.cutoff }),
+        ...(query.callId === undefined ? {} : { contextCallId: query.callId }),
+        preferRecent(events, cutoff) {
+          if (cursor !== undefined) return cursor.recent;
+          if (query.action !== "list" || query.since || query.until || query.outcome) return false;
+          return hasRecentPage(events, cutoff, since, until, query.limit, byInstance);
+        },
+      },
       signal,
     );
     if (this.#closed || signal?.aborted || snapshot.status === "unavailable") return unavailable();
-    const byInstance = new Map(authorities.map((authority) => [authority.instanceId, authority]));
-    const rebuilt = reconstructChains(
-      snapshot.events,
-      snapshot.conflictedCalls,
-      snapshot.conflictedOperations,
+    const recent = snapshot.coverage.recent === true;
+    if (cursor && cursor.recent !== recent) return unavailable();
+    const rebuilt = reconstructSnapshot(snapshot, (event) =>
+      query.action === "read"
+        ? event.callId === query.callId
+        : event.timestamp >= since && event.timestamp <= until,
     );
     const visible = rebuilt.chains
       .map((chain) => {
@@ -318,14 +363,12 @@ export class ChainInspector {
             }
           : { status: "unattributed_scoped" };
         const callEvidence = bound
-          ? chain.evidence
-              .filter(
-                (event) =>
-                  event.eventName === "call.start" ||
-                  event.eventName === "call.end" ||
-                  event.eventName === "output.end",
-              )
-              .map(canonicalEvent)
+          ? chain.evidence.filter(
+              (event) =>
+                event.eventName === "call.start" ||
+                event.eventName === "call.end" ||
+                event.eventName === "output.end",
+            )
           : [];
         return {
           callId: chain.callId,
@@ -337,7 +380,14 @@ export class ChainInspector {
           complete: bound && chain.completeness === "observed-complete",
         };
       })
-      .filter((chain) => chain.operations.length > 0);
+      .filter(
+        (chain) =>
+          chain.operations.length > 0 &&
+          (!recent ||
+            chain.operations.some(
+              (operation) => (operation.evidence.at(-1)?.seq ?? -1) >= recentFloor(snapshot.cutoff),
+            )),
+      );
     const selected = visible.filter((chain) =>
       query.action === "read"
         ? chain.callId === query.callId
@@ -347,34 +397,30 @@ export class ChainInspector {
           (query.outcome === undefined || chain.outcome === query.outcome),
     );
     if (selected.length === 0) return unavailable();
-    const canonical = selected
-      .flatMap((chain) => [
-        ...chain.callEvidence,
-        ...chain.operations.flatMap((op) => op.evidence.map(canonicalEvent)),
-      ])
-      .sort();
-    const fingerprint = digest(
-      JSON.stringify([
-        snapshot.status,
-        snapshot.coverage.truncated,
-        canonical,
-        selected.map((chain) => [
-          chain.callId,
-          chain.outcome,
-          chain.auxiliaryRecords,
-          chain.lifecycle,
-          chain.operations.map((op) => [
-            op.operationId,
-            op.dispatch,
-            op.serviceOutcome,
-            op.delivery,
-            op.completeness,
-            op.issues,
+    const fingerprint = () =>
+      digest(
+        JSON.stringify([
+          snapshot.status,
+          snapshot.coverage.truncated,
+          selected.map((chain) => [
+            chain.callId,
+            chain.outcome,
+            chain.auxiliaryRecords,
+            chain.lifecycle,
+            chain.callEvidence,
+            chain.operations.map((op) => [
+              op.operationId,
+              op.dispatch,
+              op.serviceOutcome,
+              op.delivery,
+              op.completeness,
+              op.issues,
+              op.evidence,
+            ]),
           ]),
         ]),
-      ]),
-    );
-    if (cursor !== undefined && cursor.fingerprint !== fingerprint) return unavailable();
+      );
+    if (cursor !== undefined && cursor.fingerprint !== fingerprint()) return unavailable();
     let items: { key: string; value: Record<string, unknown> }[];
     if (query.action === "list") {
       items = selected
@@ -417,14 +463,7 @@ export class ChainInspector {
       bytes += size;
       page.push(item.value);
     }
-    if (
-      page.length === 0 ||
-      process.cpuUsage(started).user + process.cpuUsage(started).system > 100000 ||
-      performance.now() - startedWall > 500 ||
-      signal?.aborted ||
-      this.#closed
-    )
-      return unavailable();
+    if (page.length === 0) return unavailable();
     const currentKey = digest(
       JSON.stringify(
         this.#manager
@@ -445,12 +484,13 @@ export class ChainInspector {
       hasMore && !snapshot.coverage.truncated && last !== undefined
         ? this.#encode({
             query: queryKey,
-            fingerprint,
+            fingerprint: cursor?.fingerprint ?? fingerprint(),
             cutoff: snapshot.cutoff,
             offset: nextOffset,
             last,
             since,
             until,
+            recent,
             expires: cursor?.expires ?? Date.now() + 60000,
           })
         : undefined;
@@ -477,6 +517,7 @@ export class ChainInspector {
           )?.timestamp,
       },
       ...(query.action === "list" ? { window: { since, until } } : {}),
+      ...(recent ? { history: "recent_memory" } : {}),
       action: query.action,
       ...(query.action === "read"
         ? {
@@ -493,7 +534,15 @@ export class ChainInspector {
       ...(hasMore && nextCursor === undefined ? { continuation: "unavailable" } : {}),
     };
     const safe = redactValue(output, "business", { secrets: this.#manager.secretRefs });
-    if (!isRecord(safe) || Buffer.byteLength(JSON.stringify(safe)) > 48 * 1024)
+    const cpu = process.cpuUsage(started);
+    if (
+      !isRecord(safe) ||
+      Buffer.byteLength(JSON.stringify(safe)) > 48 * 1024 ||
+      cpu.user + cpu.system > LOCAL_EVENT_LIMITS.workMs * 1000 ||
+      performance.now() - startedWall > LOCAL_EVENT_LIMITS.wallMs ||
+      signal?.aborted ||
+      this.#closed
+    )
       return unavailable();
     return safe;
   }
@@ -523,6 +572,7 @@ export class ChainInspector {
       last = item["last"],
       since = item["since"],
       until = item["until"],
+      recent = item["recent"],
       expires = item["expires"];
     if (
       typeof query !== "string" ||
@@ -530,6 +580,7 @@ export class ChainInspector {
       typeof last !== "string" ||
       !iso(since) ||
       !iso(until) ||
+      typeof recent !== "boolean" ||
       typeof cutoff !== "number" ||
       !Number.isSafeInteger(cutoff) ||
       typeof offset !== "number" ||
@@ -540,7 +591,7 @@ export class ChainInspector {
       !Number.isSafeInteger(expires)
     )
       throw new ChainQueryError();
-    return { query, fingerprint, cutoff, offset, last, since, until, expires };
+    return { query, fingerprint, cutoff, offset, last, since, until, expires, recent };
   }
 }
 function scopedCompleteness(operations: readonly ChainOperation[]): string {

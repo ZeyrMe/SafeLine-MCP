@@ -374,6 +374,99 @@ describe("shared bounded local event reader", () => {
     },
   );
   it.skipIf(process.platform === "win32")(
+    "does not accept a later header after a malformed first line",
+    async () => {
+      const state = await diskFixture();
+      try {
+        for (const segment of state.source.segments) {
+          const path = join(
+            state.directory,
+            `safeline-${state.source.namespace}-${segment.index}.jsonl`,
+          );
+          const contents = await readFile(path, "utf8");
+          await writeFile(path, `invalid\n${contents}`);
+        }
+        const result = await state.reader.readLocalEvents(state.scope);
+        expect(result.issues).toContainEqual({ code: "source_unavailable" });
+        expect(result.events).toEqual(state.memory.snapshot());
+      } finally {
+        await state.cleanup();
+      }
+    },
+  );
+  it.skipIf(process.platform === "win32")(
+    "deduplicates only exact validated lines and checks changed disk copies against memory",
+    async () => {
+      const state = await diskFixture();
+      try {
+        const retained = state.memory.snapshot().at(-1);
+        if (retained?.eventName !== "call.start") throw new Error("Missing call start");
+        const existing = await readFile(state.path, "utf8");
+        const copies = [
+          retained,
+          Object.fromEntries(Object.entries(retained).reverse()),
+          { ...retained, extra: "rejected" },
+          { ...retained, tool: "search" },
+        ];
+        await writeFile(
+          state.path,
+          existing + copies.map((item) => `${JSON.stringify(item)}\n`).join(""),
+        );
+        const snapshot = await state.reader.readLocalEvents(state.scope);
+        expect(snapshot.events.some((event) => event.eventId === retained.eventId)).toBe(false);
+        expect(snapshot.conflictedCalls).toHaveLength(1);
+        expect(snapshot.issues.map((issue) => issue.code)).toEqual([
+          "invalid_event",
+          "event_conflict",
+        ]);
+      } finally {
+        await state.cleanup();
+      }
+    },
+  );
+  it.skipIf(process.platform === "win32")(
+    "uses retained call starts without IO, supplements evicted calls and never skips offline validation",
+    async () => {
+      const fixture = await diskFixture();
+      try {
+        const all = await fixture.reader.readLocalEvents(fixture.scope);
+        const first = all.events.find((event) => event.eventName === "call.start")?.callId;
+        const latest = all.events.at(-1)?.callId;
+        if (!first || !latest) throw new Error("Missing calls");
+        const retained = await fixture.reader.readLocalEvents(fixture.scope, { callId: latest });
+        expect(retained).toMatchObject({
+          status: "partial",
+          source: "memory",
+          work: { bytes: 0, files: 0 },
+        });
+        expect(retained.events.map((event) => event.callId)).toEqual([latest]);
+        const withContext = await fixture.reader.readLocalEvents(fixture.scope, {
+          contextCallId: latest,
+        });
+        expect(withContext.events).toHaveLength(3);
+        expect(withContext.work.files).toBe(0);
+        const evicted = await fixture.reader.readLocalEvents(fixture.scope, { callId: first });
+        expect(evicted.work.files).toBeGreaterThan(0);
+        expect(evicted.events.map((event) => event.callId)).toEqual([first]);
+        const offline = new LocalEventReader({
+          memory: fixture.memory,
+          recorder: fixture.recorder,
+          historicalCutoff: all.cutoff,
+          sinkState: () => "file",
+          files: () => fixture.source,
+        });
+        const historical = await offline.readLocalEvents(fixture.scope, {
+          callId: latest,
+          preferRecent: () => true,
+        });
+        expect(historical.work.files).toBeGreaterThan(0);
+        offline.close();
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+  );
+  it.skipIf(process.platform === "win32")(
     "marks explicitly supplied segments beyond the reader bound as truncated",
     async () => {
       const f = await diskFixture();

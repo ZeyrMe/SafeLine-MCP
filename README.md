@@ -456,6 +456,12 @@ and become unavailable if retained evidence or authority changes. `hasMore`, `di
 within its existing host-call, cancellation, time and response budgets. Chain results use bounded
 pages, without resource offload; a Code execution that queries chains also skips final resource admission.
 
+After eviction, an unfiltered list may return `status: "partial"` and `history: "recent_memory"`.
+This pages through calls with visible operation evidence in the latest 1,024 sequence positions,
+not the entire time window. `hasMore: false` ends that view only. For older evidence, start a new
+list with an explicit `since` or `until` (UTC, e.g. `2026-01-01T00:00:00.000Z`), or read a known
+`callId`. Retention, permissions and read budgets still apply.
+
 `observedCounts` separates operations, HTTP attempts, approvals and dispatch states. An accepted
 approval proves permission only. `dispatch: "unknown"` or a missing terminal never proves no
 request was sent. Successful responses are observations, not independent verification of remote

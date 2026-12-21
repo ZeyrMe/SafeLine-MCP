@@ -690,7 +690,7 @@ export class InstanceManager {
       if (approved !== undefined) dispatchRequest = { ...prepared, ...approved };
     } catch (error) {
       const failure = asApiExecutionError(error, { secrets: this.#secrets });
-      this.#recordRejected(options.operation, failure.detail);
+      this.#recordRejected(options.operation, failure.detail, 0, prepared.operation.operationKey);
       throw failure;
     }
     if (combinedSignal.aborted) {
@@ -705,7 +705,7 @@ export class InstanceManager {
           path: prepared.operation.path,
         },
       );
-      this.#recordRejected(options.operation, failure.detail);
+      this.#recordRejected(options.operation, failure.detail, 0, prepared.operation.operationKey);
       throw failure;
     }
 

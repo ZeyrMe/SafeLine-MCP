@@ -272,6 +272,24 @@ symlink, FIFO/device and permission anomalies fail closed. Windows currently dis
 supplementation because this code cannot establish equivalent reparse-point authority; memory
 continues to work. Local files remain mutable evidence, not tamper-proof audit records.
 
+The memory buffer clones and freezes each event on admission. Each read validates a snapshot of
+those references. File lines identical to a validated in-memory event still consume source budgets
+but need no second parse. Every other line is parsed and checked against the same fixed event
+shapes. Validator output has deterministic key order, including nested termination facts. Different
+representations of one identity are compared after validation; conflicting observations are
+quarantined. No cross-query evidence cache is kept.
+
+After eviction, a live call lookup can skip disk if its `call.start` remains in this session.
+Chain reads keep neighboring events for ownership checks; diagnostics can select only that call.
+An unfiltered list uses recent memory when the latest 1,024 allocated sequence positions contain
+more matching calls than the page limit, each with a start and an authorized operation terminal.
+This is an I/O decision, not authorization. The inspector still filters reconstructed operations by
+current authority. It includes a call if any visible operation reaches that recent range, retaining
+its other visible operations. The half-buffer range leaves headroom for query events during paging.
+These lists say `partial` and `history: "recent_memory"`; a cursor pins this choice and the cutoff.
+Explicit time/outcome filters, thin first pages and evicted calls can use bounded disk supplementation.
+Trusted historical reads always follow the disk-validation path when a source is supplied.
+
 An offline **trusted internal caller**, not an MCP client, can supply an independently authorized
 `EventFileSource`, a recorder with the authorized historical processId and an explicit
 `historicalCutoff`. This does not discover or authenticate old files for the caller, nor grant any
@@ -289,8 +307,12 @@ bounded phases (file processing yields every 32 records); inspection also has a 
 JavaScript or a process RSS ceiling. Coverage reports evictions, sink state, observed sequence
 intervals, source truncation and selection independently. EOF never establishes complete history.
 
-`src/chains/reconstruct.ts` is pure: it validates, canonicalizes and deduplicates observations,
-then joins call → operation → attempt/approval only by explicit host identity and typed parents
+`src/chains/reconstruct.ts` is pure: raw inputs pass through validation and deduplication;
+the inspector reuses the reader's normalized snapshot. It checks operation and approval owners
+across the whole scope before selecting candidate calls. If an approval ID has multiple owners,
+none of them can claim a decision or consumption. A matching operation timestamp selects
+the whole call, never just the events inside the time range. Reconstruction then joins
+call → operation → attempt/approval only by explicit host identity and typed parents
 within process/session/instance boundaries. Iterative traversal has depth 8 and the reader's node
 bound. Reordering input does not change results. Conflicting IDs/sequence, contradictory ownership,
 cycles and orphan parents are quarantined/marked; no source priority or last-write-wins creates
