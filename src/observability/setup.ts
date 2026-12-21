@@ -49,7 +49,8 @@ export async function setupObservability(config: LogConfig): Promise<Observabili
   const sinks: Sink[] = [(event) => memory.push(event)];
   let sink: JsonlSink | undefined;
   let recordGap: ((gap: SinkGap) => void) | undefined;
-  let sinkWarnings = 0;
+  const sinkWarnings = new Set<SinkGap["gap"]>();
+  let processEnded = false;
   if (config.mode === "file") {
     try {
       const directory = await resolveLogDirectory(
@@ -61,7 +62,10 @@ export async function setupObservability(config: LogConfig): Promise<Observabili
         ...(directoryIdentity === undefined ? {} : { directoryIdentity }),
         onGap: (gap) => recordGap?.(gap),
       });
-      sinks.push((event) => sink?.push(event));
+      sinks.push((event) => {
+        if (event.eventName === "process.end") processEnded = true;
+        sink?.push(event);
+      });
     } catch {
       process.stderr.write(
         "[safeline-mcp] Log directory unavailable; continuing with memory-only diagnostics\n",
@@ -69,16 +73,27 @@ export async function setupObservability(config: LogConfig): Promise<Observabili
     }
   }
 
-  const recorder = new EventRecorder({ sinks, minLevel: config.level });
-  recordGap = (gap: SinkGap): void => {
-    recorder.record({ eventName: "sink.gap", level: "warn", gap: gap.gap, dropped: gap.dropped });
-    if (sinkWarnings >= MAX_SINK_WARNINGS) return;
-    sinkWarnings += 1;
-    if (gap.gap === "sink" || gap.gap === "size") {
+  const recorder = new EventRecorder({
+    sinks,
+    minLevel: config.level,
+    ...(sink === undefined ? {} : { flushSinkGaps: sink.flushGaps.bind(sink) }),
+  });
+  const warn = (reason: SinkGap["gap"]): void => {
+    if (sinkWarnings.size >= MAX_SINK_WARNINGS || sinkWarnings.has(reason)) return;
+    sinkWarnings.add(reason);
+    try {
       process.stderr.write(
-        `[safeline-mcp] Local diagnostic log degraded (${gap.gap}); continuing in memory\n`,
+        `[safeline-mcp] Local diagnostic log degraded (${reason}); continuing in memory\n`,
       );
+    } catch {
+      return;
     }
+  };
+  recordGap = (gap: SinkGap): void => {
+    if (!processEnded) {
+      recorder.record({ eventName: "sink.gap", gap: gap.gap, dropped: gap.dropped });
+    }
+    warn(gap.gap);
   };
 
   const sinkState = (): SinkState =>
@@ -97,6 +112,7 @@ export async function setupObservability(config: LogConfig): Promise<Observabili
     close: async () => {
       reader.close();
       await sink?.close();
+      if (sink?.disabled) warn("sink");
     },
   };
 }

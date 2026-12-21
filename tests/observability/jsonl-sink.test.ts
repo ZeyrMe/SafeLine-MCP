@@ -1,8 +1,8 @@
 import { mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RuntimeEvent } from "../../src/observability/events.js";
+import { type RuntimeEvent, validateRuntimeEvent } from "../../src/observability/events.js";
 import {
   createNodeFileSystemPort,
   type FileSystemPort,
@@ -10,6 +10,8 @@ import {
   JsonlSink,
   type SinkGap,
 } from "../../src/observability/jsonl-sink.js";
+import { EventRecorder } from "../../src/observability/record.js";
+import { setupObservability } from "../../src/observability/setup.js";
 
 const directories: string[] = [];
 
@@ -200,17 +202,21 @@ describe("JsonlSink", () => {
     expect(sink.stats.segments).toBe(1);
   });
 
-  it("uses exactly one writer for all queued lines", async () => {
+  it("bounds ordered batches by count and bytes with one writer and marker touch", async () => {
     const directory = await scratchDirectory();
     const base = createNodeFileSystemPort();
     let activeWrites = 0;
     let peakWrites = 0;
+    const batches: Buffer[] = [];
+    const touch = vi.fn(base.utimes);
     const faultingFileSystem: FileSystemPort = {
       ...base,
+      utimes: touch,
       async openExclusive(path, mode) {
         const handle = await base.openExclusive(path, mode);
         return {
           async write(buffer) {
+            if (buffer.includes("eventName")) batches.push(buffer);
             activeWrites += 1;
             peakWrites = Math.max(peakWrites, activeWrites);
             try {
@@ -229,14 +235,46 @@ describe("JsonlSink", () => {
       directory,
       processId: "writer",
       fs: faultingFileSystem,
-      maxQueueEvents: 64,
     });
-    for (let seq = 0; seq < 10; seq += 1) {
-      sink.push(makeEvent(seq));
-    }
+    const events = Array.from({ length: 160 }, (_, seq) => makeEvent(seq, seq < 128 ? 0 : 3000));
+    for (const event of events) sink.push(event);
     await sink.close();
     expect(peakWrites).toBe(1);
-    expect(sink.stats.written).toBe(10);
+    expect(batches).toHaveLength(4);
+    expect(touch).toHaveBeenCalledTimes(batches.length);
+    for (const batch of batches) {
+      expect(batch.length).toBeLessThanOrEqual(64 * 1024);
+      expect(batch.at(-1)).toBe(0x0a);
+      expect(batch.toString().trimEnd().split("\n").length).toBeLessThanOrEqual(64);
+    }
+    expect(sink.stats.written).toBe(events.length);
+    const lines = await readJsonLines(join(directory, "safeline-writer-0.jsonl"));
+    expect(lines.slice(1)).toEqual(events);
+  });
+
+  it("fills segments exactly and drops a line larger than an empty segment's payload", async () => {
+    const directory = await scratchDirectory();
+    const gaps: SinkGap[] = [];
+    const lineBytes = Buffer.byteLength(`${JSON.stringify(makeEvent(1))}\n`);
+    const maxSegmentBytes = Buffer.byteLength(headerLine("proc", 0)) + 2 * lineBytes;
+    const sink = new JsonlSink({
+      directory,
+      processId: "proc",
+      maxSegmentBytes,
+      onGap: (gap) => gaps.push(gap),
+    });
+    sink.push(makeEvent(0, 600));
+    for (let seq = 1; seq <= 4; seq += 1) sink.push(makeEvent(seq));
+    await sink.close();
+    expect(sink.stats).toMatchObject({ written: 4, droppedSize: 1, segments: 2 });
+    expect(gaps).toEqual([{ gap: "size", dropped: 1 }]);
+    const files = segmentFiles(await readdir(directory));
+    for (const [index, file] of files.entries()) {
+      const path = join(directory, file);
+      expect((await stat(path)).size).toBe(maxSegmentBytes);
+      const lines = await readJsonLines(path);
+      expect(lines.slice(1).map((line) => line["seq"])).toEqual([index * 2 + 1, index * 2 + 2]);
+    }
   });
 
   it("rotates at the segment cap while keeping at most two segments", async () => {
@@ -323,7 +361,7 @@ describe("JsonlSink", () => {
     expect(sink.stats.queued).toBe(4);
     expect(sink.stats.droppedQueue).toBe(6);
     await sink.close();
-    expect(gaps.some((gap) => gap.gap === "queue")).toBe(true);
+    expect(gaps).toEqual([{ gap: "queue", dropped: 6 }]);
   });
 
   it("enforces the queue byte limit", async () => {
@@ -342,7 +380,101 @@ describe("JsonlSink", () => {
     expect(sink.stats.droppedQueue).toBeGreaterThan(0);
     expect(sink.stats.queued).toBe(2);
     await sink.close();
-    expect(gaps.some((gap) => gap.gap === "queue")).toBe(true);
+    expect(gaps).toEqual([{ gap: "queue", dropped: 8 }]);
+  });
+
+  it("persists one validated burst summary before process.end on immediate shutdown", async () => {
+    const directory = await mkdtemp(join(homedir(), ".safeline-jsonl-burst-"));
+    directories.push(directory);
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const setup = await setupObservability({ mode: "file", directory, level: "error" });
+    try {
+      for (let seq = 0; seq < 1200; seq += 1) {
+        setup.recorder.record({ eventName: "call.start", tool: "instances" });
+      }
+      expect(setup.sinkState()).toBe("degraded");
+      setup.recorder.record({
+        eventName: "process.end",
+        reason: "eof",
+        sinkState: setup.sinkState(),
+      });
+      await setup.close();
+      expect(stderr).toHaveBeenCalledTimes(1);
+      expect(stderr.mock.calls[0]?.[0]).toContain("(queue)");
+      expect(stderr.mock.calls[0]?.[0]).not.toContain(directory);
+      const files = segmentFiles(await readdir(directory));
+      expect(files).toHaveLength(1);
+      const lines = await readJsonLines(join(directory, files[0] ?? ""));
+      const events = lines.slice(1).map((line) => validateRuntimeEvent(line));
+      expect(events).not.toContain(null);
+      expect(events).toHaveLength(255);
+      expect(events.slice(-2)).toMatchObject([
+        { eventName: "sink.gap", seq: 1200, gap: "queue", dropped: 947 },
+        { eventName: "process.end", seq: 1201, sinkState: "degraded" },
+      ]);
+      expect(setup.memory.snapshot().slice(-2)).toEqual(events.slice(-2));
+    } finally {
+      stderr.mockRestore();
+      await setup.close();
+    }
+  });
+
+  it("keeps both loss summaries and the terminal slot through repeated mixed overload", async () => {
+    const directory = await scratchDirectory();
+    const base = createNodeFileSystemPort();
+    let writes = 0;
+    const sink = new JsonlSink({
+      directory,
+      processId: "mixed",
+      maxQueueEvents: 6,
+      maxEventBytes: 360,
+      onGap: (gap) => recorder.record({ eventName: "sink.gap", ...gap }),
+      fs: {
+        ...base,
+        async openExclusive(path, mode) {
+          const handle = await base.openExclusive(path, mode);
+          return {
+            ...handle,
+            async write(buffer) {
+              if (buffer.includes("eventName") && ++writes <= 2) {
+                for (let index = 0; index < 4 - writes; index++) push();
+                recorder.record({
+                  eventName: "call.start",
+                  tool: "execute",
+                  callId: "a".repeat(128),
+                });
+                if (writes === 2) {
+                  recorder.record({
+                    eventName: "process.end",
+                    reason: "eof",
+                    sinkState: "degraded",
+                  });
+                }
+              }
+              return handle.write(buffer);
+            },
+          };
+        },
+      },
+    });
+    const recorder = new EventRecorder({
+      sinks: [(event) => sink.push(event)],
+      flushSinkGaps: () => sink.flushGaps(),
+    });
+    const push = () => recorder.record({ eventName: "call.start", tool: "execute" });
+    try {
+      push();
+      await vi.waitFor(() => expect(writes).toBeGreaterThanOrEqual(2));
+    } finally {
+      await sink.close();
+    }
+    const lines = await readJsonLines(join(directory, "safeline-mixed-0.jsonl"));
+    expect(lines.slice(-3)).toMatchObject([
+      { eventName: "sink.gap", gap: "queue", dropped: 2 },
+      { eventName: "sink.gap", gap: "size", dropped: 2 },
+      { eventName: "process.end", seq: 10 },
+    ]);
+    expect(sink.stats).toMatchObject({ droppedQueue: 2, droppedSize: 2, written: 7 });
   });
 
   it("does not recurse when gap notices are routed back through the sink", async () => {
@@ -364,9 +496,38 @@ describe("JsonlSink", () => {
       gapSink.push(makeEvent(seq));
     }
     await gapSink.close();
-    expect(notices).toBeGreaterThan(0);
-    expect(notices).toBeLessThanOrEqual(6);
-    expect(gapSink.stats.droppedQueue).toBeGreaterThanOrEqual(5);
+    expect(notices).toBe(1);
+    expect(gapSink.stats).toMatchObject({ droppedQueue: 5, written: 2, rejectedEvents: 0 });
+  });
+
+  it("reports each loss kind on writer progress and recovers without waiting for close", async () => {
+    const directory = await scratchDirectory();
+    const gaps: SinkGap[] = [];
+    const sink = new JsonlSink({
+      directory,
+      processId: "progress",
+      maxQueueEvents: 2,
+      maxEventBytes: 256,
+      onGap: (gap) => {
+        gaps.push(gap);
+        sink.flushGaps();
+        throw new Error("report failed");
+      },
+    });
+    try {
+      for (let seq = 0; seq < 8; seq += 1) sink.push(makeEvent(seq, seq >= 6 ? 500 : 0));
+      await vi.waitFor(() => expect(gaps).toHaveLength(2));
+      expect(gaps).toEqual([
+        { gap: "queue", dropped: 4 },
+        { gap: "size", dropped: 2 },
+      ]);
+      sink.push(makeEvent(8));
+      await vi.waitFor(() => expect(sink.stats.written).toBe(3));
+      expect(sink.disabled).toBe(false);
+    } finally {
+      await sink.close();
+    }
+    expect(gaps).toHaveLength(2);
   });
 
   it("ends a flush at the timeout and disables the sink", async () => {
@@ -476,7 +637,7 @@ describe("JsonlSink", () => {
     expect(openedSegments).toBe(2);
   });
 
-  it("disables on a short write", async () => {
+  it("credits only complete lines on a short batch write and never replays the tail", async () => {
     const directory = await scratchDirectory();
     const base = createNodeFileSystemPort();
     const shortWriting: FileSystemPort = {
@@ -496,10 +657,20 @@ describe("JsonlSink", () => {
         };
       },
     };
-    const sink = new JsonlSink({ directory, processId: "short", fs: shortWriting });
+    const gaps: SinkGap[] = [];
+    const sink = new JsonlSink({
+      directory,
+      processId: "short",
+      fs: shortWriting,
+      onGap: (gap) => gaps.push(gap),
+    });
     sink.push(makeEvent(1));
+    sink.push(makeEvent(2));
+    sink.push(makeEvent(3));
     await sink.close();
     expect(sink.disabled).toBe(true);
+    expect(sink.stats).toMatchObject({ written: 2, droppedQueue: 1, queued: 0 });
+    expect(gaps).toEqual([{ gap: "sink", dropped: 1 }]);
     expect(sink.failureCount).toBeGreaterThanOrEqual(1);
     const files = segmentFiles(await readdir(directory));
     expect(files).toHaveLength(1);

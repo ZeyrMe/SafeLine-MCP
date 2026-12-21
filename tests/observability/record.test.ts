@@ -71,6 +71,27 @@ describe("EventRecorder", () => {
     expect(rec.stats).toEqual({ recorded: 2, dropped: 0, filtered: 1 });
   });
 
+  it("flushes loss feedback before assigning the terminal sequence and isolates failures", () => {
+    const seen: RuntimeEvent[] = [];
+    const rec = new EventRecorder({
+      sinks: [(event) => seen.push(event)],
+      flushSinkGaps: () => {
+        rec.record({ eventName: "sink.gap", gap: "queue", dropped: 7 });
+        throw new Error("feedback failed");
+      },
+    });
+    const getter = vi.fn(() => "process.end");
+    rec.record(Object.defineProperty(processEnd(), "eventName", { get: getter }));
+    rec.record(callStart());
+    rec.record(processEnd());
+    expect(getter).not.toHaveBeenCalled();
+    expect(seen).toMatchObject([
+      { eventName: "call.start", seq: 1 },
+      { eventName: "sink.gap", seq: 2, dropped: 7 },
+      { eventName: "process.end", seq: 3 },
+    ]);
+  });
+
   it("retains core lifecycle facts at every minimum level", () => {
     for (const minLevel of ["debug", "info", "warn", "error"] as const) {
       const seen: RuntimeEvent[] = [];

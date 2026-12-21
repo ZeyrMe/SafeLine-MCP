@@ -469,6 +469,8 @@ return await feedback.draft({ kind: "bug", diagnostics: { area: "discovery" } })
 - **`--log=file`** 同时写入本地 JSONL。Linux 在 `XDG_STATE_HOME` 为绝对路径时使用 `$XDG_STATE_HOME/safeline-mcp`，否则使用 `~/.local/state/safeline-mcp`。macOS 使用 `~/Library/Logs/SafeLine-MCP`，Windows 使用 `%LOCALAPPDATA%/SafeLine-MCP/Logs`。可用 `--log-dir` 指定目录。POSIX 文件权限为 `0600`，目录为 `0700`。单段 `4 MiB` 轮转，每进程最多 `2` 段，保留 `7` 天。目录容量目标为 `64 MiB`，多进程并发时可能短暂超出。服务会尝试创建缺失的目录。创建、检查或写入失败时会降级为仅内存诊断，并通过 `stderr` 警告。
 - **`--log=off`**：不保留可选事件。安全脱敏、权限检查和关键 `stderr` 诊断不受影响。
 
+文件写入队列满时，丢弃的是日志记录，业务请求不受影响。服务按原因合并丢失数，尽力写入 `sink.gap`，并通过 `stderr` 限次告警。后续写入可以恢复，但本进程的持久化状态仍为 `degraded`。
+
 事件只包含宿主控制的元数据：进程/会话/调用/操作/尝试标识、HTTP 状态、字节数、耗时、有界错误类别、dispatch/resolution 事实和截断标记。请求路径、查询串、请求头、请求体、脚本、沙箱控制台输出、堆栈、实例地址和凭据永远不会被记录。事件使用宿主生成的显式 ID 和进程内单调序号关联；序号缺口可能来自过滤、范围选择、内存淘汰、截断或丢失，不能据此认定某个操作丢失。`dispatch: "dispatched"` 仅表示观察到响应字节或请求 `finish` 事件，不代表上游已接收或已执行；本地 `write` 成功也不代表客户端或模型已读取结果。每个返回结果的工具调用（包括错误结果）都恰好记录一条
 `output.end`；GET 重试的各次尝试依次编号为 `1`、`2`。最后一条 `process.end` 事件只记录关闭时观察到的
 持久化状态（`off`、`memory`、`file` 或 `degraded`）；由于该事件写于最后一次刷盘之前，刷盘是否成功

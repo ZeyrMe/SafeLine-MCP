@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   endCall,
   recordProcessEnd,
@@ -188,20 +188,27 @@ describe("process.end sink state", () => {
         expect(setup.sinkState()).toBe("file");
         // The queue holds at most 256 events and drains asynchronously.
         // Recording more than that in one tick drops the surplus.
-        const recordedBefore = setup.memory.stats.size;
         for (let index = 0; index < 300; index += 1) {
-          setup.recorder.record({ eventName: "process.end", reason: "eof", sinkState: "file" });
+          setup.recorder.record({ eventName: "call.start", tool: "instances" });
         }
-        // Every event still reached the in-memory buffer; only persistence lost
-        // some. The sink's own gap notices are extra events, so count by name.
-        const names = setup.memory
-          .snapshot()
-          .slice(recordedBefore)
-          .map((event) => event.eventName);
         expect(setup.sinkState()).toBe("degraded");
-        expect(names.filter((name) => name === "process.end")).toHaveLength(300);
-        // The overflow is reported as a gap rather than passing silently.
-        expect(names.filter((name) => name === "sink.gap").length).toBeGreaterThan(0);
+        await vi.waitFor(() =>
+          expect(setup.memory.snapshot().at(-1)).toMatchObject({
+            eventName: "sink.gap",
+            gap: "queue",
+            dropped: 47,
+          }),
+        );
+        recordProcessEnd(setup.recorder, { reason: "eof", sinkState: setup.sinkState() });
+        await setup.close();
+        const events = setup.memory.snapshot();
+        expect(events.filter((event) => event.eventName === "call.start")).toHaveLength(300);
+        expect(events.filter((event) => event.eventName === "sink.gap")).toHaveLength(1);
+        expect(events.at(-1)).toMatchObject({
+          eventName: "process.end",
+          seq: 301,
+          sinkState: "degraded",
+        });
       } finally {
         await setup.close();
       }

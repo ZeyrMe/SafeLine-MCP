@@ -23,6 +23,10 @@ export const DEFAULT_FLUSH_TIMEOUT_MS = 1000;
 const SEGMENT_KIND = "safeline-mcp-observability";
 const SEGMENT_HEADER_VERSION = 1;
 const MAX_HEADER_BYTES = 1024;
+const MAX_BATCH_EVENTS = 64;
+const MAX_BATCH_BYTES = 64 * 1024;
+const GAP_RESERVE = 2;
+const CONTROL_RESERVE = GAP_RESERVE + 1;
 const SEGMENT_NAME_PATTERN = /^safeline-([A-Za-z0-9_-]{1,64})-(\d{1,9})\.jsonl$/;
 const SAFE_ID_PATTERN = /[^A-Za-z0-9_-]/g;
 
@@ -104,7 +108,7 @@ export interface JsonlSinkOptions {
 
 interface QueuedLine {
   readonly buffer: Buffer;
-  readonly bytes: number;
+  readonly isGap: boolean;
 }
 
 interface ActiveSegment {
@@ -330,6 +334,7 @@ export class JsonlSink implements EventSink {
   readonly #retentionMs: number;
   readonly #maxQueueEvents: number;
   readonly #maxQueueBytes: number;
+  readonly #reserveControls: boolean;
   readonly #flushTimeoutMs: number;
   readonly #processId: string;
   readonly #randomSuffix: () => string;
@@ -339,7 +344,7 @@ export class JsonlSink implements EventSink {
 
   #queue: QueuedLine[] = [];
   #queueBytes = 0;
-  #writing = false;
+  #writer: Promise<void> | null = null;
   #closing = false;
   #disabled = false;
   #closePromise: Promise<void> | null = null;
@@ -351,7 +356,6 @@ export class JsonlSink implements EventSink {
   #droppedSize = 0;
   #rejectedEvents = 0;
   #failures = 0;
-  #idleWaiters: Array<() => void> = [];
   #pendingGaps = new Map<SinkGapKind, number>();
   #notifyingGap = false;
   #gapScheduled = false;
@@ -360,7 +364,10 @@ export class JsonlSink implements EventSink {
   constructor(options: JsonlSinkOptions) {
     this.#directory = options.directory;
     this.#directoryIdentity = options.directoryIdentity;
-    this.#maxEventBytes = positiveInteger(options.maxEventBytes, DEFAULT_MAX_EVENT_BYTES);
+    this.#maxEventBytes = Math.min(
+      positiveInteger(options.maxEventBytes, DEFAULT_MAX_EVENT_BYTES),
+      MAX_BATCH_BYTES,
+    );
     this.#maxSegmentBytes = positiveInteger(options.maxSegmentBytes, DEFAULT_MAX_SEGMENT_BYTES);
     this.#maxSegments = positiveInteger(options.maxSegments, DEFAULT_MAX_SEGMENTS);
     this.#maxDirectoryBytes = positiveInteger(
@@ -370,6 +377,10 @@ export class JsonlSink implements EventSink {
     this.#retentionMs = positiveInteger(options.retentionMs, DEFAULT_RETENTION_MS);
     this.#maxQueueEvents = positiveInteger(options.maxQueueEvents, DEFAULT_MAX_QUEUE_EVENTS);
     this.#maxQueueBytes = positiveInteger(options.maxQueueBytes, DEFAULT_MAX_QUEUE_BYTES);
+    this.#reserveControls =
+      options.onGap !== undefined &&
+      this.#maxQueueEvents >= 2 * CONTROL_RESERVE &&
+      this.#maxQueueBytes >= 2 * CONTROL_RESERVE * this.#maxEventBytes;
     this.#flushTimeoutMs = positiveInteger(options.flushTimeoutMs, DEFAULT_FLUSH_TIMEOUT_MS);
     this.#randomSuffix = options.randomSuffix ?? (() => randomBytes(8).toString("hex"));
     this.#processId = sanitizeId(options.processId ?? this.#randomSuffix());
@@ -379,63 +390,49 @@ export class JsonlSink implements EventSink {
   }
 
   push(event: RuntimeEvent): void {
-    if (this.#closing || this.#disabled) {
+    const isGap = event.eventName === "sink.gap";
+    const feedback = isGap && this.#notifyingGap;
+    if (this.#disabled && feedback) return;
+    if (this.#disabled || (this.#closing && !feedback) || (this.#notifyingGap && !isGap)) {
       this.#rejectedEvents += 1;
       return;
     }
-    // A gap notice routed back through this sink must never generate another
-    // gap notice; otherwise a full queue could create an endless microtask
-    // chain of "sink.gap was dropped because the sink is full" reports.
-    const reportLoss = event.eventName !== "sink.gap";
 
     let buffer: Buffer;
     try {
       const serialized = JSON.stringify(event);
       if (typeof serialized !== "string") {
         this.#rejectedEvents += 1;
-        if (reportLoss) {
-          this.#noteGap("size", 1);
-          this.#scheduleGap();
-        }
+        if (!isGap) this.#noteGap("size", 1);
         return;
       }
       buffer = Buffer.from(`${serialized}\n`, "utf8");
     } catch {
       this.#rejectedEvents += 1;
-      if (reportLoss) {
-        this.#noteGap("size", 1);
-        this.#scheduleGap();
-      }
+      if (!isGap) this.#noteGap("size", 1);
       return;
     }
 
     if (buffer.length > this.#maxEventBytes) {
       this.#droppedSize += 1;
-      if (reportLoss) {
-        this.#noteGap("size", 1);
-        this.#scheduleGap();
-      }
+      if (!isGap) this.#noteGap("size", 1);
       return;
     }
 
+    const terminal = event.eventName === "process.end";
+    const reserve = !this.#reserveControls || terminal ? 0 : feedback ? 1 : CONTROL_RESERVE;
     if (
-      this.#queue.length >= this.#maxQueueEvents ||
-      this.#queueBytes + buffer.length > this.#maxQueueBytes
+      this.#queue.length >= this.#maxQueueEvents - reserve ||
+      this.#queueBytes + buffer.length > this.#maxQueueBytes - reserve * this.#maxEventBytes
     ) {
       this.#droppedQueue += 1;
-      if (reportLoss) {
-        this.#noteGap("queue", 1);
-        this.#scheduleGap();
-      }
+      if (!isGap) this.#noteGap("queue", 1);
       return;
     }
 
-    this.#queue.push({ buffer, bytes: buffer.length });
+    this.#queue.push({ buffer, isGap });
     this.#queueBytes += buffer.length;
-    this.#startWriter();
-    if (reportLoss) {
-      this.#scheduleGap();
-    }
+    this.#writer ??= Promise.resolve().then(() => this.#runWriter());
   }
 
   close(flushTimeoutMs?: number): Promise<void> {
@@ -443,6 +440,7 @@ export class JsonlSink implements EventSink {
       return this.#closePromise;
     }
     this.#closing = true;
+    if (this.#writer === null) this.flushGaps();
     this.#closePromise = this.#closeInternal(positiveInteger(flushTimeoutMs, this.#flushTimeoutMs));
     void this.#closePromise.catch(() => {
       // closeInternal never rejects, but keep the promise observed regardless.
@@ -500,50 +498,34 @@ export class JsonlSink implements EventSink {
   }
 
   #noteGap(kind: SinkGapKind, count: number): void {
-    if (count <= 0) {
+    if (count <= 0 || this.#onGap === undefined || this.#notifyingGap) {
       return;
     }
     this.#pendingGaps.set(kind, (this.#pendingGaps.get(kind) ?? 0) + count);
+    if (this.#writer === null && !this.#gapScheduled && !this.#disabled) {
+      this.#gapScheduled = true;
+      queueMicrotask(() => {
+        this.#gapScheduled = false;
+        if (this.#writer === null) this.flushGaps();
+      });
+    }
   }
 
-  #scheduleGap(): void {
-    if (this.#onGap === undefined || this.#notifyingGap) {
+  flushGaps(): void {
+    if (this.#onGap === undefined || this.#notifyingGap || this.#pendingGaps.size === 0) {
       return;
     }
-    const entry = this.#pendingGaps.entries().next();
-    if (entry.done) {
-      return;
-    }
-    const [gap, dropped] = entry.value;
-    this.#pendingGaps.delete(gap);
     this.#notifyingGap = true;
     try {
-      this.#onGap({ gap, dropped });
-    } catch {
-      // A loss reporter must never affect the business path.
-    } finally {
-      this.#notifyingGap = false;
-      if (this.#pendingGaps.size > 0 && !this.#gapScheduled) {
-        this.#gapScheduled = true;
-        queueMicrotask(() => {
-          this.#gapScheduled = false;
-          this.#scheduleGap();
-        });
+      for (const [gap, dropped] of this.#pendingGaps) {
+        try {
+          this.#onGap({ gap, dropped });
+        } catch {}
       }
+    } finally {
+      this.#pendingGaps.clear();
+      this.#notifyingGap = false;
     }
-  }
-
-  #startWriter(): void {
-    if (this.#writing || this.#disabled) {
-      this.#notifyIdle();
-      return;
-    }
-    if (this.#queue.length === 0) {
-      this.#notifyIdle();
-      return;
-    }
-    this.#writing = true;
-    void this.#runWriter();
   }
 
   async #runWriter(): Promise<void> {
@@ -554,22 +536,22 @@ export class JsonlSink implements EventSink {
           break;
         }
         try {
-          await this.#writeLine(line);
+          await this.#writeBatch(line);
+          const needed = this.#pendingGaps.size + (this.#reserveControls ? CONTROL_RESERVE : 0);
+          if (
+            this.#queue.length === 0 ||
+            (this.#queue.length + needed <= this.#maxQueueEvents &&
+              this.#queueBytes + needed * this.#maxEventBytes <= this.#maxQueueBytes)
+          ) {
+            this.flushGaps();
+          }
         } catch (error) {
           this.#disable(error);
           break;
         }
-        this.#queue.shift();
-        this.#queueBytes -= line.bytes;
-        this.#written += 1;
       }
     } finally {
-      this.#writing = false;
-      if (!this.#disabled && !this.#closing && this.#queue.length > 0) {
-        this.#startWriter();
-      } else {
-        this.#notifyIdle();
-      }
+      this.#writer = null;
     }
   }
 
@@ -580,17 +562,12 @@ export class JsonlSink implements EventSink {
     this.#disabled = true;
     this.#failures += 1;
     const gap: SinkGapKind = error instanceof SinkWriteError ? error.kind : "sink";
-    const dropped = this.#queue.length;
+    const dropped = this.#queue.filter((line) => !line.isGap).length;
+    this.#droppedQueue += this.#queue.length;
     this.#queue = [];
     this.#queueBytes = 0;
-    if (dropped > 0) {
-      this.#droppedQueue += dropped;
-      this.#noteGap(gap, dropped);
-    } else {
-      this.#noteGap(gap, 1);
-    }
-    this.#scheduleGap();
-    this.#notifyIdle();
+    this.#noteGap(gap, dropped);
+    this.flushGaps();
     if (this.#finalizePromise === null) {
       void this.#finalizeActive().catch(() => {
         // Finalization is best-effort.
@@ -598,58 +575,22 @@ export class JsonlSink implements EventSink {
     }
   }
 
-  #notifyIdle(): void {
-    if (this.#writing) {
-      return;
-    }
-    if (this.#queue.length > 0 && !this.#disabled) {
-      return;
-    }
-    const waiters = this.#idleWaiters;
-    this.#idleWaiters = [];
-    for (const resolve of waiters) {
-      resolve();
-    }
-  }
-
-  #waitIdle(): Promise<void> {
-    if (!this.#writing && (this.#queue.length === 0 || this.#disabled)) {
-      return Promise.resolve();
-    }
-    return new Promise((resolve) => {
-      this.#idleWaiters.push(resolve);
-    });
-  }
-
   async #closeInternal(timeoutMs: number): Promise<void> {
-    if (!this.#disabled && (this.#writing || this.#queue.length > 0)) {
-      const idle = this.#waitIdle();
-      this.#startWriter();
-      const timedOut = await this.#raceTimeout(idle, timeoutMs);
-      if (timedOut) {
-        this.#disable(new SinkWriteError("sink"));
-      }
-    }
-    // Finalization touches the file system (read tail, sync, close). A slow or
-    // stuck disk must not hold shutdown hostage: bound it with the same budget.
-    try {
-      const finalizeTimedOut = await this.#raceTimeout(this.#finalizeActive(), timeoutMs);
-      if (finalizeTimedOut) {
-        this.#disabled = true;
-      }
-    } catch {
-      this.#disabled = true;
-    }
-    this.#notifyIdle();
-  }
-
-  async #raceTimeout(work: Promise<void>, timeoutMs: number): Promise<boolean> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const timeout = new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(true), Math.max(0, timeoutMs));
+      const timeout = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          this.#disable(new SinkWriteError("sink"));
+          resolve();
+        }, timeoutMs);
       });
-      return await Promise.race([work.then(() => false), timeout]);
+      const drain = async (): Promise<void> => {
+        await this.#writer;
+        await this.#finalizeActive();
+      };
+      await Promise.race([drain(), timeout]);
+    } catch (error) {
+      this.#disable(error);
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);
@@ -657,23 +598,53 @@ export class JsonlSink implements EventSink {
     }
   }
 
-  async #writeLine(line: QueuedLine): Promise<void> {
+  async #writeBatch(first: QueuedLine): Promise<void> {
     let active = this.#active;
     if (active === null) {
       await this.#openSegment();
       active = this.#active;
     } else if (
-      active.bytes + line.bytes > this.#maxSegmentBytes &&
+      active.bytes + first.buffer.length > this.#maxSegmentBytes &&
       active.bytes > active.headerBytes
     ) {
       await this.#rotate();
       active = this.#active;
     }
-    if (active === null) {
+    if (active === null || this.#disabled) {
       throw new SinkWriteError("sink");
     }
-    const written = await active.handle.write(line.buffer);
-    if (written !== line.bytes) {
+    const remaining = this.#maxSegmentBytes - active.bytes;
+    if (first.buffer.length > remaining) {
+      this.#queue.shift();
+      this.#queueBytes -= first.buffer.length;
+      this.#droppedSize += 1;
+      if (!first.isGap) this.#noteGap("size", 1);
+      return;
+    }
+
+    const buffers = [first.buffer];
+    let bytes = first.buffer.length;
+    const limit = Math.min(remaining, MAX_BATCH_BYTES);
+    for (let index = 1; index < MAX_BATCH_EVENTS; index += 1) {
+      const next = this.#queue[index];
+      if (next === undefined || bytes + next.buffer.length > limit) break;
+      buffers.push(next.buffer);
+      bytes += next.buffer.length;
+    }
+    const batch = buffers.length === 1 ? first.buffer : Buffer.concat(buffers, bytes);
+    const written = await active.handle.write(batch);
+    if (this.#disabled) return;
+    let complete = 0;
+    let committed = 0;
+    for (const buffer of buffers) {
+      if (committed + buffer.length > written) break;
+      committed += buffer.length;
+      complete += 1;
+    }
+    this.#queue.splice(0, complete);
+    this.#queueBytes -= committed;
+    this.#written += complete;
+    if (written !== bytes) {
       throw new SinkWriteError("sink");
     }
     active.bytes += written;
@@ -774,6 +745,9 @@ export class JsonlSink implements EventSink {
         if (headerBuffer.length > MAX_HEADER_BYTES) {
           throw new SinkWriteError("sink");
         }
+        if (headerBuffer.length > this.#maxSegmentBytes) {
+          throw new SinkWriteError("size");
+        }
         const headerWritten = await handle.write(headerBuffer);
         if (headerWritten !== headerBuffer.length) {
           throw new SinkWriteError("sink");
@@ -782,13 +756,14 @@ export class JsonlSink implements EventSink {
         // Failure to capture reader authority never changes writer semantics.
         try {
           const identity = await handle.identity?.();
-          if (identity !== undefined) {
+          if (!this.#disabled && identity !== undefined) {
             this.#readSegments.push({ index, identity });
             this.#readSegments = this.#readSegments.slice(-this.#maxSegments);
           }
         } catch {
           /* This segment remains unreadable through the local reader. */
         }
+        if (this.#disabled) throw new SinkWriteError("sink");
         this.#nextIndex = index + 1;
         this.#segments += 1;
         this.#active = {
@@ -831,36 +806,26 @@ export class JsonlSink implements EventSink {
     try {
       const lastByte = await this.#fs.readLastByte(active.path);
       if (lastByte !== null && lastByte !== 0x0a) {
-        if (!this.#disabled) {
-          this.#disabled = true;
-          this.#failures += 1;
-          this.#noteGap("sink", 1);
-          this.#scheduleGap();
-        }
+        this.#disable(new SinkWriteError("sink"));
       }
-    } catch {
-      if (!this.#disabled) {
-        this.#disabled = true;
-        this.#failures += 1;
-        this.#noteGap("sink", 1);
-        this.#scheduleGap();
-      }
+    } catch (error) {
+      this.#disable(error);
     }
     try {
       await active.handle.sync();
-    } catch {
-      this.#disabled = true;
+    } catch (error) {
+      this.#disable(error);
     }
     try {
       await active.handle.close();
-    } catch {
-      this.#disabled = true;
+    } catch (error) {
+      this.#disable(error);
     }
     try {
       await this.#fs.unlink(active.markerPath);
     } catch (error) {
       if (errorCode(error) !== "ENOENT") {
-        this.#disabled = true;
+        this.#disable(error);
       }
     }
   }

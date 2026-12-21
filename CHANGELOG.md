@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Diagnostic file writes**: Batch complete JSONL lines within the existing queue and segment limits. Coalesce overload losses before shutdown and warn without logging paths or replaying work.
 - **Wide Redacted Results**: Avoids allocating per-group match indices and redistributing space to fixed-size scalar fields. Large objects with colliding redacted keys retain deterministic suffixes, approval notices and truncation details under the existing output limits.
 - **Output Completeness**: Depth, cycle, unsupported-value, and normalization-budget loss are explicitly marked. Resource metadata and body references are published together within output budgets. Oversized read batches return a controlled error instead of partial payloads with inconsistent cursors. Refs #13.
 - **Local Session and Tool Events**: Discovery-only probes no longer create sessions, and legacy fallback records one negotiated revision. Unregistered conventional tool names are recorded as `unknown` instead of being copied into diagnostics or misreported as `instances`. Refs #9, #12.

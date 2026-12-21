@@ -242,6 +242,17 @@ directory target; `--log=off` disables optional retention. File writing is async
 best-effort: sink failures degrade to memory with bounded stderr warnings and never block or replay
 business work. No exporter, collector or remote endpoint exists. OpenTelemetry remains disabled.
 
+One writer combines up to 64 whole lines / 64 KiB per write, stopping at the segment boundary.
+It refreshes the active marker once per successful batch. Queued and in-flight lines count
+toward the same 256-record / 512 KiB limit. Within that limit the default sink leaves room for
+two loss summaries and `process.end` (three 4 KiB slots). A short write credits only fully
+written lines and disables the sink; it does not replay an ambiguous tail. Queue and size losses
+are coalesced by cause. The writer reports them when it can preserve the shutdown reserve, or
+before the recorder allocates the final sequence number. Loss reports never recursively create
+more reports. Warnings are fixed and limited to one per reason, at most four.
+A disabled sink cannot guarantee a persisted summary;
+failures after `process.end` can only be reported on stderr. Drain and finalization share one deadline.
+
 ### Local Event Reader and Operation Chains (#15)
 
 `src/observability/event-reader.ts` is the shared internal read boundary for #15 and #16.

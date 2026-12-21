@@ -519,7 +519,9 @@ summary on request. The full diagnostic report stays internal. Missing events le
   process, pruned after `7` days, and capped by a best-effort `64 MiB` directory target (the
   per-process cap is hard; concurrent processes can transiently exceed the directory target).
   The server tries to create missing directories. If creation, validation or writing fails,
-  it continues with memory-only diagnostics and a bounded `stderr` warning.
+  it continues with in-memory diagnostics and a bounded `stderr` warning. A full write queue drops
+  log records, not API calls. Losses are grouped by reason in best-effort `sink.gap` records;
+  subsequent writes may resume, but the process still reports `degraded`.
 - **`--log=off`**: no optional event retention. Security redaction, permission checks, and
   critical `stderr` diagnostics are unaffected.
 

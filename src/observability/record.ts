@@ -23,6 +23,7 @@ export interface RecorderOptions {
   readonly now?: () => number;
   readonly wallNow?: () => number;
   readonly randomId?: () => string;
+  readonly flushSinkGaps?: () => void;
 }
 
 export interface RecorderStats {
@@ -99,6 +100,7 @@ export class EventRecorder {
   readonly #now: () => number;
   readonly #wallNow: () => number;
   readonly #randomId: (() => string) | undefined;
+  readonly #flushSinkGaps: (() => void) | undefined;
   #seq = 0;
   #lastMonotonicUs = 0;
   #recorded = 0;
@@ -116,6 +118,7 @@ export class EventRecorder {
     this.#now = options.now ?? (() => performance.now());
     this.#wallNow = options.wallNow ?? (() => Date.now());
     this.#randomId = options.randomId;
+    this.#flushSinkGaps = options.flushSinkGaps;
   }
 
   public get processId(): string {
@@ -139,8 +142,19 @@ export class EventRecorder {
     return generateOpaqueId(this.#randomId);
   }
 
+  #flushBeforeEnd(event: RuntimeEventInput): void {
+    try {
+      if (Object.getOwnPropertyDescriptor(event, "eventName")?.value === "process.end") {
+        this.#flushSinkGaps?.();
+      }
+    } catch {
+      return;
+    }
+  }
+
   public record(event: RuntimeEventInput): string | undefined {
     if (!this.#enabled) return undefined;
+    if (this.#flushSinkGaps !== undefined) this.#flushBeforeEnd(event);
     const seq = this.#seq;
     this.#seq += 1;
     try {
