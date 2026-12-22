@@ -54,7 +54,7 @@
     "clean": "node scripts/clean.mjs"
   },
   "dependencies": {
-    "@earendil-works/pi-codemode": "1.8.0",
+    "@earendil-works/pi-codemode": "1.10.0",
     "@modelcontextprotocol/server": "2.5.0",
     "ajv": "8.20.0",
     "commander": "15.1.0",
