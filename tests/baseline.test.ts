@@ -5,7 +5,7 @@ import { SDK_VERSION } from "../src/version.js";
 
 describe("baseline", () => {
   it("returns version", () => {
-    expect(getPackageVersion()).toBe("1.2.0");
+    expect(getPackageVersion()).toBe("1.3.0");
   });
 
   it("reports the pinned MCP server version in diagnostics and feedback", () => {

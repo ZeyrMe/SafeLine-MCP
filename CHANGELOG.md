@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2027-01-02
+
 ### Added
 
 - Code Mode can rank authorized operations with English and Chinese terms, generate locally validated request templates and inspect per-instance read capabilities.
