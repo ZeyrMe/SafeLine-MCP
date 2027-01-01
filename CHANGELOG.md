@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.3.0] - 2027-01-02
 
+### Fixed
+
+- Pass caller scripts separately from the fixed QuickJS helper bootstrap. The guest compiles each script as an independent async function body.
+
 ### Added
 
 - Code Mode can rank authorized operations with English and Chinese terms, generate locally validated request templates and inspect per-instance read capabilities.

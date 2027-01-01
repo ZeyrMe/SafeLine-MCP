@@ -1,7 +1,8 @@
-// pi-codemode groups globals at the first dot. Keep nested helpers and iteration
-// in QuickJS so each page crosses the normal host bridge independently. This
-// source contains no schema text, instance settings or host functions.
-const helpers = `(() => {
+// pi-codemode freezes each host namespace. Install the nested public facade in
+// QuickJS and pass the caller's complete function body separately via its store.
+// All source below is fixed, including the guest-only compilation step.
+export const READ_BOOTSTRAP = `
+const api = ((safeline) => {
   const read = (capability) => (query) => safeline.query({ capability, query });
 
   async function* pages({ maxPages = 5, pageSize, ...request }) {
@@ -92,9 +93,10 @@ const helpers = `(() => {
     statistics: Object.freeze({ attackBasic: read("statistics.attackBasic"), attackAdvanced: read("statistics.attackAdvanced") }),
     pages, paginate
   }));
-})()`;
-
-export function withReadHelpers(code: string): string {
-  // Give user code its own function body for directives and local bindings.
-  return `return ((safeline) => (async () => {${code}\n})())(${helpers});`;
-}
+})(safelineBridge);
+Object.defineProperty(globalThis, "safeline", { value: api, enumerable: true });
+const body = load("scriptBody");
+store("scriptBody", undefined);
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+return new AsyncFunction(body).call(globalThis);
+`;

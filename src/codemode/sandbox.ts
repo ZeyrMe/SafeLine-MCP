@@ -33,7 +33,7 @@ import type {
 } from "../types/contracts.js";
 import { exampleFor, findOperations } from "./discovery.js";
 import { type FormattedOutput, formatAndTruncateOutput } from "./output.js";
-import { withReadHelpers } from "./read-helpers.js";
+import { READ_BOOTSTRAP } from "./read-helpers.js";
 import { capabilities, normalizeRead, type OperationLookup, prepareRead } from "./reads.js";
 import {
   EXECUTION_TIMEOUT_MS,
@@ -557,7 +557,7 @@ export async function runExecuteSandbox(
     );
     const globals: StructuredGlobal[] = [
       {
-        name: EXECUTE_GLOBAL_NAME,
+        name: options.readContext ? "safelineBridge.request" : EXECUTE_GLOBAL_NAME,
         execute: (request, context) => runRequest(request, context.signal),
       },
       {
@@ -573,11 +573,11 @@ export async function runExecuteSandbox(
     if (readContext) {
       globals.push(
         {
-          name: "safeline.query",
+          name: "safelineBridge.query",
           execute: (input, context) => runRequest(input, context.signal, readContext),
         },
         {
-          name: "safeline.capabilities",
+          name: "safelineBridge.capabilities",
           execute: async (_, context) =>
             capabilities((await readContext(context.signal)).operation),
         },
@@ -599,18 +599,15 @@ export async function runExecuteSandbox(
         execute: artifactRead.execute,
       });
     }
-    const result = await executeStructuredSandbox(
-      sandbox,
-      readContext ? withReadHelpers(options.code) : options.code,
-      {
-        signal: runtime.signal,
-        timeoutMs: options.timeoutMs ?? SANDBOX_TIMEOUT_MS,
-        ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
-        globals,
-        deliveryObservers,
-        runtime,
-      },
-    );
+    const result = await executeStructuredSandbox(sandbox, options.code, {
+      readHelpers: readContext !== undefined,
+      signal: runtime.signal,
+      timeoutMs: options.timeoutMs ?? SANDBOX_TIMEOUT_MS,
+      ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
+      globals,
+      deliveryObservers,
+      runtime,
+    });
     termination ??= runtime.termination;
     termination ??= resultTermination(result);
     summary = runtime.finish(termination);
@@ -1118,6 +1115,7 @@ async function executeStructuredSandbox(
   sandbox: CodemodeSandbox,
   code: string,
   options: {
+    readonly readHelpers: boolean;
     readonly signal: AbortSignal;
     readonly timeoutMs: number;
     readonly secrets?: readonly string[];
@@ -1185,7 +1183,8 @@ async function executeStructuredSandbox(
     };
   };
 
-  run = sandbox.start(code, {
+  run = sandbox.start(options.readHelpers ? READ_BOOTSTRAP : code, {
+    ...(options.readHelpers ? { store: { scriptBody: code } } : {}),
     startedAt: Date.now(),
     seed: 0,
     signal: options.signal,

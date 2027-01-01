@@ -190,6 +190,36 @@ describe("search sandbox", () => {
 });
 
 describe("execute sandbox", () => {
+  it("keeps caller source separate from the fixed QuickJS bootstrap", async () => {
+    const start = vi.spyOn(CodemodeSandbox.prototype, "start");
+    const executeRequest = vi.fn(async () => ({ data: "ok", httpAttempts: 1 }));
+    const options = {
+      instanceName: "prod",
+      readContext: async () => ({ operation: () => null }),
+      executeRequest,
+    };
+    try {
+      const code = `"use strict";
+        const safeline = globalThis.safeline;
+        const empty = load("scriptBody") === undefined;
+        store("scriptBody", "local");
+        const raw = await safeline.request({ method: "GET", path: "/api/status" });
+        return [empty, load("scriptBody"), raw.data, Object.isFrozen(safeline), typeof process];
+        // caller-script-marker`.padEnd(MAX_CODE_BYTES);
+      const success = await runExecuteSandbox({ ...options, code });
+      expect(contentOf(success)["value"]).toEqual([true, "local", "ok", true, "undefined"]);
+      const invalid = await runExecuteSandbox({ ...options, code: "return (" });
+      expect(invalid.isError).toBe(true);
+      expect(executeRequest).toHaveBeenCalledTimes(1);
+      const [first, second] = start.mock.calls;
+      expect(first?.[0]).toBe(second?.[0]);
+      expect(first?.[0]).not.toContain("caller-script-marker");
+      expect(first?.[1].store).toEqual({ scriptBody: code });
+    } finally {
+      start.mockRestore();
+    }
+  });
+
   it("preserves host facts when the guest result exhausts the node budget", async () => {
     const result = await runExecuteSandbox({
       instanceName: "prod",
