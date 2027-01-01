@@ -8,8 +8,7 @@ import type { JsonSchema, NormalizedOperation, NormalizedParameter } from "../ty
 export type PreparedQuery = Record<string, readonly string[]>;
 
 export type ParameterSerializationErrorKind =
-  | "UNSUPPORTED_SERIALIZATION"
-  | "INVALID_QUERY_PARAMETER";
+  "UNSUPPORTED_SERIALIZATION" | "INVALID_QUERY_PARAMETER";
 
 export class ParameterSerializationError extends Error {
   override readonly name = "ParameterSerializationError";

@@ -39,16 +39,10 @@ type ApprovalFormRenderResult =
   | { readonly ok: false; readonly reason: ApprovalFormRenderFailureReason };
 
 type JsonValue =
-  | null
-  | boolean
-  | number
-  | string
-  | readonly JsonValue[]
-  | { readonly [key: string]: JsonValue };
+  null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };
 
 type BodyClone =
-  | { readonly present: false }
-  | { readonly present: true; readonly value: JsonValue };
+  { readonly present: false } | { readonly present: true; readonly value: JsonValue };
 
 const DANGEROUS_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_SNAPSHOT_DEPTH = 64;

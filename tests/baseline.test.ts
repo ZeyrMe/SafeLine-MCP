@@ -3,6 +3,6 @@ import { getPackageVersion } from "../src/cli/index.js";
 
 describe("baseline", () => {
   it("returns version", () => {
-    expect(getPackageVersion()).toBe("1.1.1");
+    expect(getPackageVersion()).toBe("1.2.0");
   });
 });

@@ -38,8 +38,8 @@ and Zod), Vitest and its coverage packages update together, and minor/patch Biom
 share a group. TypeScript, pi-codemode, SSH, AJV, and OpenAPI conversion updates remain independent;
 major updates are independently reviewable except for tightly coupled Vitest and artifact pairs.
 Node type versions `>=25` are excluded until the supported Node baseline deliberately changes.
-Artifact upload/download Actions are updated together, while other release and security Actions
-remain separate, always pinned to full commit SHAs with version comments. No automatic merge is
+Artifact upload/download Actions form one group. CodeQL init and analyze form another because
+they require matching versions. Pin Actions to full commit SHAs with version comments. No automatic merge is
 configured.
 
 These groups apply to version updates. Dependabot security updates remain separate and have no

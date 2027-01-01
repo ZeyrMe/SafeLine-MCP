@@ -241,13 +241,7 @@ export type RuntimeEvent =
   | SinkGapEvent;
 
 type GeneratedEventKey =
-  | "schemaVersion"
-  | "policyVersion"
-  | "eventId"
-  | "processId"
-  | "seq"
-  | "timestamp"
-  | "monotonicUs";
+  "schemaVersion" | "policyVersion" | "eventId" | "processId" | "seq" | "timestamp" | "monotonicUs";
 
 type WithInputEnvelope<T> = T extends RuntimeEvent
   ? Omit<T, GeneratedEventKey | "level"> & { readonly level?: EventLevel }

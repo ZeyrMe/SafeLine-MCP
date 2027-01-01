@@ -19,10 +19,7 @@ const RESOURCE_LINK_MIN_REVISION = "2025-06-18";
 const RESOURCE_LINK_LIMIT = 32;
 
 type ResourceErrorCode =
-  | "resource_unavailable"
-  | "invalid_resource_range"
-  | "resource_requires_chunked_read"
-  | "aborted";
+  "resource_unavailable" | "invalid_resource_range" | "resource_requires_chunked_read" | "aborted";
 
 export interface ResourceErrorInfo {
   readonly code: ResourceErrorCode;

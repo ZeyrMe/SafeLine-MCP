@@ -30,4 +30,6 @@ updates:
     groups:
       artifact-transfer:
         patterns: ["actions/upload-artifact", "actions/download-artifact"]
+      codeql:
+        patterns: ["github/codeql-action/*"]
     open-pull-requests-limit: 5

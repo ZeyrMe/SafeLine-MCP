@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2027-01-01
+
 ### Added
 
 - **Offline client acceptance**: Adds a loopback-only fixture and paired task guide for checking both tool modes, resource recovery, failure inspection, opt-in drafts and Form decisions without a live instance.
@@ -17,9 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Bounded Local Operation Chains**: Adds a shared validated memory/JSONL event reader, explicit-ID reconstruction and current-connection authorized list/read views. Code Mode keeps three tools with `chain.list/read`; conventional mode adds `operation_chain`. Approval, dispatch, upstream outcome, delivery, missing evidence and pagination remain separate. No new dependencies, body capture, cross-session access, telemetry, diff or replay. Refs #15.
 
-- **Operation-bound Form Approval**: Adds `--approval=auto|required|off` and per-operation `requestApproval` intent in both tool modes. The common host gate retains authorization and validates a complete immutable request before confirmation and single-use consume. Legacy Form waits and modern bounded continuation preserve the original logical job without replay. Fixed approval events distinguish confirmation from dispatch; unsupported clients, refusal, errors and cancellation have explicit safe behavior. No dependency or version change. Refs #8.
-
-- **Bounded Output Resources**: Session/instance-isolated in-memory resources, exact byte-cursor chunk readers in both tool modes, safe text/JSON snapshot recovery, conservative media handling, and shared native Resources access. Resource events contain fixed facts without payloads or capability URIs.
 - **Operation-bound Form Approval**: Adds `--approval=auto|required|off` and per-operation `requestApproval` in both tool modes. Confirmation applies once to the validated request and cannot expand permissions. Legacy forms and modern continuations keep the original job without replaying earlier writes. Local events distinguish approval from dispatch and execution. Refs #8.
 - **Bounded Output Resources**: Large results can include session- and instance-scoped references to safe text, JSON and supported media. Read exact byte ranges with `artifact.read` in Code Mode or `artifacts_read` in conventional mode. Native MCP Resources shares the store. Resource events exclude payloads and URIs. Refs #13.
 - **Unified Bounded Redaction**: Business output, schemas, errors, QuickJS host-bridge values, and protocol errors now share one redaction policy with explicit budgets. It masks registered instance secrets (including Base64, base64url, hex, JSON-escaped, single/double URL-encoded, and fully percent-encoded variants), mixed-case credential headers, cookies, bearer tokens, JWTs, PEM private keys, URL userinfo, and sensitive key/value pairs, while preserving legitimate WAF data such as attack IPs, domains, rules, statistics, and `token=rule-037` placeholder text. Structure traversal is bounded and fail-closed; getters, `toJSON`, cycles, dangerous keys, and budget exhaustion never fall back to raw data. Refs #9.
@@ -47,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Execution Reliability**: Unclassified write failures preserve replay uncertainty in both tool modes. Concurrent callers can cancel discovery independently; the last cancellation records one terminal event without waiting for a late response. Cancelled or released reservations cannot launch a Worker after their slot has been reassigned.
 
 ### Changed
+
+- **Development tooling**: Updates Biome to 2.6.11 and Knip to 6.56.0. Pins both CodeQL steps to 4.39.7 and groups future updates to keep their versions aligned.
 
 - **MCP session ownership**: Shares connection setup, approval continuation and call accounting between adapters. Approval policy types no longer depend on execution or request contracts. Tool names, permission defaults and dependencies are unchanged.
 - **Code Mode Runtime**: Updates `@earendil-works/pi-codemode` to 1.8.0. Guest scripts can declare local `tools` and `console` bindings without colliding with wrapper parameters.
