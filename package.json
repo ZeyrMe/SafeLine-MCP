@@ -58,7 +58,7 @@
     "@modelcontextprotocol/server": "2.5.0",
     "ajv": "8.20.0",
     "commander": "15.1.0",
-    "ssh2": "1.17.0",
+    "ssh2": "2.0.0",
     "swagger2openapi": "7.0.8",
     "zod": "4.6.7"
   },
