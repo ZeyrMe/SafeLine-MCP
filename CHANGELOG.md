@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Update SSH tunnels to `ssh2` 2.0.0, the QuickJS sandbox to `@earendil-works/pi-codemode` 1.11.0 and the MCP server and test client to 2.6.0. Diagnostics and feedback drafts report the updated SDK version. Refs #44, #45, #46.
+- Update Biome to 2.6.12, Knip to 6.58.0 and Node.js type declarations to 24.19.5. Refs #41, #42.
+
 ## [1.2.0] - 2027-01-01
 
 ### Added

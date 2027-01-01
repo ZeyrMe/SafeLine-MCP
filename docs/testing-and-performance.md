@@ -69,7 +69,7 @@ on Windows, whose child termination API does not deliver those signals. EOF cove
 The SDK-client HTTP/HTTPS/SSH E2E cases run with default legacy and explicit auto negotiation and
 assert the actual revision. The pack verifier invokes both modes in both eras from the installed archive.
 
-SDK v2's split packages are pinned at `2.5.0`; the client is development-only, core and the OTel API
+SDK v2's split packages are pinned at `2.6.0`. The client is development-only. Core and the OTel API
 are transitive dependencies. Their presence does not enable telemetry. Strict compilation and
 declaration emission no longer require the v1 HeadersInit ambient shim. The repository's frozen
 install must satisfy the [workspace policy](../pnpm-workspace.yaml). A script may run with existing
