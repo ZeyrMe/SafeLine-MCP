@@ -7,8 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Code Mode can rank authorized operations with English and Chinese terms, generate locally validated request templates and inspect per-instance read capabilities.
+- Optional read helpers preserve redacted values for unfamiliar response shapes. Event paging and incremental aggregation check the instance's parameter and response contract and report partial results.
+
 ### Changed
 
+- File logging can queue up to 1,024 short records within the 512 KiB budget to absorb bursts during segment rotation.
 - Update SSH tunnels to `ssh2` 2.0.0, the QuickJS sandbox to `@earendil-works/pi-codemode` 1.11.0 and the MCP server and test client to 2.6.0. Diagnostics and feedback drafts report the updated SDK version. Refs #44, #45, #46.
 - Update Biome to 2.6.12, Knip to 6.58.0 and Node.js type declarations to 24.19.5. Refs #41, #42.
 

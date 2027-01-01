@@ -76,6 +76,11 @@ install must satisfy the [workspace policy](../pnpm-workspace.yaml). A script ma
 dependencies after an install warning. Record that outcome separately and repeat all gates after a
 successful frozen install.
 
+`tests/server/read-helpers.test.ts` connects an MCP client to one manager with synthetic Swagger
+and OpenAPI documents. It exercises legacy, current, mixed and changed capabilities under the same
+reported version, raw request compatibility, redaction, approval intent, partial event pages and
+shared budgets. `tests/e2e/client-fixture.e2e.test.ts` checks discovery and a single-page read via STDIO.
+
 Redaction (#9) and runtime diagnostics (#12) are covered by focused suites plus real-path
 integration. `tests/security/redact*.test.ts` exercises known-secret variants, mixed-case
 credential headers, cookies, bearer tokens, JWTs, PEM blocks, URL userinfo, JSON escaping, encoded

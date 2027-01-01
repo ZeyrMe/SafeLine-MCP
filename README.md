@@ -235,6 +235,29 @@ Conventional mode provides `instances`, `artifacts_read`, `operation_chain`, `fe
 
 ---
 
+### Discover and read across SafeLine versions
+
+In `search`, `find` ranks the visible catalog using local English and Chinese terms. It accepts the same filters as `catalog` and returns up to 10 matches by default. `example` builds a request from that instance's parameters. Check `missing` for required inputs and `validated` for the local request check. Generating an example sends no business request.
+
+```js
+const matches = await safeline.find({ query: "attack events", method: "GET" });
+const first = matches.operations[0];
+return first ? await safeline.example(first.method, first.path) : null;
+```
+
+In `search` or `execute`, `await safeline.capabilities()` reports availability, required parameters and pagination for each named read on the selected instance. In `execute`, call `safeline.sites.list(query)`, `safeline.sites.get({ id: 7 })`, `safeline.events.list(query)`, `safeline.rules.list(query)`, `safeline.system.arch()`, `safeline.statistics.attackBasic(query)` or `safeline.statistics.attackAdvanced(query)`. Basic and advanced statistics address separate endpoints. Supply the query fields required by your instance.
+
+These helpers and `safeline.query({ method: "GET", path: "/api/open/site" })` expose recognized collections as `items` with optional `total`, `metadata` and `envelope`. Other shapes retain their redacted `value`. Use `safeline.request()` for the original `{ data }` result or when a helper is unavailable.
+
+```js
+const events = (await safeline.capabilities())["events.list"];
+if (!events.pagination) return events;
+const result = await safeline.paginate({ method: "GET", path: events.path, maxPages: 5 });
+return { received: result.items.length, complete: result.complete, reason: result.stopReason };
+```
+
+Automatic paging requires a verified one-based event list with `page`, `page_size`, `data.nodes` and `data.total`. The default page size is 20 or a smaller declared maximum. Set `pageSize` and `maxPages` (1–50, default 5) separately from `query`. Each page uses the shared execution budget. For incremental aggregation, use `for await (const part of safeline.pages(options))`. Inspect the terminal `complete` and `stopReason`. The first request can throw. Later errors, repeated pages, unexpected data and limits can produce partial results. Completion tracks the reported total while live events can change during a read.
+
 ## Conventional Tool Mode
 
 Use conventional tools when an MCP client or model cannot reliably write Code Mode JavaScript:
@@ -260,7 +283,7 @@ Shared schemas can accept arguments that only some instances support, so a call 
 
 - Pass `query` and `headers` as typed values in both modes. For instance, **only if declared** as an integer array and a JSON object respectively, use `query: { ids: [1, 2] }, headers: { "X-Options": { enabled: true } }`. The host validates and encodes them once. Do not pre-encode, `JSON.stringify` the object or supply credentials or override headers.
 - Code Mode preserves `safeline.request()` success as `{ data: <upstream body> }`; conventional tools preserve it as `value`. Empty arrays, `null`, zero, `false`, `201`, `204`, and `206` remain successful results rather than inferred business failures.
-- `requestCount` counts admitted `safeline.request()` calls in Code Mode. A successful conventional API operation reports `1`. Local tools such as `feedback` omit the field. `httpAttempts` counts actual HTTP attempts, including retries. Local validation and permission rejections dispatch no business request. Only eligible GET requests can retry automatically, on the same instance with the same permissions.
+- `requestCount` counts admitted raw requests and helper reads in Code Mode, including each page. A successful conventional API operation reports `1`. Local tools such as `feedback` omit the field. `httpAttempts` counts actual HTTP attempts, including retries. Local validation and permission rejections dispatch no business request. Only eligible GET requests can retry automatically, on the same instance with the same permissions.
 - Failures expose bounded `source`, `stage`, `dispatch` (`not-dispatched`, `dispatched`, or `unknown`), `outcome`, and `retry` facts, plus HTTP status and selected upstream diagnostics when observed. `outcome: "unknown"` does not prove a write failed or was rolled back; `retry.replay: "unsafe"` means do not blindly repeat it. Retry guidance never performs another request by itself.
 - A caught Code Mode request error exposes sanitized `error.detail`. Uncaught host errors retain the same facts at the MCP boundary; errors deliberately created or modified by a script remain untrusted script errors. Raw error bodies, HTML, stack traces, caller URLs, credentials, and unlisted response headers are not forwarded.
 - Every Code Mode execution includes a frozen `executionSummary`: `requested = succeeded + failed + unknown + unsettled`, and `notDispatched = requested - dispatched - unknownDispatch`. Wait counts/accounting and an optional `termination` describe budget, timeout, cancellation, and host failures. These facts do not infer unexecuted future loop iterations, confirmed business side effects, or safe replay. `runtime.budget()` is an observation, not a reservation or a guarantee of upstream success. For a `429`, inspect its `retry.afterSeconds` and explicitly choose a bounded wait or stop; no request is automatically resubmitted.

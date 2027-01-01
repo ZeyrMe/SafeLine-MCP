@@ -16,7 +16,8 @@ export const DEFAULT_MAX_SEGMENT_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_MAX_SEGMENTS = 2;
 export const DEFAULT_MAX_DIRECTORY_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-export const DEFAULT_MAX_QUEUE_EVENTS = 256;
+// Absorb bursts of short records during rotation, still bounded by the byte cap.
+export const DEFAULT_MAX_QUEUE_EVENTS = 1024;
 export const DEFAULT_MAX_QUEUE_BYTES = 512 * 1024;
 export const DEFAULT_FLUSH_TIMEOUT_MS = 1000;
 

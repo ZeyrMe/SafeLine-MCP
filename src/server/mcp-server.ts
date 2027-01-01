@@ -177,6 +177,7 @@ export function createSafeLineMcpServer(
             schemaDocument: searchContext.schemaDocument,
             catalog: searchContext.catalog,
             operation: searchContext.operation,
+            validateExample: searchContext.validateExample,
             code: args.code,
             ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
             signal: ctx.mcpReq.signal,
@@ -273,7 +274,14 @@ export function createSafeLineMcpServer(
                 feedbackDraft: (input, readSignal) =>
                   host.drafts.draft(input, readSignal, resolvedInstance),
                 code: args.code,
-                executeRequest: (request, requestSignal, onResponseBytes, onHttpAttempt) =>
+                readContext: (readSignal) => manager.getSearchContext(resolvedInstance, readSignal),
+                executeRequest: (
+                  request,
+                  requestSignal,
+                  onResponseBytes,
+                  onHttpAttempt,
+                  expectedReadKey,
+                ) =>
                   manager.executeRequest(
                     resolvedInstance,
                     request,
@@ -282,6 +290,7 @@ export function createSafeLineMcpServer(
                     onHttpAttempt,
                     call.scope,
                     channel,
+                    expectedReadKey,
                   ),
                 ...(args.truncate === undefined ? {} : { truncate: args.truncate }),
                 signal,

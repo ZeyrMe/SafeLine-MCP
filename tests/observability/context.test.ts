@@ -186,9 +186,9 @@ describe("process.end sink state", () => {
       const setup = await setupObservability({ mode: "file", level: "info", directory });
       try {
         expect(setup.sinkState()).toBe("file");
-        // The queue holds at most 256 events and drains asynchronously.
-        // Recording more than that in one tick drops the surplus.
-        for (let index = 0; index < 300; index += 1) {
+        // A small burst fits during rotation. Overflow in the same tick drops the surplus.
+        for (let index = 0; index < 1200; index += 1) {
+          if (index === 1000) expect(setup.sinkState()).toBe("file");
           setup.recorder.record({ eventName: "call.start", tool: "instances" });
         }
         expect(setup.sinkState()).toBe("degraded");
@@ -196,17 +196,17 @@ describe("process.end sink state", () => {
           expect(setup.memory.snapshot().at(-1)).toMatchObject({
             eventName: "sink.gap",
             gap: "queue",
-            dropped: 47,
+            dropped: 179,
           }),
         );
         recordProcessEnd(setup.recorder, { reason: "eof", sinkState: setup.sinkState() });
         await setup.close();
         const events = setup.memory.snapshot();
-        expect(events.filter((event) => event.eventName === "call.start")).toHaveLength(300);
+        expect(events.filter((event) => event.eventName === "call.start")).toHaveLength(1200);
         expect(events.filter((event) => event.eventName === "sink.gap")).toHaveLength(1);
         expect(events.at(-1)).toMatchObject({
           eventName: "process.end",
-          seq: 301,
+          seq: 1201,
           sinkState: "degraded",
         });
       } finally {

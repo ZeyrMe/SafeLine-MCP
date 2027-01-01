@@ -31,7 +31,10 @@ import type {
   ApiOperation,
   SanitizedSchemaDocument,
 } from "../types/contracts.js";
+import { exampleFor, findOperations } from "./discovery.js";
 import { type FormattedOutput, formatAndTruncateOutput } from "./output.js";
+import { withReadHelpers } from "./read-helpers.js";
+import { capabilities, normalizeRead, type OperationLookup, prepareRead } from "./reads.js";
 import {
   EXECUTION_TIMEOUT_MS,
   ExecutionRuntime,
@@ -63,6 +66,12 @@ const BUDGET_GLOBAL_NAME = "runtime.budget";
 const CATALOG_SIGNATURE =
   '(filter?: { query?: string; path?: string; category?: string; tag?: string; method?: string; tier?: "readonly" | "full"; offset?: number; limit?: number }): Promise<ApiCatalog>';
 const OPERATION_SIGNATURE = "(method: string, path: string): Promise<ApiOperation | null>";
+const FIND_SIGNATURE =
+  "(filter: { query: string; method?: string; category?: string; path?: string; tag?: string; tier?: 'readonly' | 'full'; limit?: number; offset?: number }): Promise<ApiCatalog>";
+const EXAMPLE_SIGNATURE =
+  "(method: string, path: string): Promise<{request: object; missing: string[]; validated: boolean} | null>";
+const CAPABILITIES_SIGNATURE =
+  "(): Promise<Record<string, {available: boolean; path?: string; pagination?: boolean; defaultPageSize?: number; required?: string[]}>>";
 const SCHEMA_SIGNATURE = "(): Promise<SanitizedSchemaDocument>";
 const EXECUTE_DESCRIPTION =
   "Use a search-verified method and concrete path. Pass declared query and header values as typed JS (scalars, arrays, objects); the host encodes them. Do not JSON.stringify JSON parameters or supply credentials/override headers. Omit body for GET.";
@@ -398,6 +407,7 @@ interface ExecuteRequestResponse {
 type LocalQuery = (input: unknown, signal: AbortSignal) => Promise<Record<string, unknown>>;
 
 export interface RunSearchSandboxOptions {
+  readonly validateExample?: (request: unknown) => boolean;
   readonly instanceName: string;
   readonly schemaDocument?: SanitizedSchemaDocument;
   readonly code: string;
@@ -411,6 +421,7 @@ export interface RunSearchSandboxOptions {
 }
 
 export interface RunExecuteSandboxOptions {
+  readonly readContext?: (signal: AbortSignal) => Promise<{ readonly operation: OperationLookup }>;
   readonly instanceName: string;
   readonly code: string;
   readonly executeRequest: (
@@ -418,6 +429,7 @@ export interface RunExecuteSandboxOptions {
     signal: AbortSignal,
     onResponseBytes?: (deltaBytes: number) => void,
     onHttpAttempt?: (attempt: number) => void,
+    expectedReadKey?: string,
   ) => Promise<ExecuteRequestResponse>;
   readonly truncate?: boolean;
   readonly signal?: AbortSignal;
@@ -534,7 +546,7 @@ export async function runExecuteSandbox(
   try {
     reservation = await pool.reserve({ signal: runtime.signal });
     sandbox = createSandbox(reservation, options.timeoutMs, []);
-    const executeGlobal = createExecuteGlobal(
+    const runRequest = createRequestRunner(
       options.executeRequest,
       runtime,
       maxConcurrency,
@@ -546,7 +558,7 @@ export async function runExecuteSandbox(
     const globals: StructuredGlobal[] = [
       {
         name: EXECUTE_GLOBAL_NAME,
-        execute: (request, context) => executeGlobal.execute(request, context) as Promise<unknown>,
+        execute: (request, context) => runRequest(request, context.signal),
       },
       {
         name: SLEEP_GLOBAL_NAME,
@@ -557,6 +569,20 @@ export async function runExecuteSandbox(
         execute: () => runtime.budget(),
       },
     ];
+    const readContext = options.readContext;
+    if (readContext) {
+      globals.push(
+        {
+          name: "safeline.query",
+          execute: (input, context) => runRequest(input, context.signal, readContext),
+        },
+        {
+          name: "safeline.capabilities",
+          execute: async (_, context) =>
+            capabilities((await readContext(context.signal)).operation),
+        },
+      );
+    }
     const onLocalQuery = () => {
       localQueryInvoked = true;
     };
@@ -573,14 +599,18 @@ export async function runExecuteSandbox(
         execute: artifactRead.execute,
       });
     }
-    const result = await executeStructuredSandbox(sandbox, options.code, {
-      signal: runtime.signal,
-      timeoutMs: options.timeoutMs ?? SANDBOX_TIMEOUT_MS,
-      ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
-      globals,
-      deliveryObservers,
-      runtime,
-    });
+    const result = await executeStructuredSandbox(
+      sandbox,
+      readContext ? withReadHelpers(options.code) : options.code,
+      {
+        signal: runtime.signal,
+        timeoutMs: options.timeoutMs ?? SANDBOX_TIMEOUT_MS,
+        ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
+        globals,
+        deliveryObservers,
+        runtime,
+      },
+    );
     termination ??= runtime.termination;
     termination ??= resultTermination(result);
     summary = runtime.finish(termination);
@@ -634,6 +664,21 @@ export function getSearchDeclarations(): string {
     tools: [],
     globals: [
       declarationTool(
+        "safeline.find",
+        "Rank authorized catalog entries by English or Chinese terms, e.g. 攻击记录. Default limit 10.",
+        FIND_SIGNATURE,
+      ),
+      declarationTool(
+        "safeline.example",
+        "Build a request template with missing inputs and local validation status. Never sends it.",
+        EXAMPLE_SIGNATURE,
+      ),
+      declarationTool(
+        "safeline.capabilities",
+        "Check named read helpers and verified pagination on this instance.",
+        CAPABILITIES_SIGNATURE,
+      ),
+      declarationTool(
         SEARCH_CATALOG_GLOBAL_NAME,
         "Return a lightweight, paginated catalog of authorized SafeLine operations. Filter by query text, path, category, tag, method, or permission tier; reads no network data.",
         CATALOG_SIGNATURE,
@@ -659,6 +704,16 @@ export function getExecuteDeclarations(): string {
       globals: [
         declarationTool(EXECUTE_GLOBAL_NAME, EXECUTE_DESCRIPTION, EXECUTE_SIGNATURE),
         declarationTool(
+          "safeline.capabilities",
+          "Check named reads, required inputs and pagination before use.",
+          CAPABILITIES_SIGNATURE,
+        ),
+        declarationTool(
+          "safeline.query",
+          "Read a literal readonly GET. Collections expose items and optional total. Other shapes retain value. Named reads: safeline.sites.list(query?), sites.get({id}), events.list(query?), rules.list(), system.arch(), statistics.attackBasic() or attackAdvanced() under safeline.",
+          "(request: {method:'GET'; path:string; query?:object; headers?:object; requestApproval?:boolean}): Promise<unknown>",
+        ),
+        declarationTool(
           SLEEP_GLOBAL_NAME,
           "Wait between bounded samples without Node timers. Reservations count against the execution and wait budgets; parallel waits share that budget.",
           SLEEP_SIGNATURE,
@@ -680,6 +735,7 @@ export function getExecuteDeclarations(): string {
         ),
       ],
     }) +
+    "\nsafeline.paginate({method:'GET',path:'/api/open/events',query?,pageSize?,maxPages?}) returns a promise for {items,pagesFetched,complete,stopReason}. Check complete. Iterate safeline.pages(options) with for await for streaming. Requires pagination capability." +
     "\nchain.list(input: { instance?: string; since?: string; until?: string; outcome?: string; limit?: number; cursor?: string }): Promise<unknown>;\nchain.read(input: { callId: string; instance?: string; limit?: number; cursor?: string }): Promise<unknown>; // Local evidence only, max 8 queries / 256 KiB per execute. Use after multi-step work; never replays or approves. Missing evidence is unknown."
   );
 }
@@ -716,6 +772,31 @@ function createSearchGlobals(options: RunSearchSandboxOptions): CodemodeTool[] {
 
   return [
     {
+      name: "safeline.find",
+      description: "Rank visible operations",
+      signature: FIND_SIGNATURE,
+      execute: (args) => findOperations(catalog, assertApiCatalogFilter(args)),
+    },
+    {
+      name: "safeline.example",
+      description: "Build a local template",
+      signature: EXAMPLE_SIGNATURE,
+      spread: true,
+      execute: (args) => {
+        const [method, path] = args as [unknown, unknown];
+        if (typeof method !== "string" || typeof path !== "string")
+          throw new Error("Expected method and path");
+        const op = operation(method, path);
+        return op ? exampleFor(op, options.validateExample) : null;
+      },
+    },
+    {
+      name: "safeline.capabilities",
+      description: "Inspect read support",
+      signature: CAPABILITIES_SIGNATURE,
+      execute: () => capabilities(operation),
+    },
+    {
       name: SEARCH_CATALOG_GLOBAL_NAME,
       description:
         "Return a lightweight, paginated catalog of authorized SafeLine operations. Filter by query text, path, category, tag, method, or permission tier; reads no network data.",
@@ -746,98 +827,99 @@ function createSearchGlobals(options: RunSearchSandboxOptions): CodemodeTool[] {
   ];
 }
 
-function createExecuteGlobal(
+function createRequestRunner(
   executeRequest: RunExecuteSandboxOptions["executeRequest"],
   runtime: ExecutionRuntime,
   maxConcurrency: number,
   recordHttpAttempts: (attempt: number) => void,
   deliveryObservers: WeakMap<object, DeliveryObserver>,
-): CodemodeTool {
+) {
   const queue = new RequestQueue(maxConcurrency, runtime);
-  return {
-    name: EXECUTE_GLOBAL_NAME,
-    description: EXECUTE_DESCRIPTION,
-    signature: EXECUTE_SIGNATURE,
-    execute: async (request, context) => {
-      const facts = runtime.admitRequest();
-      const requestSignal = AbortSignal.any([context.signal, runtime.signal]);
-      let observedAttempts = 0;
-      let lease: (() => void) | undefined;
+  return async (
+    input: unknown,
+    signal: AbortSignal,
+    readContext?: RunExecuteSandboxOptions["readContext"],
+  ) => {
+    const facts = runtime.admitRequest();
+    const requestSignal = AbortSignal.any([signal, runtime.signal]);
+    let observedAttempts = 0;
+    let lease: (() => void) | undefined;
 
-      let responseObserver: DeliveryObserver | undefined;
-      let streamedBytes = 0;
-      const onHttpAttempt = (_attempt: number): void => {
-        observedAttempts += 1;
-        runtime.markUnknownDispatch(facts);
-        recordHttpAttempts(1);
-      };
-      const onResponseBytes = (deltaBytes: number): void => {
-        if (deltaBytes <= 0 || !Number.isFinite(deltaBytes)) {
-          return;
-        }
-        streamedBytes += deltaBytes;
-        runtime.markDispatched(facts);
-        runtime.chargeResponse(deltaBytes);
-      };
-
-      try {
-        lease = await queue.acquire(context.signal);
-        const response = await executeRequest(
-          request,
-          requestSignal,
-          onResponseBytes,
-          onHttpAttempt,
-        );
-        responseObserver = response.observeDelivery;
-        if (observedAttempts === 0) {
-          recordHttpAttempts(response.httpAttempts ?? 0);
-          if ((response.httpAttempts ?? 0) > 0) runtime.markDispatched(facts);
-        }
-        runtime.chargeResponse(Math.max(0, responseBytes(response) - streamedBytes));
-        if (requestSignal.aborted) {
-          throw localExecutionError(
-            "cancelled",
-            "Execution aborted; completed request data is unavailable to this script",
-            {
-              source: "cancellation",
-              stage: "request",
-              dispatch: "unknown",
-              outcome: "unknown",
-            },
-          );
-        }
-        runtime.markDispatched(facts);
-        runtime.settleRequest({ success: true, dispatch: "dispatched" }, facts);
-        const value = { data: response.data };
-        if (responseObserver !== undefined) deliveryObservers.set(value, responseObserver);
-        return value;
-      } catch (error) {
-        notifyDelivery(responseObserver, "response_discarded");
-        const failure = executionFailurePayload(error);
-        const original =
-          typeof error === "object" && error !== null && "detail" in error
-            ? error.detail
-            : undefined;
-        const observedDispatch = original === undefined ? undefined : failure.detail.dispatch;
-        runtime.settleRequest(
-          {
-            success: false,
-            dispatch:
-              runtime.signal.aborted || observedDispatch === undefined
-                ? facts.dispatch
-                : observedDispatch,
-            outcome:
-              runtime.signal.aborted && facts.dispatch !== "not-dispatched"
-                ? "unknown"
-                : failure.detail.outcome,
-          },
-          facts,
-        );
-        throw error;
-      } finally {
-        lease?.();
+    let responseObserver: DeliveryObserver | undefined;
+    let streamedBytes = 0;
+    const onHttpAttempt = (_attempt: number): void => {
+      observedAttempts += 1;
+      runtime.markUnknownDispatch(facts);
+      recordHttpAttempts(1);
+    };
+    const onResponseBytes = (deltaBytes: number): void => {
+      if (deltaBytes <= 0 || !Number.isFinite(deltaBytes)) {
+        return;
       }
-    },
+      streamedBytes += deltaBytes;
+      runtime.markDispatched(facts);
+      runtime.chargeResponse(deltaBytes);
+    };
+
+    try {
+      lease = await queue.acquire(signal);
+      const read = readContext
+        ? prepareRead(input, (await readContext(requestSignal)).operation)
+        : undefined;
+      const response = await executeRequest(
+        read ? read.request : input,
+        requestSignal,
+        onResponseBytes,
+        onHttpAttempt,
+        read ? `GET ${read.op.path}` : undefined,
+      );
+      responseObserver = response.observeDelivery;
+      if (observedAttempts === 0) {
+        recordHttpAttempts(response.httpAttempts ?? 0);
+        if ((response.httpAttempts ?? 0) > 0) runtime.markDispatched(facts);
+      }
+      runtime.chargeResponse(Math.max(0, responseBytes(response) - streamedBytes));
+      if (requestSignal.aborted) {
+        throw localExecutionError(
+          "cancelled",
+          "Execution aborted; completed request data is unavailable to this script",
+          {
+            source: "cancellation",
+            stage: "request",
+            dispatch: "unknown",
+            outcome: "unknown",
+          },
+        );
+      }
+      runtime.markDispatched(facts);
+      const value = read ? normalizeRead(read.op, response.data) : { data: response.data };
+      runtime.settleRequest({ success: true, dispatch: "dispatched" }, facts);
+      if (responseObserver !== undefined) deliveryObservers.set(value, responseObserver);
+      return value;
+    } catch (error) {
+      notifyDelivery(responseObserver, "response_discarded");
+      const failure = executionFailurePayload(error);
+      const original =
+        typeof error === "object" && error !== null && "detail" in error ? error.detail : undefined;
+      const observedDispatch = original === undefined ? undefined : failure.detail.dispatch;
+      runtime.settleRequest(
+        {
+          success: false,
+          dispatch:
+            runtime.signal.aborted || observedDispatch === undefined
+              ? facts.dispatch
+              : observedDispatch,
+          outcome:
+            runtime.signal.aborted && facts.dispatch !== "not-dispatched"
+              ? "unknown"
+              : failure.detail.outcome,
+        },
+        facts,
+      );
+      throw error;
+    } finally {
+      lease?.();
+    }
   };
 }
 

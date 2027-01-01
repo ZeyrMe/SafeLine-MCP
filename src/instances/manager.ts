@@ -89,6 +89,7 @@ export interface ExecutedApiResult {
 }
 
 export interface SearchContext {
+  readonly validateExample: (request: unknown) => boolean;
   readonly instanceName: string;
   readonly schemaDocument: SanitizedSchemaDocument;
   readonly catalog: (filter?: ApiCatalogFilter) => ApiCatalog;
@@ -393,6 +394,19 @@ export class InstanceManager {
       schemaDocument: instance.schemaDocument,
       catalog: (filter) => toApiCatalog(name, permission, index, filter, this.#secrets),
       operation: (method, path) => getApiOperation(permission, index, method, path, this.#secrets),
+      validateExample: (request) => {
+        try {
+          validateAndPrepareRequest({
+            request,
+            permission,
+            index,
+            allowedTierCheck: resolveWhitelistTier,
+          });
+          return true;
+        } catch {
+          return false;
+        }
+      },
     };
   }
 
@@ -404,6 +418,7 @@ export class InstanceManager {
     onHttpAttempt?: (attempt: number) => void,
     callScope?: CallScope,
     approvalChannel?: ApprovalChannel,
+    expectedReadKey?: string,
   ): Promise<ExecutedApiResult> {
     const method = readRequestMethod(rawRequest);
     const rawOperationKey = readRequestOperationKey(rawRequest);
@@ -433,6 +448,9 @@ export class InstanceManager {
       throw failure;
     }
     return this.#executeReadyRequest(instance, rawRequest, signal, onResponseBytes, {
+      ...(expectedReadKey === undefined
+        ? {}
+        : { expectedOperationKey: expectedReadKey, readOnly: true }),
       ...(onHttpAttempt === undefined ? {} : { onAttempt: onHttpAttempt }),
       ...(operation === undefined ? {} : { operation }),
       ...(approvalChannel === undefined ? {} : { approvalChannel }),
@@ -621,6 +639,7 @@ export class InstanceManager {
     onResponseBytes?: (deltaBytes: number) => void,
     options: {
       readonly expectedOperationKey?: string;
+      readonly readOnly?: boolean;
       readonly onAttempt?: (attempt: number) => void;
       readonly operation?: OperationScope;
       readonly approvalChannel?: ApprovalChannel;
@@ -638,7 +657,7 @@ export class InstanceManager {
     try {
       prepared = validateAndPrepareRequest({
         request: rawRequest,
-        permission: instance.config.permission,
+        permission: options.readOnly ? "readonly" : instance.config.permission,
         index: instance.index,
         allowedTierCheck: resolveWhitelistTier,
       });

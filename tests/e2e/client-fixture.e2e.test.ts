@@ -81,6 +81,25 @@ describe.each(["codemode", "conventional"])("offline client fixture (%s)", (mode
           });
           const events = (page: number) =>
             call(operation("GET", "/api/open/events", { query: { page } }));
+          if (codeMode) {
+            expect(
+              await call({
+                name: "search",
+                arguments: {
+                  code: 'return (await safeline.find({query:"攻击记录"})).operations[0].path;',
+                },
+              }),
+            ).toMatchObject({ value: "/api/open/events" });
+            expect(
+              await call({
+                name: "execute",
+                arguments: { code: "return await safeline.events.list({page:1});" },
+              }),
+            ).toMatchObject({
+              requestCount: 1,
+              value: { kind: "collection", total: 1, items: [{ id: 101 }] },
+            });
+          }
           expect(await events(1)).toMatchObject({
             value: { data: { total: 1, nodes: [{ id: 101 }] } },
           });
@@ -152,7 +171,7 @@ describe.each(["codemode", "conventional"])("offline client fixture (%s)", (mode
         child.assertProtocolClean();
         const counts = {
           discovery: 1,
-          eventsGET: decision === "decline" ? 2 : 0,
+          eventsGET: decision === "decline" ? (codeMode ? 3 : 2) : 0,
           siteGET: decision === "decline" ? 1 : 0,
           simulatedPOST: decision === "accept" ? 1 : 0,
         };

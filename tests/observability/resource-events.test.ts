@@ -55,7 +55,7 @@ describe("resource event boundaries", () => {
         if (uri === undefined) throw new Error("missing reference");
         transaction.commit([uri]);
         let last = "";
-        for (let index = 0; index < 300; index += 1) {
+        for (let index = 0; index < 1200; index += 1) {
           last = session.read("fixture", uri, 0, 1024, undefined, (fact) =>
             recordResource(scope, fact),
           ).data;
@@ -64,7 +64,7 @@ describe("resource event boundaries", () => {
         expect(setup.sinkState()).toBe(mode === "file" ? "degraded" : mode);
         const events = setup.memory.snapshot();
         expect(events.filter((event) => event.eventName === "resource.activity")).toHaveLength(
-          mode === "off" ? 0 : 300,
+          mode === "off" ? 0 : 1200,
         );
         await setup.close();
         let serialized = JSON.stringify(events);

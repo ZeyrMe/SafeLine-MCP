@@ -137,7 +137,7 @@ describe("search sandbox", () => {
           catalogLimit: catalog.limit,
           operationSummary: operation?.summary,
           hasRequest: "request" in safeline,
-          members: Object.keys(safeline),
+          members: Object.keys(safeline).sort(),
         };
       `,
     });
@@ -151,7 +151,14 @@ describe("search sandbox", () => {
     expect(value["catalogLimit"]).toBe(1);
     expect(value["operationSummary"]).toBe("List events");
     expect(value["hasRequest"]).toBe(false);
-    expect(value["members"]).toEqual(["catalog", "operation", "schema"].sort());
+    expect(value["members"]).toEqual([
+      "capabilities",
+      "catalog",
+      "example",
+      "find",
+      "operation",
+      "schema",
+    ]);
   });
 
   it("declares all search globals and rejects unknown catalog filters", async () => {

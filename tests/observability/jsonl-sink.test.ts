@@ -407,9 +407,9 @@ describe("JsonlSink", () => {
       const lines = await readJsonLines(join(directory, files[0] ?? ""));
       const events = lines.slice(1).map((line) => validateRuntimeEvent(line));
       expect(events).not.toContain(null);
-      expect(events).toHaveLength(255);
+      expect(events).toHaveLength(1023);
       expect(events.slice(-2)).toMatchObject([
-        { eventName: "sink.gap", seq: 1200, gap: "queue", dropped: 947 },
+        { eventName: "sink.gap", seq: 1200, gap: "queue", dropped: 179 },
         { eventName: "process.end", seq: 1201, sinkState: "degraded" },
       ]);
       expect(setup.memory.snapshot().slice(-2)).toEqual(events.slice(-2));

@@ -231,6 +231,29 @@ return {
 
 ---
 
+### 跨版本发现与只读查询
+
+在 `search` 中，`find` 使用本地中英文词表对权限可见的接口排序，支持 `catalog` 的筛选条件，默认最多返回 10 条。`example` 根据所选实例的参数生成请求模板。`missing` 列出需要补齐的必填项，`validated` 表示是否通过本地请求校验。生成示例不会发送业务请求。
+
+```js
+const matches = await safeline.find({ query: "查询网站攻击记录", method: "GET" });
+const first = matches.operations[0];
+return first ? await safeline.example(first.method, first.path) : null;
+```
+
+在 `search` 或 `execute` 中，`await safeline.capabilities()` 按所选实例列出各辅助方法的可用性、必填参数和分页支持。在 `execute` 中可调用 `safeline.sites.list(query)`、`safeline.sites.get({ id: 7 })`、`safeline.events.list(query)`、`safeline.rules.list(query)`、`safeline.system.arch()`、`safeline.statistics.attackBasic(query)` 和 `safeline.statistics.attackAdvanced(query)`。基础统计和高级统计各自对应独立接口。请按当前实例的要求传入查询参数。
+
+这些方法和 `safeline.query({ method: "GET", path: "/api/open/site" })` 将可识别的列表整理为 `items`，按实际响应保留 `total`、`metadata` 和 `envelope`。其他结构通过 `value` 保留脱敏后的原值。需要原始 `{ data }` 结构或辅助方法不可用时，可调用 `safeline.request()`。
+
+```js
+const events = (await safeline.capabilities())["events.list"];
+if (!events.pagination) return events;
+const result = await safeline.paginate({ method: "GET", path: events.path, maxPages: 5 });
+return { received: result.items.length, complete: result.complete, reason: result.stopReason };
+```
+
+自动分页仅支持已确认从第 1 页开始，且声明了 `page`、`page_size`、`data.nodes` 和 `data.total` 的事件列表。默认每页 20 条，实例声明的上限更低时按该上限取值。在 `query` 外设置 `pageSize` 和 `maxPages`（1–50，默认 5）。每页都消耗本次执行的共享预算。逐页聚合可使用 `for await (const part of safeline.pages(options))`。请检查末次返回的 `complete` 和 `stopReason`。首个请求失败会抛出异常，后续请求失败、重复页、数据异常或达到上限时可能只返回部分结果。完整性按接口报告的总数判断，读取期间实时事件仍可能变化。
+
 ## 传统工具模式
 
 当 MCP 客户端或模型无法可靠编写 Code Mode JavaScript 时，可使用传统工具：
@@ -256,7 +279,7 @@ npx -y @zeyrme/safeline-mcp --url https://waf.example.com:9443 --codemode=false
 
 - 两种模式都按声明类型传入 `query` 和 `headers`。例如，**仅当接口分别声明了整数数组和 JSON 对象时**，可传 `query: { ids: [1, 2] }, headers: { "X-Options": { enabled: true } }`。宿主负责校验并编码一次，不要预编码、对对象先做 `JSON.stringify`，也不要传入凭据或覆盖请求行为的 Header。
 - Code Mode 的 `safeline.request()` 成功时仍返回 `{ data: <上游正文> }`；传统工具仍以 `value` 保存上游正文。空数组、`null`、零、`false`、`201`、`204` 与 `206` 都保持成功结果，不推测为业务失败。
-- Code Mode 的 `requestCount` 统计获准进入执行队列的 `safeline.request()` 调用。传统模式的业务操作成功时该值为 `1`，`feedback` 等本地工具省略该字段。`httpAttempts` 统计实际 HTTP 尝试次数，包含重试。本地校验或权限检查拒绝时不派发业务请求。只有符合条件的 GET 请求会在同一实例、相同权限下自动重试。
+- Code Mode 的 `requestCount` 统计获准进入执行队列的原始请求及辅助查询，分页时每页单独计数。传统模式的业务操作成功时该值为 `1`，`feedback` 等本地工具省略该字段。`httpAttempts` 统计实际 HTTP 尝试次数，包含重试。本地校验或权限检查拒绝时不派发业务请求。只有符合条件的 GET 请求会在同一实例、相同权限下自动重试。
 - 错误包含有界的 `source`、`stage`、`dispatch`（`not-dispatched`、`dispatched`、`unknown`）、`outcome` 和 `retry` 事实，以及实际观察到的 HTTP 状态和选定上游诊断。`outcome: "unknown"` 不代表写入失败或已回滚；`retry.replay: "unsafe"` 表示不得盲目重放。重试建议本身不会执行请求。
 - Code Mode 捕获到的请求错误提供脱敏后的 `error.detail`；未捕获的宿主错误在 MCP 外层保留同样事实。脚本自行创建或修改的异常仍是不可信脚本错误。原始错误正文、HTML、stack、调用方 URL、凭据及未列入白名单的响应头不会透传。
 - 每次 Code Mode 执行包含冻结的 `executionSummary`：`requested = succeeded + failed + unknown + unsettled`，且 `notDispatched = requested - dispatched - unknownDispatch`。等待统计与可选 `termination` 描述预算、超时、取消及宿主失败。这些事实不推断未来循环迭代、已确认业务副作用或安全重放。`runtime.budget()` 只是观察值，不是预留许可或上游成功保证。遇到 `429` 时可读取 `retry.afterSeconds`，显式选择有界等待或停止；不会自动重新提交请求。
