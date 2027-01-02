@@ -190,18 +190,21 @@ corepack pnpm run build
 接入后你可以直接这样向 AI 提问：
 
 - **“检查所有雷池实例的就绪状态和当前权限级别。”** → 调用 `instances()`
-- **“列出当前防护的应用名称、域名和拦截数，不要返回图标 Base64。”** → `search()` 查表后在 `execute()` 中做字段投影
+- **“列出当前防护的应用名称、域名和拦截数，不要返回图标 Base64。”** → 在 `execute()` 中检查 `sites.list` 是否可用并选取字段
 - **“分页拉取最近 20 条攻击事件并按站点或规则汇总。”** → 在 `execute()` 沙箱内一次请求或并发汇总
 - **“尝试在只读实例上新建站点。”** → 本地权限检查在派发前拒绝该操作，返回的 `error.kind` 为 `permission_denied`。
 
-由于雷池列表接口（例如 `GET /api/open/site`）普遍采用两层信封 `{ data: { data: [...], total }, err, msg }` 且条目中包含大体积 `icon` Base64 字段，模型可在 `execute()` 中精准裁剪输出：
+将 JavaScript 函数体直接传给 `execute`。下面的示例先检查当前实例能否无参数查询站点，可用时只读一次列表，分别报告接口给出的总数和实际收到的条数，并省略大体积图标。
 
 ```js
-const res = await safeline.request({ method: "GET", path: "/api/open/site" });
-const sites = res.data?.data?.data ?? [];
+const cap = (await safeline.capabilities())["sites.list"];
+if (!cap.available || cap.required.length) return cap;
+const result = await safeline.sites.list();
+if (result.kind !== "collection") return { kind: result.kind };
 return {
-  total: res.data?.data?.total ?? 0,
-  sites: sites.map((s) => ({
+  total: result.total,
+  received: result.items.length,
+  sites: result.items.map((s) => ({
     id: s.id,
     title: s.title,
     domains: s.server_names,
@@ -216,11 +219,13 @@ return {
 
 ## 工具一览
 
-| 工具        | 入参                             | 说明                                                                                                                                                |
-| ----------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `instances` | _(无)_                           | 两种模式的 `structuredContent` 均为 `{ instances: [{ name, status, permission, docsStatus, availableOperations, error? }] }`。                      |
-| `search`    | `{ instance?, code, truncate? }` | 在无网络 QuickJS WASM 中执行异步 JS，通过 `safeline.catalog()`、`safeline.operation()` 与 `safeline.schema()` 发现接口并按需阅读权限可见的 Schema。 |
-| `execute`   | `{ instance?, code, truncate? }` | 在 QuickJS WASM 中调用 `await safeline.request({ method, path, query?, body?, headers?, requestApproval? })`，由宿主校验实例权限和参数。            |
+| 工具        | 入参                             | 说明                                                                                                                                    |
+| ----------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `instances` | _(无)_                           | 两种模式的 `structuredContent` 均为 `{ instances: [{ name, status, permission, docsStatus, availableOperations, error? }] }`。          |
+| `search`    | `{ instance?, code, truncate? }` | 用 `safeline.find()` 和 `safeline.example()` 发现接口，或通过同一命名空间的 `catalog()`、`operation()` 和 `schema()` 检查授权接口定义。 |
+| `execute`   | `{ instance?, code, truncate? }` | 常见查询用 `safeline.sites.list()` 等辅助方法，其他只读 GET 用 `safeline.query()`，调用原始 API 用 `safeline.request()`。               |
+
+两个工具都在 QuickJS 中运行异步函数体。直接写 `return await safeline.capabilities();`。单独写 `async () => { ... }` 只会定义函数。脚本疑似采用这种写法且没有输出或 API 请求时，`hints` 可能包含 `UNINVOKED_FUNCTION` 和改写示例。
 
 配置多个实例时，调用 `search` 和 `execute` 都要在外层传入 `instance`。在 `execute` 中还可以
 [读取已保存的输出](#有界输出资源)、[查询操作链](#操作链按需查询15)或[起草 Issue](#在本地起草-github-issue17)。这些本地操作不会发起雷池 API 请求。
@@ -244,6 +249,8 @@ return first ? await safeline.example(first.method, first.path) : null;
 在 `search` 或 `execute` 中，`await safeline.capabilities()` 按所选实例列出各辅助方法的可用性、必填参数和分页支持。在 `execute` 中可调用 `safeline.sites.list(query)`、`safeline.sites.get({ id: 7 })`、`safeline.events.list(query)`、`safeline.rules.list(query)`、`safeline.system.arch()`、`safeline.statistics.attackBasic(query)` 和 `safeline.statistics.attackAdvanced(query)`。基础统计和高级统计各自对应独立接口。请按当前实例的要求传入查询参数。
 
 这些方法和 `safeline.query({ method: "GET", path: "/api/open/site" })` 将可识别的列表整理为 `items`，按实际响应保留 `total`、`metadata` 和 `envelope`。其他结构通过 `value` 保留脱敏后的原值。需要原始 `{ data }` 结构或辅助方法不可用时，可调用 `safeline.request()`。
+
+只有 `kind: "collection"` 表示识别到了列表。原始 HTTP 正文为 `{ data: { nodes, total } }` 时，列表位于 `res.data.data.nodes`。字段缺失或 `kind: "unrecognized"` 时，数量未知。报告零事件前应核对当前接口的筛选条件和时间单位。仅凭 `start` 或 `end` 的整数类型无法区分秒和毫秒，无法确认时应说明时间范围尚未核实。
 
 ```js
 const events = (await safeline.capabilities())["events.list"];

@@ -34,6 +34,7 @@ const paging = [
 ];
 const basic = { "/stat/basic/attack": get() };
 const current = {
+  "/open/cert": get([], envelope("nodes")),
   "/stat/advance/attack": get(),
   "/open/events": get(paging, envelope("nodes")),
   "/open/site": {
@@ -51,6 +52,9 @@ const current = {
 };
 const versions: Record<string, unknown> = {
   legacy: basic,
+  filtered: {
+    "/open/site": get([{ in: "query", name: "group", type: "integer", required: true }]),
+  },
   openapi: {
     "/api/open/events": {
       get: {
@@ -147,6 +151,112 @@ async function call(instance: string, code: string, name = "execute") {
 }
 
 describe("instance-specific reads through the Code Mode MCP client", () => {
+  it("runs the published examples against each instance's actual contract", async () => {
+    const { tools } = await client.listTools();
+    function example(name: string) {
+      const description = tools.find((tool) => tool.name === name)?.description;
+      const code = description?.match(/Example: `([^`]+)`/)?.[1];
+      if (!code) throw new Error(`Missing example for ${name}`);
+      return code;
+    }
+    const search = example("search");
+    const execute = example("execute");
+    expect(await call("current", search, "search")).toMatchObject({
+      value: { request: { method: "GET", path: "/api/open/cert" }, validated: true },
+    });
+    expect(await call("legacy", search, "search")).toMatchObject({ value: null });
+    expect(
+      await call(
+        "current",
+        'return (await safeline.find({query:"快到期的证书"})).operations[0].path',
+        "search",
+      ),
+    ).toMatchObject({ value: "/api/open/cert" });
+    expect(await call("filtered", execute)).toMatchObject({
+      value: { available: true, required: ["query.group"] },
+      requestCount: 0,
+    });
+    for (const instance of ["legacy", "changed"]) {
+      expect(await call(instance, execute)).toMatchObject({
+        value: { available: false },
+        requestCount: 0,
+      });
+    }
+    expect(calls).toHaveLength(0);
+    responses = [
+      { data: { data: [{ id: 1 }], total: 3 } },
+      { data: { data: [{ id: 1 }] } },
+      { data: { data: [], total: 0 } },
+      { data: { other: [], total: 0 } },
+    ];
+    for (const value of [
+      { total: 3, received: 1 },
+      { received: 1 },
+      { total: 0, received: 0 },
+      { kind: "unrecognized" },
+    ]) {
+      const result = await call("current", execute);
+      expect(result["value"]).toEqual(value);
+      expect(result["httpAttempts"]).toBe(1);
+    }
+    expect(calls).toHaveLength(4);
+  });
+
+  it.each(["search", "execute"])(
+    "suggests a body for an uncalled arrow in %s without running it",
+    async (name) => {
+      const script =
+        'async () => { return await safeline.request({method:"POST",path:"/api/open/site"}); };';
+      const result = await call("mixed", script, name);
+      expect(result).toMatchObject({ ok: true, hints: [{ code: "UNINVOKED_FUNCTION" }] });
+      expect(result).not.toHaveProperty("value");
+      expect(JSON.stringify(result)).not.toContain("/api/open/site");
+      expect(calls).toHaveLength(0);
+      const corrected = await call("mixed", "return await safeline.capabilities();", name);
+      expect(corrected).toMatchObject({ value: { "sites.list": { available: true } } });
+      expect(corrected).not.toHaveProperty("hints");
+    },
+  );
+
+  it("preserves intentional empty results and calls with side effects", async () => {
+    for (const code of [
+      "return;",
+      "return 0;",
+      "return false;",
+      "return null;",
+      "await (async () => {})();",
+      "text('ok');",
+    ]) {
+      expect(await call("current", code)).not.toHaveProperty("hints");
+    }
+    responses = [{ data: { data: [] } }];
+    const result = await call("current", "async () => {}; await safeline.sites.list(); {}");
+    expect(result).not.toHaveProperty("hints");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("guides parameter correction using only the selected operation before dispatch", async () => {
+    const result = await call(
+      "current",
+      `
+      const messages = [];
+      for (const list of [safeline.sites.list, safeline.events.list]) {
+        try { await list({ offset: 10 }); }
+        catch (error) { messages.push(error.detail.message); }
+      }
+      return messages;
+    `,
+    );
+    expect(result).toMatchObject({
+      value: [
+        expect.stringContaining("Omit query"),
+        expect.stringContaining("Declared query parameters: page, page_size"),
+      ],
+      executionSummary: { notDispatched: 2 },
+    });
+    expect(calls).toHaveLength(0);
+  });
+
   it("ranks visible operations and locally validates examples without dispatch", async () => {
     const result = await call(
       "current",

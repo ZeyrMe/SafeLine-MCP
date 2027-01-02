@@ -127,7 +127,10 @@ export function capabilities(lookup: OperationLookup) {
 
 export function prepareRead(input: unknown, lookup: OperationLookup) {
   const unavailable = () =>
-    localExecutionError("capability_unavailable", "Read capability unavailable for this instance");
+    localExecutionError(
+      "capability_unavailable",
+      "Read capability unavailable for this instance or input. Check safeline.capabilities() and inspect the operation in search for supported parameters.",
+    );
   if (
     !object(input) ||
     Object.keys(input).some(

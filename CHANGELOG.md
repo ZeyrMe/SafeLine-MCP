@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.1] - 2027-01-02
+
+### Changed
+
+- Code Mode highlights per-instance reads, shows how to distinguish unknown results from empty lists and supports certificate discovery in English and Chinese.
+- Scripts that appear to define an uncalled arrow function can receive a correction hint. Unknown query parameters now include guidance based on the selected instance's operation.
+
 ## [1.3.0] - 2027-01-02
 
 ### Fixed

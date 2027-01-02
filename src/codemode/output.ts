@@ -75,6 +75,7 @@ export interface FormatAndTruncateOutputInput extends ApprovalNotices {
   readonly mode: "search" | "execute" | "tool";
   readonly ok: boolean;
   readonly value?: unknown;
+  readonly hints?: readonly { code: string; message: string; example: string }[];
   readonly logs: readonly string[];
   readonly error?: {
     readonly kind: string;
@@ -175,6 +176,7 @@ function formatEnvelope(input: FormatAndTruncateOutputInput): FormattedOutput {
   if (input.httpAttempts !== undefined) envelope["httpAttempts"] = input.httpAttempts;
   if (input.executionSummary !== undefined) envelope["executionSummary"] = input.executionSummary;
   if (input.termination !== undefined) envelope["termination"] = input.termination;
+  if (input.hints !== undefined) envelope["hints"] = input.hints;
   envelope["logs"] = logs.entries;
   if (logs.truncated) envelope["logsTruncated"] = true;
   if (input.value !== undefined) envelope["value"] = input.value;

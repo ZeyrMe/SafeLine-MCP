@@ -193,18 +193,21 @@ corepack pnpm run build
 Once connected, you can ask your assistant:
 
 - _"Check which SafeLine instances are ready and inspect their permission level."_ → calls `instances()`
-- _"List all protected sites with request/deny counts, without returning icon blobs."_ → calls `search()` then projects fields in `execute()`
+- _"List protected sites with request/deny counts, without returning icon blobs."_ → checks `sites.list` support and projects fields in `execute()`
 - _"Find the 20 latest attack events and group them by rule or source IP."_ → paginates `/api/open/events` in `execute()`
 - _"Try creating a site on the readonly instance."_ → the local guard rejects the operation with `error.kind` set to `permission_denied` before dispatch.
 
-For example, SafeLine's `GET /api/open/site` returns a double-enveloped payload `{ data: { data: [...], total }, err, msg }` where each site may carry a large `icon` data URL. Inside `execute()`, the model retrieves only what matters:
+Pass the JavaScript body directly to `execute`. This example checks the selected instance and reads the site list once when it can run without parameters. It counts the rows received separately from the reported total and omits large icons.
 
 ```js
-const res = await safeline.request({ method: "GET", path: "/api/open/site" });
-const sites = res.data?.data?.data ?? [];
+const cap = (await safeline.capabilities())["sites.list"];
+if (!cap.available || cap.required.length) return cap;
+const result = await safeline.sites.list();
+if (result.kind !== "collection") return { kind: result.kind };
 return {
-  total: res.data?.data?.total ?? 0,
-  sites: sites.map((s) => ({
+  total: result.total,
+  received: result.items.length,
+  sites: result.items.map((s) => ({
     id: s.id,
     title: s.title,
     domains: s.server_names,
@@ -219,11 +222,13 @@ return {
 
 ## Tools
 
-| Tool        | Inputs                           | Behavior                                                                                                                                                                           |
-| ----------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `instances` | _(none)_                         | Both modes return `{ instances: [{ name, status, permission, docsStatus, availableOperations, error? }] }` in `structuredContent`.                                                 |
-| `search`    | `{ instance?, code, truncate? }` | Runs async JS in a networkless QuickJS WASM worker with `safeline.catalog()`, `safeline.operation()`, and `safeline.schema()` to discover endpoints and inspect permitted schemas. |
-| `execute`   | `{ instance?, code, truncate? }` | Runs async JS with `await safeline.request({ method, path, query?, body?, headers?, requestApproval? })` subject to instance permissions and schema validation.                    |
+| Tool        | Inputs                           | Behavior                                                                                                                                                         |
+| ----------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `instances` | _(none)_                         | Both modes return `{ instances: [{ name, status, permission, docsStatus, availableOperations, error? }] }` in `structuredContent`.                               |
+| `search`    | `{ instance?, code, truncate? }` | Use `safeline.find()` and `safeline.example()` for discovery or `catalog()`, `operation()` and `schema()` on the same namespace for the authorized API contract. |
+| `execute`   | `{ instance?, code, truncate? }` | Use named reads such as `safeline.sites.list()`, `safeline.query()` for readonly GETs or `safeline.request()` for raw API calls.                                 |
+
+Both tools run an async function body in QuickJS. Write `return await safeline.capabilities();` directly. A bare `async () => { ... }` defines a function without calling it. If a script appears to do this and produces no output or API requests, `hints` may include `UNINVOKED_FUNCTION` and a corrected example.
 
 With multiple instances, pass `instance` on `search` and `execute`. Inside `execute` you can also
 [read stored output](#bounded-output-resources), [inspect a chain](#operation-chain-inspection-15)
@@ -248,6 +253,8 @@ return first ? await safeline.example(first.method, first.path) : null;
 In `search` or `execute`, `await safeline.capabilities()` reports availability, required parameters and pagination for each named read on the selected instance. In `execute`, call `safeline.sites.list(query)`, `safeline.sites.get({ id: 7 })`, `safeline.events.list(query)`, `safeline.rules.list(query)`, `safeline.system.arch()`, `safeline.statistics.attackBasic(query)` or `safeline.statistics.attackAdvanced(query)`. Basic and advanced statistics address separate endpoints. Supply the query fields required by your instance.
 
 These helpers and `safeline.query({ method: "GET", path: "/api/open/site" })` expose recognized collections as `items` with optional `total`, `metadata` and `envelope`. Other shapes retain their redacted `value`. Use `safeline.request()` for the original `{ data }` result or when a helper is unavailable.
+
+Only `kind: "collection"` identifies a list. For a raw HTTP body `{ data: { nodes, total } }`, the list is at `res.data.data.nodes`. A missing field or `kind: "unrecognized"` leaves the count unknown. Check the selected operation's filters and time units before reporting zero events. An integer `start` or `end` alone cannot distinguish seconds from milliseconds. If the unit is unclear, report the time window as unverified.
 
 ```js
 const events = (await safeline.capabilities())["events.list"];

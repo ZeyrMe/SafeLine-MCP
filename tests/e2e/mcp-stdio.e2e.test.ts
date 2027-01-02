@@ -165,7 +165,7 @@ describe("MCP STDIO end-to-end", () => {
     const version = execFileSync(process.execPath, [CLI_ENTRY, "--version"], {
       encoding: "utf8",
     }).trim();
-    expect(version).toBe("1.3.0");
+    expect(version).toBe("1.3.1");
 
     const help = execFileSync(process.execPath, [CLI_ENTRY, "--help"], {
       encoding: "utf8",
@@ -243,6 +243,16 @@ describe("MCP STDIO end-to-end", () => {
           "instances",
           "search",
         ]);
+        const search = toolsList.tools.find((tool) => tool.name === "search")?.description;
+        const execute = toolsList.tools.find((tool) => tool.name === "execute")?.description;
+        expect(search).toContain("safeline.find(");
+        expect(search).toContain("safeline.example(");
+        expect(execute).toContain("safeline.capabilities()");
+        expect(execute).toContain("safeline.sites.list()");
+        expect(execute).toContain("safeline.events.list(");
+        expect(execute).toContain("safeline.paginate(");
+        expect(execute).toContain("Promise<ReadResult>");
+        expect(execute).toContain("'unrecognized'");
 
         const instancesResult = await client.callTool({ name: "instances", arguments: {} });
         expect(instancesResult.structuredContent).toEqual({

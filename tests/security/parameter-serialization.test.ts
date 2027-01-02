@@ -489,6 +489,24 @@ describe("query parameter serialization", () => {
     ).toThrow(/Unknown query parameter/);
   });
 
+  it("keeps correction hints bounded for long or unusual query declarations", () => {
+    for (const names of [["line\nbreak"], Array.from({ length: 9 }, (_, i) => `field${i}`)]) {
+      const operation = makeOperation(
+        "GET",
+        "/api/open/search",
+        names.map((name) => ({
+          name,
+          in: "query",
+          required: false,
+          schema: { type: "string" },
+        })),
+      );
+      expect(() => prepareQueryParameters({ unknown: 1 }, operation)).toThrow(
+        /Check the query parameters declared by this instance\.$/,
+      );
+    }
+  });
+
   it("rejects exploded-object wire collisions with declared scalar constraints", () => {
     const index = queryOperation([
       { name: "limit", in: "query", required: false, schema: { type: "integer", maximum: 10 } },

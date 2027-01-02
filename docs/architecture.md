@@ -462,6 +462,9 @@ text added by a model or human remain outside this public projection and need ma
 
 #### QuickJS workers
 
+- Code Mode advertises instance-dependent reads in the server instructions and each tool's description. The site example checks availability and required inputs within the same script. It reports received rows separately from the upstream total. Timestamp units and mode values depend on the selected operation.
+- After successful evaluation, a leading zero-argument arrow block with no returned value, output or API requests can trigger a fixed `UNINVOKED_FUNCTION` hint. This syntax heuristic preserves the original outcome and passes through the output formatter. It never evaluates the body again or includes caller source in the hint.
+
 - For read-enabled executions the host starts a fixed [guest bootstrap](../src/codemode/read-helpers.ts) and supplies the complete caller body as a separate, per-run store value. Inside QuickJS the bootstrap installs the frozen public namespace, loads and clears that value, then compiles the body as a standalone async function. Host bindings and the facade share the same guarded request runner. The 64 KiB limit applies to the caller's original UTF-8 input.
 - [Discovery helpers](../src/codemode/discovery.ts) rank the redacted catalog and derive templates from visible operations. The selected instance validates candidate requests locally. Missing path values, headers and required bodies stay explicit. Vocabulary influences ranking only.
 - [Read capabilities](../src/codemode/reads.ts) resolve exact reviewed GET paths independently on each instance. A required header or an incompatible site ID disables the affected shorthand. The host checks the operation binding with readonly authority even on full instances, then runs the usual approval, transport and redaction pipeline. Only opt-in reads interpret the returned shape. Ambiguous data stays available as a redacted value.

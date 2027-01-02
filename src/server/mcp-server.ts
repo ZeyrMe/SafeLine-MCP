@@ -32,6 +32,9 @@ export interface CreateSafeLineMcpServerOptions extends CreateConventionalMcpSer
   readonly codemode?: boolean;
 }
 
+const CODE_DESCRIPTION =
+  "QuickJS async function body. Write top-level await and return directly, without an async () => { ... } wrapper.";
+
 function buildServerInstructions(manager: InstanceManager): string {
   const instanceSummary = manager.instanceNames
     .map((name) => `${name} (${manager.getPermission(name)})`)
@@ -44,11 +47,12 @@ function buildServerInstructions(manager: InstanceManager): string {
   return [
     "SafeLine MCP (Unofficial) exposes three tools: instances, search, and execute.",
     instanceRule,
-    "1. Call instances() to inspect instance health, permission level (readonly or full), and available operation counts.",
-    "2. Call search({ instance?, code, truncate? }) with an async JS function body (no network access): start with `await safeline.catalog(filter?)` to locate endpoints, then `await safeline.operation(method, path)` to inspect exact parameter/request/response schemas (or `await safeline.schema()` for full schema).",
-    "3. Call execute({ instance?, code, truncate? }) with an async JS function body calling `await safeline.request({ method, path, query?, body?, headers?, requestApproval? })`. Prefer native API query filters/pagination declared in the schema, project/aggregate in JS, and return only needed fields. Use `await runtime.sleep(ms)` for bounded in-execution sampling and `await runtime.budget()` for a read-only budget snapshot; neither is a background task or cross-call scheduler.",
+    "1. Use instances() for health, permissions and operation counts. Both search and execute take { instance?, code, truncate? }. " +
+      CODE_DESCRIPTION,
+    "2. For common reads use execute with safeline.sites.list(), safeline.events.list(query) or safeline.rules.list(). Check await safeline.capabilities() in the same script for availability, required inputs and pagination on this instance.",
+    "3. For other operations use search with safeline.find({query}) or safeline.catalog(filter), then safeline.example(method, path) or safeline.operation(method, path). In execute use safeline.query for readonly GETs or safeline.request for the raw API. Return only needed fields.",
     "4. Large permitted execute results can include a host-generated `resources` table. Recover retained bytes with `await artifact.read({ uri, offset?, length? })`; each Base64 chunk decodes independently and reads never repeat the upstream request.",
-    "5. Empty arrays/null are successful data; `truncated: true` means local output was cut. Failures include source/stage/dispatch/outcome and retry guidance. `executionSummary` retains observed sibling success, local non-dispatch, unknown results, and unsettled requests; use text() before risky work if partial results matter. Never replay a write when outcome is unknown. A caught request Error exposes sanitized `error.detail`; inspect `safeline.operation()` before correcting parameters.",
+    "5. Verify the response shape and time range before reporting zero records. Missing fields and partial results leave the total uncertain. Check truncated, executionSummary and error.detail. Use text() to retain partial results before risky work. Never replay a write when outcome is unknown.",
     CHAIN_QUERY_DESCRIPTION,
     "Use `await chain.list({ limit: 5 })` then `await chain.read({ callId })` inside execute for local operation evidence. Queries do not repeat API requests.",
     "Use `return await feedback.draft({ kind: 'bug' })` inside execute to prepare a local issue draft. Select the instance on execute only.",
@@ -136,9 +140,10 @@ export function createSafeLineMcpServer(
     {
       title: "Search SafeLine API Schema",
       description: [
-        "Run JavaScript (async function body with top-level await and return) inside an isolated QuickJS WASM sandbox with NO network access to discover endpoints and inspect authorized SafeLine OpenAPI schemas.",
-        "Prefer `await safeline.catalog(filter?)` for lightweight discovery, then `await safeline.operation(method, path)` for exact parameters/body/response schemas (or `await safeline.schema()` for the full schema document).",
-        "Example: `const cat = await safeline.catalog({ query: 'site' }); const op = await safeline.operation('GET', '/api/open/site'); return { matches: cat.operations, parameters: op?.parameters };`",
+        "Discover authorized operations offline with safeline.find({query}), safeline.example(method, path) and safeline.capabilities(). Read live data in execute.",
+        CODE_DESCRIPTION,
+        "Example: `const [op] = (await safeline.find({query:'certificate', method:'GET'})).operations; return op ? await safeline.example(op.method, op.path) : null;`",
+        "Check missing and validated. For exact inputs, return (await safeline.operation(method, path))?.parameters. Verify time units and enums per instance. An integer alone gives no unit.",
         "Limits: 64 KiB code, 60s timeout, 64 MiB heap, structured truncation at 24,000 chars / 65,536 bytes (set truncate: false for up to 120,000 chars / 262,144 bytes).",
         "",
         searchDeclarations,
@@ -150,10 +155,7 @@ export function createSafeLineMcpServer(
           .describe(
             "Target SafeLine instance name (optional for single-instance setups, required for multi-instance).",
           ),
-        code: z
-          .string()
-          .min(1)
-          .describe("JavaScript async function body executed in QuickJS WASM sandbox."),
+        code: z.string().min(1).describe(CODE_DESCRIPTION),
         truncate: z
           .boolean()
           .optional()
@@ -216,11 +218,13 @@ export function createSafeLineMcpServer(
     {
       title: "Execute SafeLine API Script",
       description: [
-        "Run JavaScript (async function body with top-level await and return) inside an isolated QuickJS WASM sandbox to query or manage a SafeLine WAF instance via `await safeline.request({ method, path, query?, body?, headers?, requestApproval? })`.",
-        "Paths must be canonical SafeLine API paths verified via `search`, not arbitrary URLs. `safeline.request()` returns `{ data }`. Failures throw Error with `detail.kind/source/stage/dispatch/outcome/retry` and observed HTTP/upstream facts. Local rejection has `dispatch: 'not-dispatched'`; `outcome: 'unknown'` forbids blind write replay.",
-        "Best practice: use native API filters/pagination declared in the operation schema, project/aggregate in JS to return only needed fields, and inspect `truncationInfo.cuts` if `truncated: true`. Requests beyond four run through a bounded per-execution FIFO queue. `runtime.sleep(ms)` is a host-controlled wait (non-negative integer, 0-30000; 100 calls / 15000ms total wait budget), and `runtime.budget()` reports observed remaining time, requests, response bytes, waits, request slots, and host calls without consuming an API request. Snapshots are not reservations; waits and budget checks end with this execution.",
+        "Read sites with safeline.sites.list(), events with safeline.events.list(query) and rules with safeline.rules.list(). Check safeline.capabilities() in the same call. Use safeline.query({method:'GET',path}) for other readonly reads and safeline.request for raw API calls and changes.",
+        CODE_DESCRIPTION,
+        "Example: `const cap = (await safeline.capabilities())['sites.list']; if (!cap.available || cap.required.length) return cap; const r = await safeline.sites.list(); return r.kind === 'collection' ? {total:r.total, received:r.items.length} : {kind:r.kind};`",
+        "Only collection has items. Count received rows separately from total. Missing fields or unrecognized shapes cannot establish zero. Check start/end units (seconds vs milliseconds) for events/records. If unclear, report the time window as unverified.",
+        "Verify raw paths and filters in search. Use only declared parameters. For a response body {data:{nodes,total}}, request() exposes res.data.data.nodes and res.data.data.total. Project needed fields in JS. If truncated, inspect truncationInfo.cuts.",
+        "Local rejection has dispatch: 'not-dispatched'. Never replay writes with unknown outcome. runtime.sleep allows 100 waits / 15000ms total per execution.",
         "Every execute result includes `executionSummary`: requested = succeeded + failed + unknown + unsettled; notDispatched = requested - dispatched - unknownDispatch. `httpAttempts` includes transport retries independently. `termination` identifies timeout, budget, cancellation, or host failure. On a 429 use its `retry.afterSeconds` to choose an explicit bounded wait; no automatic pacing or write replay occurs.",
-        "Example after inspecting a matching operation: `const res = await safeline.request({ method: 'GET', path: '/api/open/site' }); await runtime.sleep(100); const again = await safeline.request({ method: 'GET', path: '/api/open/site' }); return { first: res.data, second: again.data };`. Supply only parameters declared by that operation; empty data means the upstream returned no records, not a local failure.",
         "Limits: 64 KiB code, 60s timeout, 64 MiB heap, max 50 API requests, 4 active HTTP requests with bounded FIFO queueing, 16 MiB cumulative decompressed response budget, 256 total / 64 pending host calls, structured truncation at 24,000 chars / 65,536 bytes.",
         "",
         executeDeclarations,
@@ -232,10 +236,7 @@ export function createSafeLineMcpServer(
           .describe(
             "Target SafeLine instance name (optional for single-instance setups, required for multi-instance).",
           ),
-        code: z
-          .string()
-          .min(1)
-          .describe("JavaScript async function body executed in QuickJS WASM sandbox."),
+        code: z.string().min(1).describe(CODE_DESCRIPTION),
         truncate: z
           .boolean()
           .optional()

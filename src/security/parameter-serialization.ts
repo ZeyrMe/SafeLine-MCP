@@ -78,6 +78,18 @@ function effectiveParameterExplode(parameter: NormalizedParameter, style: string
   return style === "form" || style === "deepObject";
 }
 
+function queryGuidance(declared: ReadonlyMap<string, NormalizedParameter>): string {
+  if (declared.size === 0)
+    return "Omit query. This operation declares no query parameters on this instance.";
+  if (declared.size <= 8) {
+    const names = [...declared.keys()];
+    if (names.every((name) => /^[a-z][\w.-]{0,47}$/i.test(name))) {
+      return `Declared query parameters: ${names.join(", ")}.`;
+    }
+  }
+  return "Check the query parameters declared by this instance.";
+}
+
 export function prepareQueryParameters(
   rawQuery: unknown,
   operation: NormalizedOperation,
@@ -94,7 +106,7 @@ export function prepareQueryParameters(
     if (!declared.has(key)) {
       throw new ParameterSerializationError(
         "INVALID_QUERY_PARAMETER",
-        `Unknown query parameter "${key}" for ${operation.operationKey}; Query parameter "${key}" is not supported`,
+        `Unknown query parameter "${key}" for ${operation.operationKey}; Query parameter "${key}" is not supported. ${queryGuidance(declared)}`,
       );
     }
   }

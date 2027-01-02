@@ -12,6 +12,7 @@ const concepts = [
     paths: ["/open/site"],
     categories: ["web_services"],
   },
+  { words: ["证书", "certificate"], paths: ["/open/cert"], categories: ["ssl_cert"] },
   {
     words: [
       "攻击记录",

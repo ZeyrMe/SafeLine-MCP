@@ -71,7 +71,12 @@ const FIND_SIGNATURE =
 const EXAMPLE_SIGNATURE =
   "(method: string, path: string): Promise<{request: object; missing: string[]; validated: boolean} | null>";
 const CAPABILITIES_SIGNATURE =
-  "(): Promise<Record<string, {available: boolean; path?: string; pagination?: boolean; defaultPageSize?: number; required?: string[]}>>";
+  "(): Promise<Record<string, {available: false} | {available: true; method: 'GET'; path: string; pagination: boolean; defaultPageSize?: number; required: string[]}>>";
+const READ_DECLARATIONS = `type ReadResult =
+  | {kind:'collection'; items:unknown[]; total?:number; field?:string; nested?:boolean; metadata?:object; envelope?:object}
+  | {kind:'scalar'|'unrecognized'; value:unknown};
+type NamedRead = (query?: Record<string, unknown>) => Promise<ReadResult>;
+`;
 const SCHEMA_SIGNATURE = "(): Promise<SanitizedSchemaDocument>";
 const EXECUTE_DESCRIPTION =
   "Use a search-verified method and concrete path. Pass declared query and header values as typed JS (scalars, arrays, objects); the host encodes them. Do not JSON.stringify JSON parameters or supply credentials/override headers. Omit body for GET.";
@@ -481,7 +486,7 @@ export async function runSearchSandbox(options: RunSearchSandboxOptions): Promis
     );
     executionController.abort();
     const termination = resultTermination(result);
-    return formatResult("search", options.instanceName, result, {
+    return formatResult("search", options.instanceName, options.code, result, {
       ...(termination === undefined ? {} : { termination }),
       ...(options.truncate === undefined ? {} : { truncate: options.truncate }),
       ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
@@ -620,7 +625,7 @@ export async function runExecuteSandbox(
       : artifactReadSucceeded
         ? options.resourceRead
         : options.outputResources;
-    return formatResult("execute", options.instanceName, result, {
+    return formatResult("execute", options.instanceName, options.code, result, {
       ...options.approvalNotices?.(),
       requestCount: summary.requested,
       httpAttempts,
@@ -696,20 +701,34 @@ export function getSearchDeclarations(): string {
 
 export function getExecuteDeclarations(): string {
   return (
+    READ_DECLARATIONS +
     renderDeclarations({
       tools: [],
       globals: [
-        declarationTool(EXECUTE_GLOBAL_NAME, EXECUTE_DESCRIPTION, EXECUTE_SIGNATURE),
         declarationTool(
           "safeline.capabilities",
-          "Check named reads, required inputs and pagination before use.",
+          "Keys include 'sites.list' and 'events.list'. Check available and required.",
           CAPABILITIES_SIGNATURE,
         ),
         declarationTool(
-          "safeline.query",
-          "Read a literal readonly GET. Collections expose items and optional total. Other shapes retain value. Named reads: safeline.sites.list(query?), sites.get({id}), events.list(query?), rules.list(), system.arch(), statistics.attackBasic() or attackAdvanced() under safeline.",
-          "(request: {method:'GET'; path:string; query?:object; headers?:object; requestApproval?:boolean}): Promise<unknown>",
+          "safeline.sites",
+          "",
+          ": { list: NamedRead; get(input: {id:number}): Promise<ReadResult> }",
         ),
+        declarationTool("safeline.events", "", ": { list: NamedRead }"),
+        declarationTool("safeline.rules", "", ": { list: NamedRead }"),
+        declarationTool("safeline.system", "", ": { arch: NamedRead }"),
+        declarationTool(
+          "safeline.statistics",
+          "",
+          ": { attackBasic: NamedRead; attackAdvanced: NamedRead }",
+        ),
+        declarationTool(
+          "safeline.query",
+          "Read a search-verified readonly GET.",
+          "(request: {method:'GET'; path:string; query?:object; headers?:object; requestApproval?:boolean}): Promise<ReadResult>",
+        ),
+        declarationTool(EXECUTE_GLOBAL_NAME, EXECUTE_DESCRIPTION, EXECUTE_SIGNATURE),
         declarationTool(
           SLEEP_GLOBAL_NAME,
           "Wait between bounded samples without Node timers. Reservations count against the execution and wait budgets; parallel waits share that budget.",
@@ -1370,6 +1389,7 @@ function declarationTool(name: string, description: string, signature: string): 
 function formatResult(
   mode: "search" | "execute",
   instanceName: string,
+  code: string,
   result: CodemodeResult,
   extras: ApprovalNotices & {
     readonly requestCount?: number;
@@ -1394,9 +1414,30 @@ function formatResult(
     ...(extras.truncate === undefined ? {} : { truncate: extras.truncate }),
     ...(extras.secrets === undefined ? {} : { secrets: extras.secrets }),
   } as const;
+  // Advisory only. Never run a returned function or infer failure from a zero request count.
+  const likelyWrapper =
+    result.ok &&
+    result.value === undefined &&
+    result.output.length === 0 &&
+    !extras.requestCount &&
+    !extras.termination &&
+    /^\s*(?:async\s*)?\(\s*\)\s*=>\s*\{/.test(code) &&
+    /\}\s*;?$/.test(code.trimEnd());
   const input = {
     ...counts,
     ok: result.ok,
+    ...(likelyWrapper
+      ? {
+          hints: [
+            {
+              code: "UNINVOKED_FUNCTION",
+              message:
+                "The script appears to define an arrow function without calling it. Supply the body directly with a top-level return.",
+              example: "return await safeline.capabilities();",
+            },
+          ],
+        }
+      : {}),
     ...(result.ok && result.value !== undefined ? { value: result.value } : {}),
     logs: collectLogs(result.output),
     ...(result.ok ? {} : { error: scriptErrorPayload(result) }),
